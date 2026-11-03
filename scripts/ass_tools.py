@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Loss-preserving ASS inventory, guarded event-field patching and comparison."""
+"""Loss-preserving ASS inventory, guarded event-field patching, comparison, tag/timing/font/series auditing."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,9 @@ STANDARD = ('Layer Start End Style Name MarginL MarginR MarginV Effect Text '
             'Outline Shadow Alignment Encoding').split()
 NAMES = {x.casefold(): x for x in STANDARD}
 NAMES['actor'] = 'Name'
+
+SINGLETON_BLOCK_TAGS = ('pos', 'move', 'an', 'org', 'fad', 'fade', 'q')
+DRAWING_TOKEN_RE = re.compile(r'^[mnlbspc]|^-?\d+(?:\.\d+)?$')
 
 
 def canonical(name):
@@ -56,6 +60,32 @@ def timestamp_ms(value):
         raise ValueError(f'Invalid ASS timestamp: {value!r}')
     h, minute, sec, cs = map(int, m.groups())
     return (h * 3600 + minute * 60 + sec) * 1000 + cs * 10
+
+
+def decode_ass_uuencoded_section(lines):
+    """Decode an ASS [Fonts] or [Graphics] uuencoded payload into raw bytes."""
+    out = bytearray()
+    for raw_line in lines:
+        s = raw_line.strip()
+        if not s or s.lower().startswith('fontname:') or s.lower().startswith('filename:'):
+            continue
+        vals = [ord(ch) - 33 for ch in s]
+        if any(v < 0 or v > 63 for v in vals):
+            raise ValueError(f'Invalid uuencode character in line: {s[:20]!r}')
+        n = len(vals)
+        for i in range(0, n, 4):
+            chunk = vals[i:i + 4]
+            if len(chunk) < 2:
+                break
+            b0 = (chunk[0] << 2) | (chunk[1] >> 4)
+            out.append(b0 & 0xFF)
+            if len(chunk) >= 3:
+                b1 = ((chunk[1] & 0x0F) << 4) | (chunk[2] >> 2)
+                out.append(b1 & 0xFF)
+            if len(chunk) >= 4:
+                b2 = ((chunk[2] & 0x03) << 6) | chunk[3]
+                out.append(b2 & 0xFF)
+    return bytes(out)
 
 
 @dataclass
@@ -100,14 +130,33 @@ class Document:
         self.info = {}
         self.warnings = []
         self.extradata_ids = []
+        self.embedded_fonts = []
         section, event_format, style_format = '', None, None
+        current_font = None
+        KNOWN_SECTIONS = {'script info', 'v4+ styles', 'v4 styles', 'events', 'fonts', 'graphics', 'aegisub project garbage', 'aegisub extradata'}
         for number, full in enumerate(self.lines, 1):
             body = full[:-len(ending(full))] if ending(full) else full
             stripped = body.strip()
+            # In [Fonts] or [Graphics], a uuencoded 80-char line can start with '[' and even end with ']'.
+            # Only treat [Header] as a true section header if it matches a valid ASS section header pattern.
             if stripped.startswith('[') and stripped.endswith(']'):
-                section = stripped[1:-1].casefold()
-                self.sections.append({'name': stripped, 'line': number})
-                event_format, style_format = None, None
+                candidate_sec = stripped[1:-1].strip().casefold()
+                if section not in ('fonts', 'graphics') or candidate_sec in KNOWN_SECTIONS or len(stripped) < 40:
+                    if current_font is not None:
+                        self.embedded_fonts.append(current_font)
+                        current_font = None
+                    section = candidate_sec
+                    self.sections.append({'name': stripped, 'line': number})
+                    event_format, style_format = None, None
+                    continue
+            if section == 'fonts':
+                if stripped.lower().startswith('fontname:'):
+                    if current_font is not None:
+                        self.embedded_fonts.append(current_font)
+                    fname = stripped.split(':', 1)[1].strip()
+                    current_font = {'fontname_header': fname, 'line': number, 'payload_lines': []}
+                elif current_font is not None and stripped:
+                    current_font['payload_lines'].append(stripped)
                 continue
             if section == 'script info' and ':' in body and not stripped.startswith(';'):
                 key, val = body.split(':', 1)
@@ -151,6 +200,8 @@ class Document:
                 ident = stripped.split(':', 1)[1].split(',', 1)[0].strip()
                 if ident.isdigit():
                     self.extradata_ids.append(int(ident))
+        if current_font is not None:
+            self.embedded_fonts.append(current_font)
 
     @classmethod
     def read(cls, path, encoding=None):
@@ -293,7 +344,439 @@ def patch(source, plan_path, output, encoding=None, force=False):
     return result
 
 
-def main():
+# ---------------------------------------------------------------------------
+# NEW CAPABILITY 1: Structured Override Tag AST & Linter (lint-tags)
+# ---------------------------------------------------------------------------
+
+def lint_event_text(text):
+    """Inspect a single ASS event Text string for brace/tag syntax issues and extract visible runs."""
+    issues = []
+    depth = 0
+    in_brace = False
+    buf = []
+    blocks = []
+    visible_runs = []
+
+    for idx, ch in enumerate(text):
+        if ch == '{':
+            if in_brace:
+                issues.append({'issue': 'nested_open_brace', 'offset': idx})
+            else:
+                if buf:
+                    visible_runs.append(''.join(buf))
+                    buf = []
+                in_brace = True
+            depth += 1
+        elif ch == '}':
+            if not in_brace or depth <= 0:
+                issues.append({'issue': 'unmatched_close_brace', 'offset': idx})
+                buf.append(ch)
+            else:
+                depth -= 1
+                if depth == 0:
+                    block_content = ''.join(buf)
+                    blocks.append(block_content)
+                    buf = []
+                    in_brace = False
+        else:
+            buf.append(ch)
+
+    if in_brace or depth > 0:
+        issues.append({'issue': 'unclosed_brace_block', 'offset': len(text)})
+    elif buf:
+        visible_runs.append(''.join(buf))
+
+    drawing_mode = 0
+    for b_idx, blk in enumerate(blocks):
+        if blk.endswith('\\'):
+            issues.append({'issue': 'trailing_backslash_before_brace_close', 'block_index': b_idx, 'block': blk})
+        if '\\' not in blk:
+            continue
+        # Check nested \t(...)
+        for t_match in re.finditer(r'\\t\(([^()]*|\([^()]*\))*\)', blk):
+            inner = t_match.group(0)[3:-1]
+            if '\\t(' in inner:
+                issues.append({'issue': 'nested_transform_tag', 'block_index': b_idx})
+        # Check duplicate singleton tags outside \t(...)
+        stripped_no_t = re.sub(r'\\t\((?:[^()]*|\([^()]*\))*\)', '', blk)
+        for stag in SINGLETON_BLOCK_TAGS:
+            hits = re.findall(rf'\\{stag}(?![a-zA-Z])', stripped_no_t)
+            if len(hits) > 1:
+                issues.append({'issue': 'duplicate_singleton_tag_in_block', 'tag': stag, 'count': len(hits), 'block_index': b_idx})
+        # Check drawing mode changes
+        for p_hit in re.findall(r'\\p(\d+)', blk):
+            drawing_mode = int(p_hit)
+
+    joined_visible = ''.join(visible_runs)
+    clean_visible = re.sub(r'\\[Nn]', '\n', joined_visible)
+    clean_visible = re.sub(r'\\h', ' ', clean_visible)
+    if drawing_mode > 0 and clean_visible.strip():
+        tokens = clean_visible.strip().split()
+        bad_tokens = [tok for tok in tokens if not DRAWING_TOKEN_RE.match(tok)]
+        if bad_tokens:
+            issues.append({'issue': 'non_drawing_text_while_p_mode_active', 'sample_tokens': bad_tokens[:5]})
+
+    return {
+        'issues': issues,
+        'override_block_count': len(blocks),
+        'drawing_mode_at_end': drawing_mode,
+        'visible_text': clean_visible
+    }
+
+
+def lint_document_tags(doc):
+    findings = []
+    total_blocks = 0
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        row = ev.data()
+        res = lint_event_text(row.get('Text', ''))
+        total_blocks += res['override_block_count']
+        if res['issues']:
+            findings.append({
+                'line': ev.line,
+                'style': row.get('Style', ''),
+                'issues': res['issues']
+            })
+    return {
+        'schema': 'ass-studio.tag-lint.v1',
+        'sha256': doc.sha256,
+        'dialogue_events_checked': sum(1 for e in doc.events.values() if e.kind == 'Dialogue'),
+        'total_override_blocks': total_blocks,
+        'events_with_issues_count': len(findings),
+        'findings': findings
+    }
+
+
+# ---------------------------------------------------------------------------
+# NEW CAPABILITY 2: Quantitative Dialogue Timing & Cut/Cluster QC (timing-qc)
+# ---------------------------------------------------------------------------
+
+def audit_timing(doc, styles=None, cuts_ms=None, max_cps=22.0, min_duration_ms=350, min_gap_ms=120, cut_bleed_ms=120):
+    target_styles = {s.strip() for s in styles.split(',') if s.strip()} if styles else None
+    cuts = sorted(int(c) for c in (cuts_ms or []))
+
+    cues = []
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        row = ev.data()
+        style = row.get('Style', '').strip()
+        if target_styles and style not in target_styles:
+            continue
+        text = row.get('Text', '')
+        if re.search(r'\\p[1-9]\d*\b', text):
+            continue
+        lint_info = lint_event_text(text)
+        vis = lint_info['visible_text'].strip()
+        if not vis:
+            continue
+        try:
+            start = timestamp_ms(row['Start'])
+            end = timestamp_ms(row['End'])
+        except ValueError:
+            continue
+        if end <= start:
+            continue
+        cues.append({
+            'line': ev.line,
+            'style': style,
+            'actor': row.get('Name', '').strip(),
+            'start_ms': start,
+            'end_ms': end,
+            'duration_ms': end - start,
+            'visible_text': vis,
+            'char_count': len(re.sub(r'\s+', '', vis))
+        })
+
+    cues.sort(key=lambda c: (c['start_ms'], c['end_ms'], c['line']))
+
+    # Build 1:N continuation clusters (same style + same actor + gap <= min_gap_ms or trailing continuation punctuation)
+    clusters = []
+    for cue in cues:
+        if clusters:
+            prev = clusters[-1][-1]
+            gap = cue['start_ms'] - prev['end_ms']
+            same_speaker = (cue['style'] == prev['style']) and (cue['actor'] == prev['actor'])
+            continues = prev['visible_text'].endswith(('...', '…', '—', '-', ','))
+            if same_speaker and (0 <= gap <= min_gap_ms or (continues and 0 <= gap <= 400)):
+                clusters[-1].append(cue)
+                continue
+        clusters.append([cue])
+
+    cue_to_cluster = {}
+    for c_idx, grp in enumerate(clusters):
+        for member in grp:
+            cue_to_cluster[member['line']] = (c_idx, len(grp))
+
+    issues = []
+    for i, cue in enumerate(cues):
+        dur_s = cue['duration_ms'] / 1000.0
+        cps = round(cue['char_count'] / dur_s, 2) if dur_s > 0 else 999.0
+        c_idx, c_size = cue_to_cluster[cue['line']]
+
+        if cue['duration_ms'] < min_duration_ms and c_size == 1:
+            issues.append({
+                'line': cue['line'],
+                'type': 'flash_cue',
+                'duration_ms': cue['duration_ms'],
+                'detail': f'Duration {cue["duration_ms"]}ms is below {min_duration_ms}ms threshold'
+            })
+        if cps > max_cps:
+            issues.append({
+                'line': cue['line'],
+                'type': 'high_cps',
+                'cps': cps,
+                'char_count': cue['char_count'],
+                'duration_ms': cue['duration_ms'],
+                'cluster_size': c_size
+            })
+
+        # Check gap to next cue in same style
+        if i + 1 < len(cues) and cues[i + 1]['style'] == cue['style']:
+            nxt = cues[i + 1]
+            gap = nxt['start_ms'] - cue['end_ms']
+            same_cluster = cue_to_cluster[nxt['line']][0] == c_idx
+            if 0 < gap < min_gap_ms and not same_cluster:
+                issues.append({
+                    'line': cue['line'],
+                    'next_line': nxt['line'],
+                    'type': 'micro_gap',
+                    'gap_ms': gap,
+                    'detail': f'Gap of {gap}ms before line {nxt["line"]} causes visual blink; snap or widen'
+                })
+            elif gap < 0 and cue['actor'] == nxt['actor'] and cue['actor'] != '':
+                issues.append({
+                    'line': cue['line'],
+                    'next_line': nxt['line'],
+                    'type': 'same_speaker_overlap',
+                    'overlap_ms': -gap
+                })
+
+        # Check scene-cut bleed
+        for cut in cuts:
+            if 0 < abs(cue['start_ms'] - cut) <= cut_bleed_ms:
+                issues.append({
+                    'line': cue['line'],
+                    'type': 'cut_bleed_start',
+                    'cut_ms': cut,
+                    'delta_ms': cue['start_ms'] - cut
+                })
+            if 0 < abs(cue['end_ms'] - cut) <= cut_bleed_ms:
+                issues.append({
+                    'line': cue['line'],
+                    'type': 'cut_bleed_end',
+                    'cut_ms': cut,
+                    'delta_ms': cue['end_ms'] - cut
+                })
+
+    return {
+        'schema': 'ass-studio.timing-qc.v1',
+        'sha256': doc.sha256,
+        'dialogue_cues_evaluated': len(cues),
+        'continuation_clusters_count': sum(1 for g in clusters if len(g) > 1),
+        'issue_count': len(issues),
+        'issues': issues
+    }
+
+
+# ---------------------------------------------------------------------------
+# NEW CAPABILITY 3: Font, Vietnamese Diacritic Coverage & [Fonts] Audit
+# ---------------------------------------------------------------------------
+
+def audit_fonts(doc, font_dirs=None):
+    try:
+        from fontTools.ttLib import TTFont, TTCollection
+        has_fonttools = True
+    except ImportError:
+        has_fonttools = False
+
+    # 1. Collect characters used per font family across the ASS file
+    chars_by_font = defaultdict(set)
+    for style_name, st in doc.styles.items():
+        fn = st.get('Fontname', '').strip().lstrip('@')
+        if fn:
+            chars_by_font[fn]  # initialize key
+
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        row = ev.data()
+        style_name = row.get('Style', '').strip()
+        default_fn = doc.styles.get(style_name, {}).get('Fontname', 'Arial').strip().lstrip('@')
+        text = row.get('Text', '')
+        if re.search(r'\\p[1-9]\d*\b', text):
+            continue
+        current_fn = default_fn
+        pos = 0
+        for m in re.finditer(r'\{([^}]*)\}', text):
+            seg = text[pos:m.start()]
+            clean_seg = re.sub(r'\\[Nnh]', '', seg)
+            for ch in clean_seg:
+                if not ch.isspace():
+                    chars_by_font[current_fn].add(ch)
+            blk = m.group(1)
+            fn_hits = re.findall(r'\\fn([^\\}]+)', blk)
+            if fn_hits:
+                current_fn = fn_hits[-1].strip().lstrip('@')
+            if re.search(r'\\r(?![a-zA-Z])', blk):
+                current_fn = default_fn
+            pos = m.end()
+        tail = re.sub(r'\\[Nnh]', '', text[pos:])
+        for ch in tail:
+            if not ch.isspace():
+                chars_by_font[current_fn].add(ch)
+
+    # 2. Index available fonts in font_dirs and embedded [Fonts]
+    family_to_cmaps = defaultdict(list)
+    embedded_report = []
+
+    def register_ttfont(tt, source_label):
+        names = set()
+        if 'name' in tt:
+            for rec in tt['name'].names:
+                if rec.nameID in (1, 4, 16):
+                    try:
+                        names.add(rec.toUnicode().strip())
+                    except Exception:
+                        pass
+        cmap = set()
+        if 'cmap' in tt:
+            for table in tt['cmap'].tables:
+                if table.isUnicode():
+                    cmap.update(table.cmap.keys())
+        for n in names:
+            family_to_cmaps[n.casefold()].append({'source': source_label, 'family': n, 'codepoints': cmap})
+
+    if has_fonttools:
+        for directory in (font_dirs or []):
+            dpath = Path(directory).resolve()
+            if not dpath.is_dir():
+                continue
+            for fpath in sorted(dpath.rglob('*')):
+                if not fpath.is_file() or fpath.suffix.casefold() not in ('.ttf', '.otf', '.ttc'):
+                    continue
+                try:
+                    if fpath.suffix.casefold() == '.ttc':
+                        ttc = TTCollection(str(fpath))
+                        for idx, font in enumerate(ttc.fonts):
+                            register_ttfont(font, f'{fpath.name}#{idx}')
+                    else:
+                        register_ttfont(TTFont(str(fpath)), fpath.name)
+                except Exception:
+                    pass
+
+    for emb in doc.embedded_fonts:
+        try:
+            raw_bytes = decode_ass_uuencoded_section(emb['payload_lines'])
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            valid_sfnt = raw_bytes[:4] in (b'\x00\x01\x00\x00', b'OTTO', b'ttcf', b'true')
+            if has_fonttools and valid_sfnt:
+                register_ttfont(TTFont(io.BytesIO(raw_bytes)), f'embedded:{emb["fontname_header"]}')
+            embedded_report.append({
+                'fontname_header': emb['fontname_header'],
+                'line': emb['line'],
+                'decoded_bytes': len(raw_bytes),
+                'sha256': sha,
+                'valid_sfnt_signature': valid_sfnt
+            })
+        except Exception as exc:
+            embedded_report.append({
+                'fontname_header': emb['fontname_header'],
+                'line': emb['line'],
+                'error': str(exc)
+            })
+
+    # 3. Verify coverage per requested font family
+    font_checks = []
+    for fn, used_chars in sorted(chars_by_font.items()):
+        matches = family_to_cmaps.get(fn.casefold(), [])
+        if not matches:
+            font_checks.append({
+                'requested_family': fn,
+                'used_char_count': len(used_chars),
+                'status': 'unverified_or_missing_in_font_dir',
+                'missing_glyphs': []
+            })
+        else:
+            union_cp = set().union(*(m['codepoints'] for m in matches))
+            missing = sorted(ch for ch in used_chars if ord(ch) not in union_cp)
+            font_checks.append({
+                'requested_family': fn,
+                'matched_sources': [m['source'] for m in matches],
+                'used_char_count': len(used_chars),
+                'status': 'ok' if not missing else 'missing_glyphs',
+                'missing_glyphs': missing
+            })
+
+    return {
+        'schema': 'ass-studio.font-audit.v1',
+        'sha256': doc.sha256,
+        'fonttools_available': has_fonttools,
+        'embedded_fonts': embedded_report,
+        'font_checks': font_checks
+    }
+
+
+# ---------------------------------------------------------------------------
+# NEW CAPABILITY 4: Series-Wide Cross-Episode Consistency Audit (series-audit)
+# ---------------------------------------------------------------------------
+
+def audit_series(paths, encoding=None):
+    episodes = []
+    playres_Counter = Counter()
+    matrix_Counter = Counter()
+    style_signatures = defaultdict(lambda: defaultdict(list))
+    all_actors = Counter()
+
+    for p in paths:
+        doc = Document.read(p, encoding)
+        inv = doc.inventory()
+        ep_name = Path(p).name
+        pr = f"{doc.info.get('PlayResX', 'unset')}x{doc.info.get('PlayResY', 'unset')}"
+        ym = doc.info.get('YCbCr Matrix', 'unset')
+        playres_Counter[pr] += 1
+        matrix_Counter[ym] += 1
+
+        for sname, sdict in doc.styles.items():
+            sig = json.dumps(sdict, sort_keys=True, ensure_ascii=False)
+            style_signatures[sname][sig].append(ep_name)
+
+        for act, cnt in inv['actor_usage'].items():
+            if act:
+                all_actors[act] += cnt
+
+        episodes.append({
+            'file': ep_name,
+            'sha256': doc.sha256,
+            'play_res': pr,
+            'ycbcr_matrix': ym,
+            'dialogue_count': inv['event_counts'].get('Dialogue', 0),
+            'undefined_styles': inv['undefined_styles'],
+            'warnings_count': len(inv['warnings'])
+        })
+
+    style_divergences = {}
+    for sname, sig_map in sorted(style_signatures.items()):
+        if len(sig_map) > 1:
+            style_divergences[sname] = [
+                {'episodes': eps, 'definition': json.loads(sig)}
+                for sig, eps in sig_map.items()
+            ]
+
+    return {
+        'schema': 'ass-studio.series-audit.v1',
+        'episode_count': len(episodes),
+        'play_res_distribution': dict(playres_Counter),
+        'ycbcr_matrix_distribution': dict(matrix_Counter),
+        'style_divergences_across_episodes': style_divergences,
+        'actor_inventory': dict(all_actors),
+        'episodes': episodes
+    }
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     inv = sub.add_parser('inspect'); inv.add_argument('ass'); inv.add_argument('--encoding')
@@ -301,14 +784,46 @@ def main():
     edit.add_argument('--output', required=True); edit.add_argument('--encoding'); edit.add_argument('--force', action='store_true')
     diff = sub.add_parser('compare'); diff.add_argument('before'); diff.add_argument('after')
     diff.add_argument('--allowed-fields', nargs='+'); diff.add_argument('--encoding')
-    args = p.parse_args()
+
+    lint_p = sub.add_parser('lint-tags', help='Audit ASS override tag syntax, unclosed braces, trailing \\}, and duplicate block tags')
+    lint_p.add_argument('ass'); lint_p.add_argument('--encoding')
+
+    tqc_p = sub.add_parser('timing-qc', help='Audit dialogue CPS, flash cues, micro-gaps, and scene-cut bleeds with 1:N cluster immunity')
+    tqc_p.add_argument('ass'); tqc_p.add_argument('--styles', help='Comma-separated dialogue styles')
+    tqc_p.add_argument('--cuts-ms', type=int, nargs='*', help='Scene cut timestamps in ms')
+    tqc_p.add_argument('--max-cps', type=float, default=22.0)
+    tqc_p.add_argument('--min-duration-ms', type=int, default=350)
+    tqc_p.add_argument('--min-gap-ms', type=int, default=120)
+    tqc_p.add_argument('--cut-bleed-ms', type=int, default=120)
+    tqc_p.add_argument('--encoding')
+
+    fa_p = sub.add_parser('font-audit', help='Verify font family names, Vietnamese glyph coverage, and [Fonts] uuencoding')
+    fa_p.add_argument('ass'); fa_p.add_argument('--font-dir', action='append', default=[])
+    fa_p.add_argument('--encoding')
+
+    sa_p = sub.add_parser('series-audit', help='Compare multiple episode ASS files for Style, PlayRes, YCbCr Matrix, and Actor consistency')
+    sa_p.add_argument('ass_files', nargs='+'); sa_p.add_argument('--encoding')
+
+    args = p.parse_args(argv)
     try:
         if args.command == 'inspect':
             result = Document.read(args.ass, args.encoding).inventory()
         elif args.command == 'patch':
             result = patch(args.ass, args.plan, args.output, args.encoding, args.force)
-        else:
+        elif args.command == 'compare':
             result = compare(Document.read(args.before, args.encoding), Document.read(args.after, args.encoding), args.allowed_fields)
+        elif args.command == 'lint-tags':
+            result = lint_document_tags(Document.read(args.ass, args.encoding))
+        elif args.command == 'timing-qc':
+            result = audit_timing(
+                Document.read(args.ass, args.encoding), styles=args.styles, cuts_ms=args.cuts_ms,
+                max_cps=args.max_cps, min_duration_ms=args.min_duration_ms,
+                min_gap_ms=args.min_gap_ms, cut_bleed_ms=args.cut_bleed_ms
+            )
+        elif args.command == 'font-audit':
+            result = audit_fonts(Document.read(args.ass, args.encoding), font_dirs=args.font_dir)
+        elif args.command == 'series-audit':
+            result = audit_series(args.ass_files, encoding=args.encoding)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if result.get('scope_pass') is False else 0
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:

@@ -147,5 +147,145 @@ class MotionStudioTests(unittest.TestCase):
             self.assertTrue(out_ass.exists())
 
 
+
+    def test_transform_shape_projects_drawing_with_p_scale(self):
+        # Translate by (+10, +20) in screen pixels; in \p2 (scale=2), coordinates should shift by (+20, +40)
+        mat = [[1.0, 0.0, 10.0], [0.0, 1.0, 20.0], [0.0, 0.0, 1.0]]
+        res = motion_studio.transform_ass_drawing("m 0 0 l 20 0 20 10 0 10 c", mat, p_scale=2, precision=1)
+        self.assertEqual(res, "m 20 40 l 40 40 40 50 20 50 c")
+
+
+
+    def test_quad_to_ass3d_recovers_exact_perspective_parameters(self):
+        import math, numpy as np
+        def rot_x(a):
+            c, s = math.cos(a), math.sin(a)
+            return np.array([[1,0,0],[0,c,-s],[0,s,c]])
+        def rot_y(a):
+            c, s = math.cos(a), math.sin(a)
+            return np.array([[c,0,s],[0,1,0],[-s,0,c]])
+        def rot_z(a):
+            c, s = math.cos(a), math.sin(a)
+            return np.array([[c,-s,0],[s,c,0],[0,0,1]])
+        R = rot_y(-math.radians(-20.0)) @ rot_x(-math.radians(25.0)) @ rot_z(-math.radians(12.0))
+        d = 312.5
+        quad = []
+        for (u, v) in [(0,0), (200,0), (200,100), (0,100)]:
+            ux, vy = (u + 0.3 * v) * 1.2, v * 0.8
+            p3 = np.array([(520 - 480) + ux, (410 - 390) + vy, 0.0])
+            vr = R @ p3
+            w = d + vr[2]
+            quad.append([480 + vr[0]*d/w, 390 + vr[1]*d/w])
+        res = motion_studio.solve_ass_perspective_quad(quad, ref_w=200.0, ref_h=100.0, org_xy=[480.0, 390.0])
+        self.assertAlmostEqual(res["pos"][0], 520.0, places=2)
+        self.assertAlmostEqual(res["pos"][1], 410.0, places=2)
+        self.assertAlmostEqual(res["fscx"], 120.0, places=2)
+        self.assertAlmostEqual(res["fscy"], 80.0, places=2)
+        self.assertAlmostEqual(res["fax"], 0.3, places=4)
+        self.assertAlmostEqual(res["frx"], 25.0, places=2)
+        self.assertAlmostEqual(res["fry"], -20.0, places=2)
+        self.assertAlmostEqual(res["frz"], 12.0, places=2)
+
+    def test_text_to_shape_converts_vietnamese_glyphs_to_ass_drawing(self):
+        font_path = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+        if Path(font_path).exists():
+            res = motion_studio.text_to_ass_shape("Đêm", font_path, fontsize=64.0)
+            self.assertEqual(res["missing_glyphs"], [])
+            res_missing = motion_studio.text_to_ass_shape("Đẹp", font_path, fontsize=64.0)
+            self.assertEqual(res_missing["missing_glyphs"], ["ẹ"])
+            self.assertTrue(res["drawing"].startswith("m "))
+            self.assertIn(" b ", res["drawing"])
+            self.assertGreater(res["advance_width_px"], 50.0)
+
+    def test_clip_gradient_separates_border_and_slices_strips(self):
+        spec = {
+            "axis": "vertical",
+            "bounds": [100, 200, 300, 210],
+            "step_px": 5,
+            "accel": 1.0,
+            "colors_rgb": [[255, 0, 0], [0, 0, 255]],
+            "layer": 3,
+            "style": "Sign",
+            "start_ms": 1000,
+            "end_ms": 3000,
+            "pos": [200, 205],
+            "alignment": 5,
+            "text": "GRADIENT",
+            "separate_border_layer": True
+        }
+        res = motion_studio.generate_clip_gradient(spec)
+        self.assertEqual(res["strip_count"], 2)
+        self.assertEqual(res["total_events"], 3)  # 1 border underlay + 2 fill strips
+        self.assertIn("\\1a&HFF&", res["lines"][0])
+        self.assertIn("\\bord0\\shad0", res["lines"][1])
+        self.assertIn("\\clip(100,200,300,205)", res["lines"][1])
+        self.assertIn("\\clip(100,205,300,210)", res["lines"][2])
+
+
+
+    def test_extrapolate_tracking_series_picks_optimal_degree(self):
+        # Parabolic motion x(t) = 100 + 4*t + 0.1*t^2
+        fr = [0, 1, 2, 3, 4, 5, 6, 7]
+        vals = [100.0 + 4.0 * t + 0.1 * t**2 for t in fr]
+        res = motion_studio.extrapolate_tracking_series(fr, vals, count_extra=3, direction="end")
+        self.assertEqual(res["selected_polynomial_degree"], 2)
+        self.assertEqual(res["target_frames"], [8.0, 9.0, 10.0])
+        # t=8 => 100 + 32 + 6.4 = 138.4
+        self.assertAlmostEqual(res["extrapolated_values"][0], 138.4, places=2)
+
+    def test_wobble_and_wave_generation(self):
+        w_spec = {
+            "mode": "damped_harmonic",
+            "frames": 10,
+            "fps": 24.0,
+            "pos": [500, 400],
+            "amplitude_x": 10.0,
+            "amplitude_y": 5.0,
+            "amplitude_rot_deg": 4.0,
+            "freq_hz": 3.0,
+            "decay": 1.5
+        }
+        res_w = motion_studio.generate_wobble_animation(w_spec)
+        self.assertEqual(len(res_w["frames"]), 10)
+        self.assertIn("\\pos(", res_w["frames"][0]["ass_tag_snippet"])
+        self.assertIn("\\frz", res_w["frames"][0]["ass_tag_snippet"])
+
+        wave_spec = {
+            "text": "SÓNG",
+            "pos": [200, 300],
+            "amplitude_y": 20.0,
+            "wavelength_px": 200.0,
+            "freq_hz": 2.0,
+            "time_s": 0.25,
+            "char_advance_px": 35.0
+        }
+        res_wave = motion_studio.generate_wave_characters(wave_spec)
+        self.assertEqual(len(res_wave["characters"]), 4)
+        for c in res_wave["characters"]:
+            self.assertIn("\\frz", c["ass_tag_block"])
+            self.assertIn("\\pos(", c["ass_tag_block"])
+
+    def test_path_motion_and_envelope_warping(self):
+        # Symmetrical arc: peak at middle with tangent 0 deg
+        p_spec = {
+            "path": "m 100 800 b 300 200 700 200 900 800",
+            "keyframes": [{"time_ms": 0, "progress": 0.0}, {"time_ms": 1000, "progress": 1.0}],
+            "sample_times_ms": [0, 500, 1000]
+        }
+        res_path = motion_studio.animate_along_path(p_spec)
+        self.assertEqual(len(res_path["trajectory"]), 3)
+        self.assertAlmostEqual(res_path["trajectory"][1]["frz"], 0.0, places=1)
+        self.assertAlmostEqual(res_path["trajectory"][1]["pos"][0], 500.0, places=1)
+
+        # 4x4 Grid for envelope warp
+        grid = [[[i * 50.0, j * 25.0] for j in range(4)] for i in range(4)]
+        # Bulge center row
+        grid[1][1][1] -= 10.0
+        grid[2][1][1] -= 10.0
+        warped = motion_studio.deform_drawing_envelope("m 0 0 l 150 0 150 75 0 75 c", grid, p_scale=1)
+        self.assertTrue(warped.startswith("m "))
+        self.assertTrue(warped.endswith(" c"))
+
+
 if __name__ == '__main__':
     unittest.main()

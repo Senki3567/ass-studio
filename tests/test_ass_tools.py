@@ -108,5 +108,53 @@ class AssToolsContracts(unittest.TestCase):
         self.assertEqual(before, hashlib.sha256(self.source.read_bytes()).hexdigest())
 
 
+
+    def test_lint_tags_detects_trailing_backslash_duplicate_pos_and_nested_t(self):
+        bad_text = r"{\pos(100,200)\pos(300,400)\t(0,200,\t(0,100,\blur2))\}Xin chào"
+        res = ass_tools.lint_event_text(bad_text)
+        issue_kinds = {item["issue"] for item in res["issues"]}
+        self.assertIn("trailing_backslash_before_brace_close", issue_kinds)
+        self.assertIn("duplicate_singleton_tag_in_block", issue_kinds)
+        self.assertIn("nested_transform_tag", issue_kinds)
+        self.assertEqual(res["visible_text"], "Xin chào")
+
+    def test_timing_qc_respects_1_to_n_cluster_immunity_and_flags_cut_bleed(self):
+        sample_ass = """[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,48
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:01.25,Default,Ichika,0,0,0,,Câu mở đầu nối tiếp...
+Dialogue: 0,0:00:01.30,0:00:03.00,Default,Ichika,0,0,0,,phần hai của cùng lượt nói.
+Dialogue: 0,0:00:05.00,0:00:05.20,Default,Kaito,0,0,0,,Chớp!
+Dialogue: 0,0:00:05.26,0:00:07.05,Default,Remon,0,0,0,,Câu này kết thúc sát cảnh cắt.
+"""
+        doc = ass_tools.Document(sample_ass.encode("utf-8"))
+        report = ass_tools.audit_timing(doc, styles="Default", cuts_ms=[7000])
+        self.assertEqual(report["continuation_clusters_count"], 1)
+        types_by_line = [(i["line"], i["type"]) for i in report["issues"]]
+        # Line 9 (0:00:01.00 -> 0:00:01.25) is 250ms and has 50ms gap to line 10,
+        # but because it is in a 1:N cluster for Ichika, neither flash_cue nor micro_gap is raised!
+        self.assertNotIn((9, "flash_cue"), types_by_line)
+        self.assertNotIn((9, "micro_gap"), types_by_line)
+        # Line 11 (Kaito -> Remon) has both flash_cue (200ms) and micro_gap (60ms)
+        self.assertIn((11, "flash_cue"), types_by_line)
+        self.assertIn((11, "micro_gap"), types_by_line)
+        # Line 12 ends at 7050ms, bleeding 50ms past the 7000ms cut
+        self.assertIn((12, "cut_bleed_end"), types_by_line)
+
+    def test_series_audit_detects_cross_episode_style_divergence(self):
+        ep1 = self.root / "ep01.ass"
+        ep2 = self.root / "ep02.ass"
+        ep1.write_text(FIXTURE_TEXT, encoding="utf-8")
+        ep2.write_text(FIXTURE_TEXT.replace("Style: Main,Arial,42", "Style: Main,Arial,54"), encoding="utf-8")
+        report = ass_tools.audit_series([ep1, ep2])
+        self.assertIn("Main", report["style_divergences_across_episodes"])
+        self.assertEqual(report["episode_count"], 2)
+
+
 if __name__ == '__main__':
     unittest.main()

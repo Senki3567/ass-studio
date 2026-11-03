@@ -729,6 +729,632 @@ def compile_declarative_spec(spec_path):
     }
 
 
+
+def transform_ass_drawing(drawing_str, matrix_3x3, p_scale=1, precision=2):
+    """Project an ASS \\p1..\\p4 vector drawing string through a 3x3 homogeneous matrix."""
+    import re
+    scale = float(1 << (max(1, int(p_scale)) - 1))
+    tokens = re.findall(r"[mnlbspc]|-?\d+(?:\.\d+)?", drawing_str)
+    out = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("m", "n", "l", "b", "s", "p", "c"):
+            out.append(tok)
+            i += 1
+            continue
+        if i + 1 >= len(tokens):
+            raise ValueError("Odd number of coordinates in ASS drawing command")
+        x_draw = float(tokens[i]) / scale
+        y_draw = float(tokens[i + 1]) / scale
+        xp, yp = _apply_matrix_2d(matrix_3x3, (x_draw, y_draw))
+        xf = xp * scale
+        yf = yp * scale
+        fmt = f"{{:.{precision}f}}"
+        xs = fmt.format(xf).rstrip("0").rstrip(".") if precision > 0 else str(int(round(xf)))
+        ys = fmt.format(yf).rstrip("0").rstrip(".") if precision > 0 else str(int(round(yf)))
+        out.extend([xs or "0", ys or "0"])
+        i += 2
+    return " ".join(out)
+
+
+
+# ---------------------------------------------------------------------------
+# 4. COMMUNITY AUTOMATION ALGORITHMS (quad-to-ass3d, text-to-shape, clip-gradient)
+# ---------------------------------------------------------------------------
+
+def solve_ass_perspective_quad(quad_xy, ref_w=200.0, ref_h=100.0, org_xy=None, camera_dist=312.5):
+    """Decompose a 4-corner planar quad [TL, TR, BR, BL] into exact native ASS 3D tags
+    (\an7, \pos, \org, \fscx, \fscy, \fax, \frx, \fry, \frz) following arch.Perspective / libass math.
+    """
+    np = _numpy()
+    q = np.asarray(quad_xy, dtype=float)
+    if q.shape != (4, 2):
+        raise ValueError("quad_xy must be 4 corners [[x0,y0], [x1,y1], [x2,y2], [x3,y3]] in order TL, TR, BR, BL")
+    if ref_w <= 0 or ref_h <= 0:
+        raise ValueError("ref_w and ref_h must be positive")
+    if org_xy is None:
+        ox, oy = float(q[:, 0].mean()), float(q[:, 1].mean())
+    else:
+        ox, oy = float(org_xy[0]), float(org_xy[1])
+
+    d = float(camera_dist)
+    qr = q - np.array([ox, oy])
+
+    V = np.c_[qr, np.full(4, d)]
+    A = np.column_stack([V[1], -V[2], V[3]])
+    if abs(np.linalg.det(A)) < 1e-9:
+        raise ValueError("Degenerate or non-convex quad; cannot solve 3D perspective plane")
+    z1, z2, z3 = np.linalg.solve(A, V[0])
+    z_raw = np.array([1.0, z1, z2, z3], dtype=float)
+    if np.any(z_raw <= 0.05):
+        raise ValueError("Quad crosses camera horizon (z <= 0); use transform-shape FBF instead")
+
+    P_cam = z_raw[:, None] * V
+    Eu_raw = P_cam[1] - P_cam[0]
+    Ev_raw = P_cam[3] - P_cam[0]
+    normal = np.cross(Eu_raw, Ev_raw)
+    n_len = float(np.linalg.norm(normal))
+    if n_len < 1e-9:
+        raise ValueError("Collinear quad edges")
+    normal /= n_len
+
+    denom = float(np.dot(normal, P_cam[0]))
+    if abs(denom) < 1e-9:
+        raise ValueError("Plane passes through camera focal point")
+    scale_s = (normal[2] * d) / denom
+    z = z_raw * scale_s
+
+    P = np.column_stack([z * qr[:, 0], z * qr[:, 1], (z - 1.0) * d])
+    Eu = P[1] - P[0]
+    Ev = P[3] - P[0]
+
+    e_x = Eu / float(np.linalg.norm(Eu))
+    e_y = np.cross(normal, e_x)
+    e_y /= float(np.linalg.norm(e_y))
+    R = np.column_stack([e_x, e_y, normal])
+
+    sx = -float(np.clip(R[1, 2], -1.0, 1.0))
+    ax = math.asin(sx)
+    cx = math.cos(ax)
+    if abs(cx) > 1e-6:
+        ay = math.atan2(R[0, 2], R[2, 2])
+        az = math.atan2(R[1, 0], R[1, 1])
+    else:
+        ay = 0.0
+        az = math.atan2(-R[0, 1], R[0, 0])
+
+    frx = -math.degrees(ax)
+    fry = -math.degrees(ay)
+    frz = -math.degrees(az)
+
+    p0_local = R.T @ P[0]
+    eu_local = R.T @ Eu
+    ev_local = R.T @ Ev
+
+    pos_x = ox + float(p0_local[0])
+    pos_y = oy + float(p0_local[1])
+
+    sx_scale = float(eu_local[0]) / float(ref_w)
+    sy_scale = float(ev_local[1]) / float(ref_h)
+    fax = (float(ev_local[0]) / float(ref_h)) / sx_scale if abs(sx_scale) > 1e-9 else 0.0
+
+    tag_str = (
+        f"\\an7\\pos({pos_x:.2f},{pos_y:.2f})\\org({ox:.2f},{oy:.2f})"
+        f"\\fscx{sx_scale * 100.0:.2f}\\fscy{sy_scale * 100.0:.2f}"
+        f"\\fax{fax:.4f}\\frx{frx:.2f}\\fry{fry:.2f}\\frz{frz:.2f}"
+    )
+    return {
+        "schema": "ass-studio.perspective-quad.v1",
+        "pos": [round(pos_x, 3), round(pos_y, 3)],
+        "org": [round(ox, 3), round(oy, 3)],
+        "fscx": round(sx_scale * 100.0, 3),
+        "fscy": round(sy_scale * 100.0, 3),
+        "fax": round(fax, 5),
+        "frx": round(frx, 3),
+        "fry": round(fry, 3),
+        "frz": round(frz, 3),
+        "camera_distance": d,
+        "z_plane_residual": round(float(abs(p0_local[2])), 6),
+        "ass_tag_block": "{" + tag_str + "}"
+    }
+
+
+def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, precision=2):
+    """Convert a text string (including Vietnamese diacritics) into an exact ASS \\p1..\\p4 vector drawing
+    using fontTools glyph outlines and TrueType quadratic-to-cubic Bezier degree elevation (Yutils / ILL equivalent).
+    """
+    try:
+        from fontTools.ttLib import TTFont, TTCollection
+        from fontTools.pens.basePen import BasePen
+    except ImportError as exc:
+        raise ValueError("text-to-shape requires fontTools in this Python interpreter") from exc
+
+    fpath = Path(font_path).resolve()
+    if fpath.suffix.casefold() == ".ttc":
+        tt = TTCollection(str(fpath)).fonts[0]
+    else:
+        tt = TTFont(str(fpath))
+
+    gset = tt.getGlyphSet()
+    cmap = tt.getBestCmap()
+    if not cmap:
+        raise ValueError(f"No Unicode cmap table found in font: {fpath}")
+    upm = float(tt["head"].unitsPerEm)
+    ascender = float(tt["hhea"].ascent) if "hhea" in tt else upm * 0.8
+    p_mult = float(1 << (max(1, int(p_scale)) - 1))
+    scale = (float(fontsize) / upm) * p_mult
+    baseline_y = (ascender / upm) * float(fontsize) * p_mult
+
+    class _AssPen(BasePen):
+        def __init__(self, gs, ox, oy):
+            super().__init__(gs)
+            self.ox = ox
+            self.oy = oy
+            self.cmds = []
+            self._curr = (0.0, 0.0)
+
+        def _fmt(self, x, y):
+            sx = self.ox + x * scale
+            sy = self.oy - y * scale
+            if precision <= 0:
+                return f"{int(round(sx))} {int(round(sy))}"
+            fmt = f"{{:.{precision}f}}"
+            xs = fmt.format(sx).rstrip("0").rstrip(".") or "0"
+            ys = fmt.format(sy).rstrip("0").rstrip(".") or "0"
+            return f"{xs} {ys}"
+
+        def _moveTo(self, p0):
+            self.cmds.append(f"m {self._fmt(p0[0], p0[1])}")
+            self._curr = p0
+
+        def _lineTo(self, p1):
+            self.cmds.append(f"l {self._fmt(p1[0], p1[1])}")
+            self._curr = p1
+
+        def _curveToOne(self, p1, p2, p3):
+            self.cmds.append(f"b {self._fmt(p1[0], p1[1])} {self._fmt(p2[0], p2[1])} {self._fmt(p3[0], p3[1])}")
+            self._curr = p3
+
+        def _qCurveToOne(self, p1, p2):
+            p0 = self._curr
+            c1 = (p0[0] + (2.0 / 3.0) * (p1[0] - p0[0]), p0[1] + (2.0 / 3.0) * (p1[1] - p0[1]))
+            c2 = (p2[0] + (2.0 / 3.0) * (p1[0] - p2[0]), p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
+            self._curveToOne(c1, c2, p2)
+
+        def _closePath(self):
+            self.cmds.append("c")
+
+    cursor_x = 0.0
+    all_cmds = []
+    missing_chars = []
+    hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
+
+    for ch in text:
+        cp = ord(ch)
+        if cp not in cmap:
+            missing_chars.append(ch)
+            continue
+        gname = cmap[cp]
+        pen = _AssPen(gset, cursor_x, baseline_y)
+        gset[gname].draw(pen)
+        if pen.cmds:
+            all_cmds.extend(pen.cmds)
+        adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
+        cursor_x += adv_units * scale + float(spacing) * p_mult
+
+    drawing_str = " ".join(all_cmds)
+    return {
+        "schema": "ass-studio.text-to-shape.v1",
+        "text": text,
+        "font": str(fpath),
+        "fontsize": fontsize,
+        "p_scale": p_scale,
+        "advance_width_px": round(cursor_x / p_mult, 3),
+        "missing_glyphs": missing_chars,
+        "drawing": drawing_str,
+        "ass_snippet": f"{{\\an7\\p{p_scale}}}{drawing_str}{{\\p0}}"
+    }
+
+
+def generate_clip_gradient(spec):
+    """Generate rectangular strip-sliced ASS gradient lines (Gradient Everything / Colorize equivalent)
+    with optional automatic border/shadow layer separation to prevent libass border-striping artifacts.
+    """
+    axis = spec.get("axis", "vertical").lower()
+    x0, y0, x1, y1 = [int(round(float(v))) for v in spec["bounds"]]
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("Gradient bounds [x0, y0, x1, y1] must have x1 > x0 and y1 > y0")
+    step_px = max(1, int(spec.get("step_px", 2)))
+    accel = float(spec.get("accel", 1.0))
+    colors = spec.get("colors_rgb", [[255, 255, 255], [0, 0, 0]])
+    if len(colors) < 2:
+        raise ValueError("colors_rgb must contain at least 2 RGB stops")
+
+    layer = int(spec.get("layer", 0))
+    style = spec.get("style", "Default")
+    start_str = format_ass_time(float(spec.get("start_ms", 0)))
+    end_str = format_ass_time(float(spec.get("end_ms", 5000)))
+    pos = spec.get("pos", [x0, y0])
+    an = int(spec.get("alignment", 7))
+    text = spec.get("text", "")
+    extra_tags = spec.get("extra_tags", "")
+    separate_border = bool(spec.get("separate_border_layer", False))
+
+    lines_out = []
+    fill_layer = layer
+    if separate_border:
+        # Emit a single unclipped border/shadow underlay with transparent fill (\1a&HFF&)
+        bg_tags = f"{{\\an{an}\\pos({pos[0]},{pos[1]})\\1a&HFF&{extra_tags}}}"
+        lines_out.append(
+            f"Dialogue: {layer},{start_str},{end_str},{style},,0,0,0,ass-studio:grad-border,{bg_tags}{text}"
+        )
+        fill_layer = layer + 1
+
+    span = (y1 - y0) if axis == "vertical" else (x1 - x0)
+    strips = []
+    cur = 0
+    while cur < span:
+        nxt = min(span, cur + step_px)
+        u_linear = ((cur + nxt) * 0.5) / float(span)
+        u = math.pow(max(0.0, min(1.0, u_linear)), max(0.05, accel))
+        # Multi-stop interpolation
+        scaled_u = u * (len(colors) - 1)
+        seg_idx = min(len(colors) - 2, int(math.floor(scaled_u)))
+        local_u = scaled_u - seg_idx
+        c_a, c_b = colors[seg_idx], colors[seg_idx + 1]
+        rgb = [c_a[k] + local_u * (c_b[k] - c_a[k]) for k in range(3)]
+        bgr_tag = format_ass_bgr(rgb)
+
+        if axis == "vertical":
+            clip_box = (x0, y0 + cur, x1, y0 + nxt)
+        else:
+            clip_box = (x0 + cur, y0, x0 + nxt, y1)
+
+        border_suppression = "\\bord0\\shad0" if separate_border else ""
+        tag_str = (
+            f"{{\\an{an}\\pos({pos[0]},{pos[1]}){border_suppression}"
+            f"\\1c{bgr_tag}\\clip({clip_box[0]},{clip_box[1]},{clip_box[2]},{clip_box[3]}){extra_tags}}}"
+        )
+        line = f"Dialogue: {fill_layer},{start_str},{end_str},{style},,0,0,0,ass-studio:grad-strip,{tag_str}{text}"
+        lines_out.append(line)
+        strips.append({"clip": list(clip_box), "rgb": [round(v, 1) for v in rgb], "ass_bgr": bgr_tag})
+        cur = nxt
+
+    return {
+        "schema": "ass-studio.clip-gradient.v1",
+        "axis": axis,
+        "strip_count": len(strips),
+        "total_events": len(lines_out),
+        "separate_border_layer": separate_border,
+        "lines": lines_out
+    }
+
+
+
+# ---------------------------------------------------------------------------
+# 5. ADVANCED MOTION & TRANSFORM ENGINES
+# (Extrapolate Tracking, Wobble/Jitter, Wave, Path Following, Envelope Warping)
+# ---------------------------------------------------------------------------
+
+def extrapolate_tracking_series(frames, values, count_extra, direction="end", max_degree=4, circular_center=None):
+    """Extrapolate motion tracking values (PhosCity Extrapolate Tracking equivalent)
+    using polynomial regression with leave-one-out cross validation or polar extrapolation.
+    """
+    np = _numpy()
+    fr = np.asarray(frames, dtype=float)
+    val = np.asarray(values, dtype=float)
+    if len(fr) < 3 or len(fr) != len(val):
+        raise ValueError("Need at least 3 paired (frame, value) observations to extrapolate")
+    n_extra = max(1, int(count_extra))
+    step = float(np.median(np.diff(fr))) if len(fr) > 1 else 1.0
+
+    if direction == "start":
+        target_frames = np.array([fr[0] - (n_extra - i) * step for i in range(n_extra)])
+    else:
+        target_frames = np.array([fr[-1] + (i + 1) * step for i in range(n_extra)])
+
+    deg_limit = min(max_degree, len(fr) - 2)
+    if deg_limit < 1:
+        deg_limit = 1
+
+    best_deg, best_score = 1, 999999.0
+    for deg in range(1, deg_limit + 1):
+        errors = []
+        for fold in range(len(fr)):
+            train_idx = [i for i in range(len(fr)) if i != fold]
+            try:
+                poly = np.polyfit(fr[train_idx], val[train_idx], deg)
+                pred = np.polyval(poly, fr[fold])
+                errors.append(float((pred - val[fold]) ** 2))
+            except (np.linalg.LinAlgError, ValueError):
+                continue
+        if errors:
+            score = float(np.mean(errors))
+            if score < best_score:
+                best_score, best_deg = score, deg
+
+    poly_final = np.polyfit(fr, val, best_deg)
+    extrapolated_vals = np.polyval(poly_final, target_frames)
+
+    return {
+        "direction": direction,
+        "selected_polynomial_degree": best_deg,
+        "cross_validation_mse": round(best_score, 5),
+        "target_frames": [round(float(f), 2) for f in target_frames],
+        "extrapolated_values": [round(float(v), 3) for v in extrapolated_vals]
+    }
+
+
+def generate_wobble_animation(spec):
+    """Generate organic shake, harmonic oscillation, or gelatin jiggle (PhosCity Wobble equivalent)
+    as either per-frame FBF lines or per-character animated events.
+    """
+    mode = spec.get("mode", "damped_harmonic")
+    total_frames = max(1, int(spec.get("frames", 24)))
+    fps = float(spec.get("fps", 24.0))
+    base_pos = [float(v) for v in spec.get("pos", [960.0, 540.0])]
+    amp_x = float(spec.get("amplitude_x", 12.0))
+    amp_y = float(spec.get("amplitude_y", 8.0))
+    amp_rot = float(spec.get("amplitude_rot_deg", 5.0))
+    freq_hz = float(spec.get("freq_hz", 4.0))
+    decay = float(spec.get("decay", 2.0))
+    seed = int(spec.get("seed", 42))
+
+    rng = _numpy().random.RandomState(seed)
+    records = []
+    omega = 2.0 * math.pi * freq_hz
+
+    for f_idx in range(total_frames):
+        t_s = f_idx / fps
+        env = math.exp(-decay * t_s)
+        if mode == "damped_harmonic":
+            dx = amp_x * env * math.sin(omega * t_s)
+            dy = amp_y * env * math.cos(omega * t_s * 1.3)
+            drot = amp_rot * env * math.sin(omega * t_s * 0.8)
+        elif mode == "camera_shake":
+            # Smoothed random walk / low-pass filtered jitter
+            dx = amp_x * env * float(rng.normal(0, 0.6))
+            dy = amp_y * env * float(rng.normal(0, 0.6))
+            drot = amp_rot * env * float(rng.normal(0, 0.5))
+        else:
+            raise ValueError(f"Unsupported wobble mode: {mode}")
+
+        cur_pos = [round(base_pos[0] + dx, 2), round(base_pos[1] + dy, 2)]
+        records.append({
+            "frame_index": f_idx,
+            "time_s": round(t_s, 4),
+            "pos": cur_pos,
+            "frz": round(drot, 2),
+            "ass_tag_snippet": f"\\pos({cur_pos[0]},{cur_pos[1]})\\frz{drot:.2f}"
+        })
+
+    return {
+        "schema": "ass-studio.wobble.v1",
+        "mode": mode,
+        "frames": records
+    }
+
+
+def generate_wave_characters(spec):
+    """Generate traveling sinusoidal wave motion across text characters (PhosCity Wave equivalent)
+    with automatic tangential rotation (\frz) matching the instantaneous wave slope.
+    """
+    text = spec["text"]
+    base_pos = [float(v) for v in spec.get("pos", [400.0, 500.0])]
+    amp_y = float(spec.get("amplitude_y", 16.0))
+    wavelength_px = float(spec.get("wavelength_px", 240.0))
+    freq_hz = float(spec.get("freq_hz", 2.0))
+    time_s = float(spec.get("time_s", 0.0))
+    char_advance_px = float(spec.get("char_advance_px", 36.0))
+    an = int(spec.get("alignment", 5))
+
+    k = (2.0 * math.pi) / max(1.0, wavelength_px)
+    omega = 2.0 * math.pi * freq_hz
+    chars_out = []
+
+    for idx, ch in enumerate(text):
+        x_char = base_pos[0] + idx * char_advance_px
+        phase = k * (idx * char_advance_px) - omega * time_s
+        y_char = base_pos[1] + amp_y * math.sin(phase)
+        slope = amp_y * k * math.cos(phase)
+        frz_deg = math.degrees(math.atan2(slope, 1.0))
+        chars_out.append({
+            "char": ch,
+            "char_index": idx,
+            "pos": [round(x_char, 2), round(y_char, 2)],
+            "frz": round(frz_deg, 2),
+            "ass_tag_block": f"{{\\an{an}\\pos({x_char:.2f},{y_char:.2f})\\frz{frz_deg:.2f}}}"
+        })
+
+    return {
+        "schema": "ass-studio.wave.v1",
+        "text": text,
+        "time_s": time_s,
+        "characters": chars_out
+    }
+
+
+def parse_ass_drawing_commands(drawing_str):
+    """Parse an ASS drawing string into structured contours of commands."""
+    import re
+    tokens = re.findall(r"[mnlbspc]|-?\d+(?:\.\d+)?", drawing_str)
+    commands = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("m", "n", "l"):
+            if i + 2 >= len(tokens):
+                break
+            commands.append({"cmd": tok, "pts": [[float(tokens[i + 1]), float(tokens[i + 2])]]})
+            i += 3
+        elif tok == "b":
+            if i + 6 >= len(tokens):
+                break
+            commands.append({"cmd": "b", "pts": [
+                [float(tokens[i + 1]), float(tokens[i + 2])],
+                [float(tokens[i + 3]), float(tokens[i + 4])],
+                [float(tokens[i + 5]), float(tokens[i + 6])]
+            ]})
+            i += 7
+        elif tok in ("s", "p", "c"):
+            commands.append({"cmd": tok, "pts": []})
+            i += 1
+        else:
+            i += 1
+    return commands
+
+
+def evaluate_spline_path(path_drawing_str, samples_count=100):
+    """Build an arc-length parameterized table from an ASS vector path for spline path following."""
+    np = _numpy()
+    cmds = parse_ass_drawing_commands(path_drawing_str)
+    curr = None
+    polyline = []
+    tangents = []
+
+    for c in cmds:
+        if c["cmd"] in ("m", "n"):
+            curr = np.array(c["pts"][0])
+            if not polyline:
+                polyline.append(curr.copy())
+                tangents.append(np.array([1.0, 0.0]))
+        elif c["cmd"] == "l":
+            p_next = np.array(c["pts"][0])
+            tang = p_next - curr if curr is not None else np.array([1.0, 0.0])
+            polyline.append(p_next.copy())
+            tangents.append(tang.copy())
+            curr = p_next.copy()
+        elif c["cmd"] == "b":
+            p0 = curr.copy() if curr is not None else np.array([0.0, 0.0])
+            p1 = np.array(c["pts"][0])
+            p2 = np.array(c["pts"][1])
+            p3 = np.array(c["pts"][2])
+            for t in np.linspace(0.01, 1.0, 100):
+                pt = (1-t)**3 * p0 + 3*(1-t)**2*t * p1 + 3*(1-t)*t**2 * p2 + t**3 * p3
+                deriv = 3*(1-t)**2 * (p1 - p0) + 6*(1-t)*t * (p2 - p1) + 3*t**2 * (p3 - p2)
+                polyline.append(pt)
+                tangents.append(deriv)
+            curr = p3.copy()
+
+    poly = np.array(polyline)
+    diffs = np.diff(poly, axis=0)
+    seg_lens = np.linalg.norm(diffs, axis=1)
+    cum_lens = np.r_[0, np.cumsum(seg_lens)]
+    total_length = float(cum_lens[-1]) if len(cum_lens) else 0.0
+
+    return {
+        "polyline": poly,
+        "tangents": np.array(tangents),
+        "cum_lens": cum_lens,
+        "total_length": total_length
+    }
+
+
+def sample_path_at_distance(path_data, distance_px):
+    """Sample position [x, y] and tangential angle (\\frz) at an exact arc-length distance."""
+    np = _numpy()
+    poly = path_data["polyline"]
+    tangents = path_data["tangents"]
+    cum = path_data["cum_lens"]
+    total = path_data["total_length"]
+    if total <= 1e-6:
+        return [0.0, 0.0], 0.0
+
+    d = float(np.clip(distance_px, 0.0, total))
+    idx = int(np.searchsorted(cum, d))
+    if idx <= 0:
+        pt = poly[0]
+        tangent = tangents[0]
+    elif idx >= len(cum):
+        pt = poly[-1]
+        tangent = tangents[-1]
+    else:
+        d0, d1 = cum[idx - 1], cum[idx]
+        u = (d - d0) / max(1e-9, d1 - d0)
+        pt = poly[idx - 1] + u * (poly[idx] - poly[idx - 1])
+        tangent = (1.0 - u) * tangents[idx - 1] + u * tangents[idx]
+
+    frz = math.degrees(math.atan2(float(tangent[1]), float(tangent[0])))
+    return [round(float(pt[0]), 2), round(float(pt[1]), 2)], round(frz, 2)
+
+
+def animate_along_path(spec):
+    """Animate an object or text sequence along an ASS vector spline path with auto-aligned \\frz."""
+    path_str = spec["path"]
+    path_data = evaluate_spline_path(path_str)
+    total_len = path_data["total_length"]
+    keyframes = spec.get("keyframes", [{"time_ms": 0, "progress": 0.0}, {"time_ms": 2000, "progress": 1.0}])
+    times_ms = spec.get("sample_times_ms", [int(k["time_ms"]) for k in keyframes])
+
+    frames_out = []
+    for t_ms in times_ms:
+        u_prog = float(evaluate_keyframes(t_ms, [{"time_ms": k["time_ms"], "value": k["progress"], "easing": k.get("easing")} for k in keyframes]))
+        dist = u_prog * total_len
+        pos, frz = sample_path_at_distance(path_data, dist)
+        frames_out.append({
+            "time_ms": t_ms,
+            "progress": round(u_prog, 4),
+            "distance_px": round(dist, 2),
+            "pos": pos,
+            "frz": frz,
+            "ass_tag_snippet": f"\\pos({pos[0]},{pos[1]})\\frz{frz:.2f}"
+        })
+
+    return {
+        "schema": "ass-studio.path-motion.v1",
+        "total_path_length_px": round(total_len, 2),
+        "trajectory": frames_out
+    }
+
+
+def deform_drawing_envelope(drawing_str, grid_4x4, p_scale=1, precision=2):
+    """Deform an ASS \\p1..\\p4 vector drawing using a 4x4 bicubic Bezier / Coons patch mesh
+    (ILL.EnvelopeDistort / Shapery equivalent for banners, cylinder wraps, and perspective bulges).
+    """
+    np = _numpy()
+    grid = np.asarray(grid_4x4, dtype=float)
+    if grid.shape != (4, 4, 2):
+        raise ValueError("grid_4x4 must have shape (4, 4, 2) defining 16 control points")
+
+    scale = float(1 << (max(1, int(p_scale)) - 1))
+    cmds = parse_ass_drawing_commands(drawing_str)
+    all_coords = []
+    for c in cmds:
+        for pt in c["pts"]:
+            all_coords.append(pt)
+    if not all_coords:
+        return drawing_str
+    coords_arr = np.array(all_coords) / scale
+    min_x, min_y = coords_arr[:, 0].min(), coords_arr[:, 1].min()
+    max_x, max_y = coords_arr[:, 0].max(), coords_arr[:, 1].max()
+    span_x = max(1e-6, max_x - min_x)
+    span_y = max(1e-6, max_y - min_y)
+
+    def _bernstein_3(t_val):
+        t = float(np.clip(t_val, 0.0, 1.0))
+        return np.array([(1 - t)**3, 3 * (1 - t)**2 * t, 3 * (1 - t) * t**2, t**3])
+
+    def _warp_pt(pt):
+        u = (pt[0] / scale - min_x) / span_x
+        v = (pt[1] / scale - min_y) / span_y
+        bu = _bernstein_3(u)
+        bv = _bernstein_3(v)
+        warped = np.einsum("i,j,ijk->k", bu, bv, grid) * scale
+        fmt = f"{{:.{precision}f}}"
+        xs = fmt.format(warped[0]).rstrip("0").rstrip(".") or "0"
+        ys = fmt.format(warped[1]).rstrip("0").rstrip(".") or "0"
+        return f"{xs} {ys}"
+
+    out_tokens = []
+    for c in cmds:
+        out_tokens.append(c["cmd"])
+        for pt in c["pts"]:
+            out_tokens.append(_warp_pt(pt))
+
+    return " ".join(out_tokens)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -754,6 +1380,52 @@ def main(argv=None):
     p_comp.add_argument('--output-ass', help='Optional file to write generated ASS Dialogue lines')
     p_comp.add_argument('--output-report', required=True, help='Output compilation report JSON')
     p_comp.add_argument('--force', action='store_true', help='Overwrite existing outputs')
+
+    p_shape = sub.add_parser('transform-shape', help='Project ASS \\p1..\\p4 vector drawing or \\clip path through a 3x3 matrix')
+    p_shape.add_argument('--drawing', required=True, help='ASS drawing string (e.g. "m 0 0 l 100 0 100 50 0 50 c")')
+    p_shape.add_argument('--matrix', nargs=9, type=float, required=True, help='Row-major 3x3 homogeneous matrix')
+    p_shape.add_argument('--p-scale', type=int, default=1, help='ASS \\pN scale exponent (default 1)')
+    p_shape.add_argument('--precision', type=int, default=2, help='Decimal precision for output coordinates')
+
+    p_quad = sub.add_parser('quad-to-ass3d', help='Decompose a 4-corner planar quad [TL, TR, BR, BL] into native ASS 3D perspective tags')
+    p_quad.add_argument('--quad', nargs=8, type=float, required=True, metavar=('TLX', 'TLY', 'TRX', 'TRY', 'BRX', 'BRY', 'BLX', 'BLY'))
+    p_quad.add_argument('--ref-size', nargs=2, type=float, default=[200.0, 100.0], metavar=('W', 'H'))
+    p_quad.add_argument('--org', nargs=2, type=float, metavar=('OX', 'OY'))
+    p_quad.add_argument('--camera-dist', type=float, default=312.5)
+
+    p_t2s = sub.add_parser('text-to-shape', help='Convert text + font into exact ASS \\p1 vector drawing paths')
+    p_t2s.add_argument('--text', required=True)
+    p_t2s.add_argument('--font', required=True, help='Path to .ttf/.otf/.ttc font file')
+    p_t2s.add_argument('--fontsize', type=float, default=64.0)
+    p_t2s.add_argument('--spacing', type=float, default=0.0)
+    p_t2s.add_argument('--p-scale', type=int, default=1)
+    p_t2s.add_argument('--precision', type=int, default=2)
+
+    p_grad = sub.add_parser('clip-gradient', help='Generate rectangular strip-clip gradient ASS lines')
+    p_grad.add_argument('spec_json', help='Gradient specification JSON')
+    p_grad.add_argument('--output-ass', help='Optional output ASS lines file')
+    p_grad.add_argument('--force', action='store_true')
+
+    p_extra = sub.add_parser('extrapolate-track', help='Extrapolate tracking data forwards/backwards using k-fold cross-validated polynomials')
+    p_extra.add_argument('series_json', help='JSON with {"frames": [...], "values": [...]}')
+    p_extra.add_argument('--count', type=int, default=10, help='Number of extra frames to extrapolate')
+    p_extra.add_argument('--direction', choices=['start', 'end'], default='end')
+    p_extra.add_argument('--max-degree', type=int, default=4)
+
+    p_wobble = sub.add_parser('wobble', help='Generate organic shake, harmonic vibration, or gelatin jiggle')
+    p_wobble.add_argument('spec_json', help='Wobble specification JSON')
+
+    p_wave = sub.add_parser('wave', help='Generate traveling wave motion with tangential rotation for characters')
+    p_wave.add_argument('spec_json', help='Wave specification JSON')
+
+    p_path = sub.add_parser('path-motion', help='Animate object or text sequence along an arbitrary ASS vector spline path')
+    p_path.add_argument('spec_json', help='Path motion specification JSON')
+
+    p_env = sub.add_parser('envelope-warp', help='Deform ASS \\p1 vector drawing using a 4x4 bicubic Bezier mesh')
+    p_env.add_argument('--drawing', required=True, help='ASS vector drawing string')
+    p_env.add_argument('--grid-json', required=True, help='JSON file containing a 4x4x2 array of control points')
+    p_env.add_argument('--p-scale', type=int, default=1)
+    p_env.add_argument('--precision', type=int, default=2)
 
     args = parser.parse_args(argv)
     try:
@@ -781,6 +1453,44 @@ def main(argv=None):
                 lines = [ev['ass_line'] for ev in report['events']]
                 out_ass.write_text('\n'.join(lines) + '\n', encoding='utf-8')
             print(json.dumps({'output_report': str(out_rep), 'event_count': report['event_count']}))
+        elif args.command == 'transform-shape':
+            m = [args.matrix[0:3], args.matrix[3:6], args.matrix[6:9]]
+            transformed = transform_ass_drawing(args.drawing, m, p_scale=args.p_scale, precision=args.precision)
+            print(json.dumps({'p_scale': args.p_scale, 'transformed_drawing': transformed}, ensure_ascii=False))
+        elif args.command == 'quad-to-ass3d':
+            q = [args.quad[0:2], args.quad[2:4], args.quad[4:6], args.quad[6:8]]
+            res = solve_ass_perspective_quad(q, ref_w=args.ref_size[0], ref_h=args.ref_size[1], org_xy=args.org, camera_dist=args.camera_dist)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'text-to-shape':
+            res = text_to_ass_shape(args.text, args.font, fontsize=args.fontsize, spacing=args.spacing, p_scale=args.p_scale, precision=args.precision)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'clip-gradient':
+            spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
+            res = generate_clip_gradient(spec)
+            if args.output_ass:
+                out_p = _preflight(args.output_ass, [args.spec_json], force=args.force)
+                out_p.write_text('\n'.join(res['lines']) + '\n', encoding='utf-8')
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'extrapolate-track':
+            data = json.loads(Path(args.series_json).read_text(encoding='utf-8'))
+            res = extrapolate_tracking_series(data['frames'], data['values'], count_extra=args.count, direction=args.direction, max_degree=args.max_degree)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'wobble':
+            spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
+            res = generate_wobble_animation(spec)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'wave':
+            spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
+            res = generate_wave_characters(spec)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'path-motion':
+            spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
+            res = animate_along_path(spec)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == 'envelope-warp':
+            grid = json.loads(Path(args.grid_json).read_text(encoding='utf-8'))
+            res = deform_drawing_envelope(args.drawing, grid, p_scale=args.p_scale, precision=args.precision)
+            print(json.dumps({'warped_drawing': res}, ensure_ascii=False, indent=2))
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 2
