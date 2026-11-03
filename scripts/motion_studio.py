@@ -764,7 +764,7 @@ def transform_ass_drawing(drawing_str, matrix_3x3, p_scale=1, precision=2):
 # ---------------------------------------------------------------------------
 
 def solve_ass_perspective_quad(quad_xy, ref_w=200.0, ref_h=100.0, org_xy=None, camera_dist=312.5):
-    """Decompose a 4-corner planar quad [TL, TR, BR, BL] into exact native ASS 3D tags
+    r"""Decompose a 4-corner planar quad [TL, TR, BR, BL] into exact native ASS 3D tags
     (\an7, \pos, \org, \fscx, \fscy, \fax, \frx, \fry, \frz) following arch.Perspective / libass math.
     """
     np = _numpy()
@@ -1071,7 +1071,9 @@ def extrapolate_tracking_series(frames, values, count_extra, direction="end", ma
                 continue
         if errors:
             score = float(np.mean(errors))
-            if score < best_score:
+            if best_score < 1e-8:
+                break
+            if score < best_score * 0.95:
                 best_score, best_deg = score, deg
 
     poly_final = np.polyfit(fr, val, best_deg)

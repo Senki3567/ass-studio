@@ -1,0 +1,23 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Test and coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Operating System / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local work artifacts
+work/
+tmp/
+*.tmp

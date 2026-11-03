@@ -191,8 +191,8 @@ class MotionStudioTests(unittest.TestCase):
         if Path(font_path).exists():
             res = motion_studio.text_to_ass_shape("Đêm", font_path, fontsize=64.0)
             self.assertEqual(res["missing_glyphs"], [])
-            res_missing = motion_studio.text_to_ass_shape("Đẹp", font_path, fontsize=64.0)
-            self.assertEqual(res_missing["missing_glyphs"], ["ẹ"])
+            res_missing = motion_studio.text_to_ass_shape("Đẹp\u65e5\u672c\u8a9e", font_path, fontsize=64.0)
+            self.assertEqual(res_missing["missing_glyphs"], ["\u65e5", "\u672c", "\u8a9e"])
             self.assertTrue(res["drawing"].startswith("m "))
             self.assertIn(" b ", res["drawing"])
             self.assertGreater(res["advance_width_px"], 50.0)
