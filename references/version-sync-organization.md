@@ -61,3 +61,28 @@ Phân biệt đã review, đã patch, đã render, đã copy vào đích và đ�
 
 Lưu snapshot/manifest trước thao tác, gồm cả chỉnh sửa chưa commit của người dùng. Khi bản thử bị bác, khôi phục đúng snapshot hoặc đảo đúng delta do agent tạo trên các path đó. HEAD, remote và autosave là các phiên bản tham chiếu khác nhau, không mặc nhiên là trạng thái “trước khi bạn đụng vào”. Không dùng reset/checkout/pull để dọn render tạm hoặc sửa một ASS; có thể xóa mất chỉnh sửa chưa push/commit. Nếu không còn snapshot đủ để khôi phục chính xác, đối chiếu các bản còn lại và báo phần chưa chứng minh được; đừng gọi “nguyên trạng 100%” chỉ vì file mở lại được hoặc git status hợp lý.
 
+
+---
+
+## Giao thức Phẫu thuật Cục bộ (In-Place Sectional Slicing Protocol) cho File ASS Phức tạp
+
+### 1. Cấm hoàn toàn Rebuild/Rewrite Monolithic trên file đang sống
+Khi làm việc với các dự án lớn nhiều Fold (Fold 1 Hội thoại, Fold 2 Sign, Fold 3 Song/Karaoke, Fold 4 Extra):
+- **Tuyệt đối cấm** đọc toàn bộ file vào script rồi ghi đè nguyên khối (monolithic rewrite). Cách làm này sẽ:
+  - Phá vỡ các mốc snap mà người dùng đã tự tay vi chỉnh trực tiếp trong Aegisub.
+  - Xóa sạch cấu trúc thẻ đóng/mở Fold nội bộ Aegisub (`{=...}`).
+  - Làm trôi các dòng cut vắt ngang mốc (cut-straddling lines).
+- **Quy tắc bất di bất dịch**:
+  - **Cô lập Fold bất khả xâm phạm**: Fold nào người dùng đã duyệt/sửa (đặc biệt Fold 1 Hội thoại) phải được bảo vệ nguyên vẹn 100% byte-for-byte.
+  - **Phẫu thuật theo section**: Chỉ đọc và ghi cục bộ đúng đoạn cần sửa (Fold 2 Sign hoặc Fold 3 Song) bằng phương pháp stream slicing hoặc in-place replacement.
+  - **Kiểm tra SHA256 & byte-check**: Trước và sau mọi thao tác, so sánh hash hoặc line-by-line của các Fold không liên quan để đảm bảo không một byte nào bị xê dịch ngoài ý muốn.
+
+### 2. Xác thực bản chất nội dung trước khi cắt gọt (Cut Verification Protocol)
+Khi một nhóm sự kiện (Sign, Typeset, Credits, MV) bị vượt thời lượng video đích (ví dụ sau khi cộng offset BD thì timestamp vượt quá thời lượng video BD):
+- **Cấm giả định mù quáng**: Không được vội kết luận là do timing sai, cũng không được tùy tiện xóa bỏ hàng ngàn dòng mà không có bằng chứng hình ảnh.
+- **Quy trình thẩm định 3 bước bắt buộc**:
+  1. **Khảo sát frame thực tế**: Trích xuất các frame video tại mốc kết thúc của video nguồn (WEB) và video đích (BD).
+  2. **So sánh cấu trúc phân cảnh**: Đối chiếu xem đoạn nội dung đó (ví dụ MV cuối phim, cuộn credit) có thực sự xuất hiện trong bản video đích hay đã bị cắt bỏ hoàn toàn bởi nhà sản xuất đĩa Blu-ray.
+  3. **Xử lý an toàn**:
+     - Nếu nội dung thực sự bị cắt bỏ trong video đích: Phân loại rõ ràng và xóa bỏ hoặc chuyển thành `Comment:` kèm nhãn ghi chú nguồn gốc (ví dụ `[WEB Only - Không xuất hiện trong BD]`).
+     - Nếu chỉ rơi vào màn hình đen (black screen) cuối phim: Chuyển sang `Comment:` để không làm rác log render.

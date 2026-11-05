@@ -158,3 +158,39 @@ Dialogue: 0,0:00:05.26,0:00:07.05,Default,Remon,0,0,0,,Câu này kết thúc sá
 
 if __name__ == '__main__':
     unittest.main()
+
+class TestSyncFBF(unittest.TestCase):
+    def test_sync_fbf_theorem_coverage(self):
+        # Fixture with FBF line of duration 10ms (0.01s)
+        text = """[Script Info]\r
+Title: FBF Test\r
+ScriptType: v4.00+\r
+PlayResX: 1920\r
+PlayResY: 1080\r
+\r
+[V4+ Styles]\r
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\r
+\r
+[Events]\r
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r
+Dialogue: 0,0:00:00.00,0:00:00.01,Default,,0,0,0,,Frame 0\r
+Dialogue: 0,0:00:00.04,0:00:00.05,Default,,0,0,0,,Frame 1\r
+"""
+        with tempfile.TemporaryDirectory() as td:
+            in_p = Path(td) / "in.ass"
+            out_p = Path(td) / "out.ass"
+            in_p.write_bytes(text.encode('utf-8'))
+            
+            doc = ass_tools.Document.read(str(in_p))
+            res = ass_tools.sync_fbf_document(doc, offset_frames=3711, output_path=str(out_p))
+            self.assertEqual(res['synced_events'], 2)
+            
+            out_doc = ass_tools.Document.read(str(out_p))
+            # Verify frame 0: 3711 * 1001 / 24000 = 154.779625s -> pts_ms = 154780 ms -> st_cs = 15478 -> 2:34.78
+            ev0 = out_doc.events[13]
+            self.assertEqual(ev0.data()["Start"], "0:02:34.78")
+            self.assertEqual(ev0.data()["End"], "0:02:34.79")
+            ev1 = out_doc.events[14]
+            self.assertEqual(ev1.data()['Start'], '0:02:34.82')
+            self.assertEqual(ev1.data()['End'], '0:02:34.83')

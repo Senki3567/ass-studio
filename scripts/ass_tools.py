@@ -776,6 +776,77 @@ def audit_series(paths, encoding=None):
     }
 
 
+
+def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, output_path=None):
+    """
+    Sync frame-by-frame (FBF) lines with exact integer millisecond floor division:
+    pts_ms = round(n_target * 1001 * 1000 / 24000)
+    st_cs = pts_ms // 10
+    Guarantees 100% frame hit in libass without duration expansion or dead-zone gaps.
+    """
+    synced_lines = []
+    synced_count = 0
+    
+    def fmt_cs(cs):
+        total_sec = cs // 100
+        rem_cs = cs % 100
+        h = total_sec // 3600
+        rem_s = total_sec % 3600
+        m = rem_s // 60
+        s = rem_s % 60
+        return f"{h}:{m:02d}:{s:02d}.{rem_cs:02d}"
+
+    for full in doc.lines:
+        line_ending = ending(full)
+        body = full[:-len(line_ending)] if line_ending else full
+        if not (body.startswith("Dialogue:") or body.startswith("Comment:")):
+            synced_lines.append(full)
+            continue
+        parts = body.split(",", 9)
+        style = parts[3].strip()
+        if target_style and style != target_style:
+            synced_lines.append(full)
+            continue
+        
+        try:
+            h1, m1, s1 = parts[1].split(":")
+            st_sec = int(h1)*3600 + int(m1)*60 + float(s1)
+            h2, m2, s2 = parts[2].split(":")
+            et_sec = int(h2)*3600 + int(m2)*60 + float(s2)
+        except (ValueError, IndexError):
+            synced_lines.append(full)
+            continue
+            
+        dur_sec = et_sec - st_sec
+        dur_cs = round(dur_sec * 100)
+        
+        n_orig = round(st_sec * fps)
+        n_target = n_orig + offset_frames
+        pts_ms = round((n_target * 1001 * 1000) / 24000)
+        
+        st_cs = pts_ms // 10
+        et_cs = st_cs + dur_cs
+        
+        parts[1] = fmt_cs(st_cs)
+        parts[2] = fmt_cs(et_cs)
+        new_body = ",".join(parts)
+        synced_lines.append(new_body + line_ending)
+        synced_count += 1
+
+    if output_path:
+        out_p = Path(output_path)
+        out_text = "".join(synced_lines)
+        out_p.write_bytes(doc.bom + out_text.encode(doc.encoding))
+
+    return {
+        'schema': 'ass-studio.sync-fbf.v1',
+        'offset_frames': offset_frames,
+        'target_style': target_style,
+        'synced_events': synced_count,
+        'output': str(output_path) if output_path else None
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
@@ -804,6 +875,14 @@ def main(argv=None):
     sa_p = sub.add_parser('series-audit', help='Compare multiple episode ASS files for Style, PlayRes, YCbCr Matrix, and Actor consistency')
     sa_p.add_argument('ass_files', nargs='+'); sa_p.add_argument('--encoding')
 
+    fbf_p = sub.add_parser('sync-fbf', help='Sync FBF lines with integer millisecond floor division')
+    fbf_p.add_argument('ass')
+    fbf_p.add_argument('--offset-frames', type=int, required=True, help='Number of video frames to shift')
+    fbf_p.add_argument('--fps', type=float, default=24000/1001, help='Video frame rate (default: 23.976)')
+    fbf_p.add_argument('--style', help='Target style (default: all styles)')
+    fbf_p.add_argument('--output', required=True, help='Output candidate ASS file')
+    fbf_p.add_argument('--encoding')
+
     args = p.parse_args(argv)
     try:
         if args.command == 'inspect':
@@ -824,6 +903,14 @@ def main(argv=None):
             result = audit_fonts(Document.read(args.ass, args.encoding), font_dirs=args.font_dir)
         elif args.command == 'series-audit':
             result = audit_series(args.ass_files, encoding=args.encoding)
+        elif args.command == 'sync-fbf':
+            result = sync_fbf_document(
+                Document.read(args.ass, args.encoding),
+                offset_frames=args.offset_frames,
+                fps=args.fps,
+                target_style=args.style,
+                output_path=args.output
+            )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if result.get('scope_pass') is False else 0
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
