@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Deep Production Bridge between VectorCraft / EffectCraft and ASS Studio.
+r"""Deep Production Bridge between VectorCraft / EffectCraft and ASS Studio.
 
 Provides subcommands:
   check              - Verify tool binaries, Snap confinement, and bridge status.
   svg-to-ass         - Parse SVG paths (supporting M, L, H, V, C, S, Q, T, Z) with
                        automatic quadratic-to-cubic degree elevation, coordinate scaling,
-                       and formatting into ASS \\p1 drawing or \\clip(m...) tags.
+                       and formatting into ASS \p1 drawing or \clip(m...) tags.
   extract-keyframes  - Run ExtendScript in EffectCraft to sample high-precision layer
                        transformations (Position, Scale, Rotation, Opacity) at video PTS intervals.
-  keyframes-to-ass   - Convert sampled keyframe stream into adaptive multi-segment \\t
-                       (via curve simplification) or cadence-locked FBF lines.
+  keyframes-to-ass   - Convert sampled keyframe stream into valid ASS tags (\move + multi-segment \t
+                       for property interpolation, or cadence-locked FBF lines for curved paths).
   render-compare     - Render a reference frame from EffectCraft, render the ASS candidate
                        via libass_render.py, and generate visual difference metrics.
 """
@@ -47,7 +47,7 @@ def check_subcommand(args):
 
         workdir = get_snap_workdir(snap_app)
         can_write = os.access(workdir, os.W_OK)
-        
+
         info = {
             "status": "OK",
             "path": full_path,
@@ -55,7 +55,6 @@ def check_subcommand(args):
             "sandbox_writable": can_write
         }
 
-        # Check command execution
         try:
             if name == "EffectCraft":
                 out = subprocess.check_output(
@@ -64,7 +63,7 @@ def check_subcommand(args):
                 )
                 info["extendscript_engine"] = "OK" if "2" in out else "UNEXPECTED"
             else:
-                out = subprocess.check_output(
+                subprocess.check_output(
                     [full_path, "commands"],
                     stderr=subprocess.PIPE, text=True, timeout=5
                 )
@@ -82,9 +81,6 @@ def check_subcommand(args):
 def quad_to_cubic(p0, p1, p2):
     """Elevate Quadratic Bezier (p0, p1, p2) to Cubic Bezier (c1, c2, p2)."""
     c1 = (p0[0] + (2.0 / 3.0) * (p1[0] - p0[0]), p0[1] + (2.0 / 3.0) * (p1[1] - p0[1]))
-    c2 = (p2[0] + (2.0 / 3.0) * (p1[2] if len(p1) > 2 else p1[0] - (p2[0] - p1[0])),
-          p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
-    # Proper formula: c2 = p2 + 2/3 * (p1 - p2)
     c2 = (p2[0] + (2.0 / 3.0) * (p1[0] - p2[0]), p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
     return c1, c2, p2
 
@@ -97,7 +93,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
     def fmt(val):
         if decimals == 0:
             return str(int(round(val)))
-        return f"{val:.{decimals}f}".rstrip("0").rstrip(".")
+        return f"{val:.{decimals}f}".rstrip("0").rstrip(".") or "0"
 
     def tx(x):
         return fmt(x * scale_x + offset_x)
@@ -180,7 +176,6 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("S", "s"):
-            # Smooth cubic
             x2 = float(tokens[i])
             y2 = float(tokens[i + 1])
             x = float(tokens[i + 2])
@@ -203,7 +198,6 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("Q", "q"):
-            # Quadratic Bezier elevated to Cubic
             x1 = float(tokens[i])
             y1 = float(tokens[i + 1])
             x = float(tokens[i + 2])
@@ -220,7 +214,6 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("T", "t"):
-            # Smooth quadratic elevated to Cubic
             x = float(tokens[i])
             y = float(tokens[i + 1])
             i += 2
@@ -270,21 +263,20 @@ def svg_to_ass_subcommand(args):
         offset_x=args.offset_x,
         offset_y=args.offset_y,
         decimals=args.decimals
-    )
+    ).strip()
+
+    body = ass_drawing if ass_drawing.startswith("m ") else f"m {ass_drawing}"
 
     if args.format == "clip":
-        tag = f"\\clip(m {ass_drawing})"
-        print(tag)
+        print(f"\\clip({body})")
     elif args.format == "iclip":
-        tag = f"\\iclip(m {ass_drawing})"
-        print(tag)
+        print(f"\\iclip({body})")
     elif args.format == "dialogue":
         pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
-        line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{ass_drawing}{{\\p0}}"
+        line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{body}{{\\p0}}"
         print(line)
     else:
-        # Raw drawing string
-        print(ass_drawing)
+        print(body)
     return 0
 
 
@@ -320,7 +312,7 @@ def extract_keyframes_subcommand(args):
             var fps = {args.fps};
             var dt = 1.0 / fps;
             var samples = [];
-            
+
             var posProp = layer.property("Position");
             var rotProp = layer.property("Rotation");
             var scaleProp = layer.property("Scale");
@@ -331,7 +323,7 @@ def extract_keyframes_subcommand(args):
                 var r = rotProp ? rotProp.valueAtTime(t, false) : 0;
                 var s = scaleProp ? scaleProp.valueAtTime(t, false) : [100, 100, 100];
                 var o = opProp ? opProp.valueAtTime(t, false) : 100;
-                
+
                 samples.push({{
                     "time": parseFloat(t.toFixed(4)),
                     "x": parseFloat(p[0].toFixed(2)),
@@ -381,8 +373,50 @@ def extract_keyframes_subcommand(args):
         return 1
 
 
+def _sec_to_ass(s):
+    if s < 0:
+        s = 0.0
+    total_cs = int(math.floor(s * 100.0 + 1e-9))
+    cs = total_cs % 100
+    total_s = total_cs // 100
+    sec = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h}:{m:02d}:{sec:02d}.{cs:02d}"
+
+
+def _emit_fbf_lines(keyframes, style, text):
+    lines = []
+    for i in range(len(keyframes) - 1):
+        k1 = keyframes[i]
+        k2 = keyframes[i + 1]
+        t1 = float(k1["time"])
+        t2 = float(k2["time"])
+
+        x = float(k1.get("x", 0.0))
+        y = float(k1.get("y", 0.0))
+        rot = float(k1.get("rot", 0.0))
+        sx = float(k1.get("scale_x", 100.0))
+        sy = float(k1.get("scale_y", 100.0))
+        op = float(k1.get("opacity", 100.0))
+        alpha_hex = f"&H{int(round((1.0 - op / 100.0) * 255)):02X}&"
+
+        tag = f"{{\\pos({x:.2f},{y:.2f})"
+        if abs(rot) > 1e-3:
+            tag += f"\\frz{rot:.2f}"
+        if abs(sx - 100.0) > 1e-3 or abs(sy - 100.0) > 1e-3:
+            tag += f"\\fscx{sx:.1f}\\fscy{sy:.1f}"
+        if op < 100.0 - 1e-3:
+            tag += f"\\alpha{alpha_hex}"
+        tag += "}"
+
+        lines.append(f"Dialogue: 0,{_sec_to_ass(t1)},{_sec_to_ass(t2)},{style},,0,0,0,,{tag}{text}")
+    return lines
+
+
 def keyframes_to_ass_subcommand(args):
-    """Compile sampled keyframes into ASS tags."""
+    """Compile sampled keyframes into valid ASS tags (never placing \\pos inside \\t)."""
     in_file = Path(args.json_file)
     if not in_file.exists():
         print(f"Error: {in_file} does not exist.", file=sys.stderr)
@@ -394,77 +428,140 @@ def keyframes_to_ass_subcommand(args):
         return 1
 
     if args.mode == "fbf":
-        lines = []
-        fps = args.fps
-        for i in range(len(keyframes) - 1):
-            k1 = keyframes[i]
-            k2 = keyframes[i + 1]
-            t1 = k1["time"]
-            t2 = k2["time"]
+        print("\n".join(_emit_fbf_lines(keyframes, args.style, args.text)))
+        return 0
 
-            def sec_to_ass(s):
-                h = int(s // 3600)
-                m = int((s % 3600) // 60)
-                sec = s % 60
-                return f"{h}:{m:02d}:{sec:05.2f}"
+    k0 = keyframes[0]
+    k_end = keyframes[-1]
+    t0 = float(k0.get("time", 0.0))
+    t_end = float(k_end.get("time", t0))
+    dt_total = max(1e-6, t_end - t0)
 
-            x = k1.get("x", 0.0)
-            y = k1.get("y", 0.0)
-            rot = k1.get("rot", 0.0)
-            sx = k1.get("scale_x", 100.0)
-            sy = k1.get("scale_y", 100.0)
-            op = k1.get("opacity", 100.0)
-            alpha_hex = f"&H{int(round((1.0 - op / 100.0) * 255)):02X}&"
+    x0, y0 = float(k0.get("x", 0.0)), float(k0.get("y", 0.0))
+    x1, y1 = float(k_end.get("x", x0)), float(k_end.get("y", y0))
 
-            tag = f"{{\\pos({x:.2f},{y:.2f})"
-            if rot != 0:
-                tag += f"\\frz{rot:.2f}"
-            if sx != 100 or sy != 100:
-                tag += f"\\fscx{sx:.1f}\\fscy{sy:.1f}"
-            if op < 100:
-                tag += f"\\alpha{alpha_hex}"
-            tag += "}"
+    max_dev_px = 0.0
+    for k in keyframes[1:-1]:
+        u = (float(k.get("time", t0)) - t0) / dt_total
+        lx = x0 + u * (x1 - x0)
+        ly = y0 + u * (y1 - y0)
+        dev = math.hypot(float(k.get("x", lx)) - lx, float(k.get("y", ly)) - ly)
+        max_dev_px = max(max_dev_px, dev)
 
-            lines.append(f"Dialogue: 0,{sec_to_ass(t1)},{sec_to_ass(t2)},{args.style},,0,0,0,,{tag}{args.text}")
-        print("\n".join(lines))
+    if max_dev_px > getattr(args, "linear_tol_px", 1.5) and getattr(args, "strict_linear", False):
+        print(
+            f"Warning: Trajectory deviates by {max_dev_px:.2f}px from straight line; "
+            "falling back to FBF because libass cannot interpolate \\pos inside \\t().",
+            file=sys.stderr
+        )
+        print("\n".join(_emit_fbf_lines(keyframes, args.style, args.text)))
+        return 0
+
+    base_rot = float(k0.get("rot", 0.0))
+    base_sx = float(k0.get("scale_x", 100.0))
+    base_sy = float(k0.get("scale_y", 100.0))
+    base_op = float(k0.get("opacity", 100.0))
+    base_t_ms = int(round(t0 * 1000))
+    end_t_ms = int(round(t_end * 1000))
+
+    if math.hypot(x1 - x0, y1 - y0) > 1e-2:
+        init_tag = f"\\move({x0:.2f},{y0:.2f},{x1:.2f},{y1:.2f},0,{max(0, end_t_ms - base_t_ms)})"
     else:
-        # Multi-segment \t
-        k0 = keyframes[0]
-        base_x = k0.get("x", 0.0)
-        base_y = k0.get("y", 0.0)
-        base_rot = k0.get("rot", 0.0)
-        base_sx = k0.get("scale_x", 100.0)
-        base_sy = k0.get("scale_y", 100.0)
-        base_t_ms = int(k0.get("time", 0.0) * 1000)
+        init_tag = f"\\pos({x0:.2f},{y0:.2f})"
 
-        t_tags = []
-        for i in range(1, len(keyframes)):
-            k_prev = keyframes[i - 1]
-            k_curr = keyframes[i]
-            t1 = int(k_prev.get("time", 0.0) * 1000) - base_t_ms
-            t2 = int(k_curr.get("time", 0.0) * 1000) - base_t_ms
-            x = k_curr.get("x", base_x)
-            y = k_curr.get("y", base_y)
-            rot = k_curr.get("rot", 0.0)
-            sx = k_curr.get("scale_x", 100.0)
-            sy = k_curr.get("scale_y", 100.0)
+    if abs(base_rot) > 1e-3:
+        init_tag += f"\\frz{base_rot:.2f}"
+    if abs(base_sx - 100.0) > 1e-3 or abs(base_sy - 100.0) > 1e-3:
+        init_tag += f"\\fscx{base_sx:.1f}\\fscy{base_sy:.1f}"
+    if base_op < 100.0 - 1e-3:
+        alpha_hex = f"&H{int(round((1.0 - base_op / 100.0) * 255)):02X}&"
+        init_tag += f"\\alpha{alpha_hex}"
 
-            inner = f"\\pos({x:.2f},{y:.2f})"
-            if rot != base_rot:
-                inner += f"\\frz{rot:.2f}"
-            if sx != base_sx or sy != base_sy:
-                inner += f"\\fscx{sx:.1f}\\fscy{sy:.1f}"
+    t_tags = []
+    prev_rot, prev_sx, prev_sy, prev_op = base_rot, base_sx, base_sy, base_op
+    for i in range(1, len(keyframes)):
+        k_prev = keyframes[i - 1]
+        k_curr = keyframes[i]
+        t1 = int(round(float(k_prev.get("time", t0)) * 1000)) - base_t_ms
+        t2 = int(round(float(k_curr.get("time", t0)) * 1000)) - base_t_ms
+        rot = float(k_curr.get("rot", prev_rot))
+        sx = float(k_curr.get("scale_x", prev_sx))
+        sy = float(k_curr.get("scale_y", prev_sy))
+        op = float(k_curr.get("opacity", prev_op))
+
+        inner = ""
+        if abs(rot - prev_rot) > 1e-3:
+            inner += f"\\frz{rot:.2f}"
+            prev_rot = rot
+        if abs(sx - prev_sx) > 1e-3 or abs(sy - prev_sy) > 1e-3:
+            inner += f"\\fscx{sx:.1f}\\fscy{sy:.1f}"
+            prev_sx, prev_sy = sx, sy
+        if abs(op - prev_op) > 1e-3:
+            alpha_hex = f"&H{int(round((1.0 - op / 100.0) * 255)):02X}&"
+            inner += f"\\alpha{alpha_hex}"
+            prev_op = op
+        if inner:
             t_tags.append(f"\\t({t1},{t2},{inner})")
 
-        init_tag = f"\\pos({base_x:.2f},{base_y:.2f})"
-        if base_rot != 0:
-            init_tag += f"\\frz{base_rot:.2f}"
-        if base_sx != 100 or base_sy != 100:
-            init_tag += f"\\fscx{base_sx:.1f}\\fscy{base_sy:.1f}"
+    full_tag = f"{{{init_tag}{''.join(t_tags)}}}"
+    print(f"{full_tag}{args.text}")
+    return 0
 
-        full_tag = f"{{{init_tag}{''.join(t_tags)}}}"
-        print(f"{full_tag}{args.text}")
 
+def render_compare_subcommand(args):
+    """Render reference frame from EffectCraft (or use pre-rendered PNG), render ASS candidate via libass_render, and diff via visual_evidence."""
+    scripts_dir = Path(__file__).resolve().parent
+    out_dir = Path(args.output).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    time_ms = int(round(float(args.time_s) * 1000))
+
+    if args.ec_png:
+        ec_png = Path(args.ec_png).resolve()
+        if not ec_png.exists():
+            print(f"Error: EffectCraft reference PNG not found: {ec_png}", file=sys.stderr)
+            return 1
+    else:
+        ec_bin = shutil.which("/snap/bin/effectcraft.cli") or shutil.which("effectcraft.cli")
+        if not ec_bin:
+            print("Error: effectcraft.cli not found and --ec-png was not supplied.", file=sys.stderr)
+            return 1
+        snap_work = get_snap_workdir("effectcraft")
+        ec_png = snap_work / f"ec_ref_{time_ms}ms.png"
+        cmd = [ec_bin]
+        if args.project:
+            cmd.extend(["--project", str(Path(args.project).resolve())])
+        cmd.extend(["render-frame", "--time", str(args.time_s), "--out", str(ec_png)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0 or not ec_png.exists():
+            print(f"Error rendering frame in EffectCraft: {proc.stderr}", file=sys.stderr)
+            return 1
+
+    rgba_dir = out_dir / "ass_rgba"
+    render_rep = out_dir / "libass_render.json"
+    libass_cmd = [
+        sys.executable, str(scripts_dir / "libass_render.py"),
+        str(Path(args.ass).resolve()),
+        "--size", args.size,
+        "--times-ms", str(time_ms),
+        "--png-dir", str(rgba_dir),
+        "--report", str(render_rep),
+        "--force"
+    ]
+    for fd in (args.font_dir or []):
+        libass_cmd.extend(["--font-dir", fd])
+
+    proc_ass = subprocess.run(libass_cmd, capture_output=True, text=True)
+    if proc_ass.returncode != 0:
+        print(f"Error rendering ASS via libass_render.py: {proc_ass.stderr}", file=sys.stderr)
+        return proc_ass.returncode
+
+    ass_png = rgba_dir / f"render_0000_{time_ms}.png"
+    sys.path.insert(0, str(scripts_dir))
+    import visual_evidence
+    diff_report = visual_evidence.compare_images(
+        ec_png, ass_png, out_dir, roi=args.roi, force=True
+    )
+    print(json.dumps(diff_report, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -505,6 +602,19 @@ def main():
     p_kf.add_argument("--fps", type=float, default=23.976)
     p_kf.add_argument("--style", default="Sign_Motion")
     p_kf.add_argument("--text", default="TYPESET_SIGN")
+    p_kf.add_argument("--linear-tol-px", type=float, default=1.5, help="Linearity tolerance in pixels")
+    p_kf.add_argument("--strict-linear", action="store_true", help="Automatically fall back to FBF if path is curved")
+
+    # render-compare
+    p_rc = subparsers.add_parser("render-compare", help="Compare EffectCraft reference render against libass candidate")
+    p_rc.add_argument("ass", help="Candidate ASS file")
+    p_rc.add_argument("--time-s", type=float, required=True, help="Timestamp in seconds")
+    p_rc.add_argument("--project", help="Path to EffectCraft .ecproj file")
+    p_rc.add_argument("--ec-png", help="Pre-rendered EffectCraft reference PNG (optional)")
+    p_rc.add_argument("--font-dir", action="append", default=[], help="Font directory for libass")
+    p_rc.add_argument("--size", default="1920x1080", help="Render resolution WIDTHxHEIGHT")
+    p_rc.add_argument("--roi", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
+    p_rc.add_argument("--output", required=True, help="Output directory for diff artifacts")
 
     args = parser.parse_args()
     if args.subcommand == "check":
@@ -515,6 +625,8 @@ def main():
         sys.exit(extract_keyframes_subcommand(args))
     elif args.subcommand == "keyframes-to-ass":
         sys.exit(keyframes_to_ass_subcommand(args))
+    elif args.subcommand == "render-compare":
+        sys.exit(render_compare_subcommand(args))
 
 
 if __name__ == "__main__":

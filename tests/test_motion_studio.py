@@ -191,11 +191,70 @@ class MotionStudioTests(unittest.TestCase):
         if Path(font_path).exists():
             res = motion_studio.text_to_ass_shape("Đêm", font_path, fontsize=64.0)
             self.assertEqual(res["missing_glyphs"], [])
-            res_missing = motion_studio.text_to_ass_shape("Đẹp\u65e5\u672c\u8a9e", font_path, fontsize=64.0)
+            res_missing = motion_studio.text_to_ass_shape("Đêm\u65e5\u672c\u8a9e", font_path, fontsize=64.0)
             self.assertEqual(res_missing["missing_glyphs"], ["\u65e5", "\u672c", "\u8a9e"])
             self.assertTrue(res["drawing"].startswith("m "))
             self.assertIn(" b ", res["drawing"])
             self.assertGreater(res["advance_width_px"], 50.0)
+
+    def test_motion_fit_output_schema_integrates_with_motion_studio_probe_and_compile(self):
+        import motion_fit
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "points.csv"
+            csv_lines = [
+                "frame_index_0based,pts_ms,point_id,reference_x,reference_y,x,y,role,status",
+                "0,0.0,p1,100,100,100,100,fit,measured",
+                "0,0.0,p2,200,100,200,100,fit,measured",
+                "0,0.0,p3,150,200,150,200,check,measured",
+                "1,50.0,p1,100,100,115,108,fit,measured",
+                "1,50.0,p2,200,100,215,108,fit,measured",
+                "1,50.0,p3,150,200,165,208,check,measured",
+            ]
+            csv_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+            fit_report = motion_fit.run_fit(csv_path, model="similarity", threshold=1.0)
+            track_path = root / "track.json"
+            track_path.write_text(json.dumps(fit_report), encoding="utf-8")
+
+            # Verify _load_surface_track_map reads motion_fit.py schema directly
+            track_map = motion_studio._load_surface_track_map(track_path)
+            self.assertIn(0, track_map)
+            self.assertIn(1, track_map)
+            self.assertIn("matrix_reference_to_current", track_map[1])
+            self.assertAlmostEqual(track_map[1]["similarity_parameters"]["scale"], 1.0, places=3)
+
+            # Verify compile_declarative_spec applies surface_track in both baked_fbf and native_tags modes
+            spec = {
+                "fbf_interval_ms": [0, 100, 50],
+                "surface_track": str(track_path),
+                "components": [
+                    {
+                        "id": "fbf-comp",
+                        "style": "Sign",
+                        "text": "FBF",
+                        "reference_pos": [100.0, 100.0],
+                        "compilation_mode": "baked_fbf",
+                        "start_ms": 0,
+                        "end_ms": 100
+                    },
+                    {
+                        "id": "native-comp",
+                        "style": "Sign",
+                        "text": "NATIVE",
+                        "reference_pos": [100.0, 100.0],
+                        "compilation_mode": "native_tags",
+                        "start_ms": 0,
+                        "end_ms": 50
+                    }
+                ]
+            }
+            spec_path = root / "spec.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            compiled = motion_studio.compile_declarative_spec(spec_path)
+            self.assertEqual(compiled["event_count"], 3)
+            self.assertIn(r"\pos(100.00,100.00)", compiled["events"][0]["ass_line"])
+            self.assertIn(r"\pos(115.00,108.00)", compiled["events"][1]["ass_line"])
+            self.assertIn(r"\move(100.00,100.00,115.00,108.00,0,50)", compiled["events"][2]["ass_line"])
 
     def test_clip_gradient_separates_border_and_slices_strips(self):
         spec = {

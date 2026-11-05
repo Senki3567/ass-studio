@@ -58,7 +58,7 @@ flowchart TD
    - Kiểm tra trực tiếp canvas bằng `vectorcraft.render_preview` hoặc `vectorcraft.ui_screenshot`.
 3. Xuất mask sang ASS:
    ```bash
-   python3 scripts/craft_bridge.py svg-to-ass /home/cuongba956/snap/vectorcraft/current/ass_studio_work/mask.svg --format clip
+   python3 scripts/craft_bridge.py svg-to-ass ~/snap/vectorcraft/current/ass_studio_work/mask.svg --format clip
    ```
    Kết quả trả về thẻ tag:
    `{\clip(m 450 320 b 480 310 520 340 540 380 l 450 380 c)}`
@@ -77,10 +77,10 @@ flowchart TD
 2. Trích xuất dữ liệu vị trí/góc xoay chính xác tại từng frame PTS của video:
    ```bash
    python3 scripts/craft_bridge.py extract-keyframes \
-       --project /home/cuongba956/snap/effectcraft/current/ass_studio_work/sign.ecproj \
+       --project ~/snap/effectcraft/current/ass_studio_work/sign.ecproj \
        --layer "SignText" \
        --start-s 1.250 --end-s 3.500 --fps 23.976 \
-       --output /home/cuongba956/snap/effectcraft/current/ass_studio_work/track_data.json
+       --output ~/snap/effectcraft/current/ass_studio_work/track_data.json
    ```
 
 ### Bước 3: Biên dịch Thông minh sang ASS (`craft_bridge.py`)
@@ -88,14 +88,14 @@ flowchart TD
    Biên dịch thành chuỗi `\t(t1, t2, \pos(x,y)\frz...)` liên tục, triệt tiêu việc tạo hàng trăm dòng event thừa, bảo tồn cache bitmap của `libass`:
    ```bash
    python3 scripts/craft_bridge.py keyframes-to-ass \
-       /home/cuongba956/snap/effectcraft/current/ass_studio_work/track_data.json \
+       ~/snap/effectcraft/current/ass_studio_work/track_data.json \
        --mode t --style Sign_Kanji --text "日本語看板"
    ```
 2. **Trường hợp camera rung lắc mạnh (High-frequency Shake / 3D Homography)**:
    Biên dịch thành chuỗi Frame-by-Frame (FBF) bám đúng cadence hoạt họa (1s/2s/3s), khóa cứng PTS tuyệt đối để không bao giờ bị restart tag:
    ```bash
    python3 scripts/craft_bridge.py keyframes-to-ass \
-       /home/cuongba956/snap/effectcraft/current/ass_studio_work/track_data.json \
+       ~/snap/effectcraft/current/ass_studio_work/track_data.json \
        --mode fbf --fps 23.976 --style Sign_Kanji --text "日本語看板"
    ```
 
@@ -104,7 +104,7 @@ Không đợi encode toàn bộ tập phim mới phát hiện sai. Thực hiện
 1. **Tầng 1 (Kiểm định Mô hình Motion)**:
    Render frame tại giây $t = 2.0$ trong EffectCraft:
    ```bash
-   /snap/bin/effectcraft.cli render-frame --time 2.0 --out /home/cuongba956/snap/effectcraft/current/ass_studio_work/ec_ref.png
+   /snap/bin/effectcraft.cli render-frame --time 2.0 --out ~/snap/effectcraft/current/ass_studio_work/ec_ref.png
    ```
    So sánh `ec_ref.png` với frame raw gốc qua `visual_evidence.py compare`. Nếu khác biệt $> 5\%$, hiệu chỉnh lại tracking/expression trong EffectCraft.
 2. **Tầng 2 (Kiểm định Bản dịch ASS)**:
@@ -116,7 +116,7 @@ Không đợi encode toàn bộ tập phim mới phát hiện sai. Thực hiện
 ## 3. Ràng buộc Hệ thống Bare-Metal (Bắt buộc Tuân thủ)
 
 1. **Ranh giới Snap Sandbox (AppArmor Strict Confinement)**:
-   * **CẤM**: Truyền đường dẫn `/tmp/...` hoặc đường dẫn chứa thư mục ẩn (như `/home/cuongba956/.gemini/...`) vào `vectorcraft.cli` hay `effectcraft.cli`. Snap sẽ báo lỗi `Permission denied (os error 13)` hoặc `No such file (os error 2)`.
+   * **CẤM**: Truyền đường dẫn `/tmp/...` hoặc đường dẫn chứa thư mục ẩn (như `~/.gemini/...`) vào `vectorcraft.cli` hay `effectcraft.cli`. Snap sẽ báo lỗi `Permission denied (os error 13)` hoặc `No such file (os error 2)`.
    * **ĐÚNG**: Mọi file trung gian (SVG, PNG render, JSON keyframes) phải được lưu trữ trong:
      * `~/snap/vectorcraft/current/ass_studio_work/`
      * `~/snap/effectcraft/current/ass_studio_work/`

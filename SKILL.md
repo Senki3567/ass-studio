@@ -130,6 +130,11 @@ python3 scripts/motion_studio.py wave /path/to/wave_spec.json
 python3 scripts/motion_studio.py path-motion /path/to/path_spec.json
 python3 scripts/motion_studio.py envelope-warp --drawing "m 0 0 l 150 0 150 75 0 75 c" --grid-json /path/to/grid.json
 python3 scripts/libass_render.py /path/to/file.ass --font-dir /path/to/Fonts --size 1920x1080 --times-ms 116742 116783 116980 --png-dir /path/to/rgba --report /path/to/render.json
+python3 scripts/craft_bridge.py check
+python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --format clip
+python3 scripts/craft_bridge.py extract-keyframes --project /path/to/sign.ecproj --layer "SignText" --start-s 0.0 --end-s 2.0 --fps 23.976 --output /path/to/track_data.json
+python3 scripts/craft_bridge.py keyframes-to-ass /path/to/track_data.json --mode fbf --fps 23.976 --style Sign_Motion --text "TYPESET_SIGN"
+python3 scripts/craft_bridge.py render-compare /path/to/candidate.ass --time-s 1.0 --ec-png /path/to/ec_ref.png --output /path/to/diff_out
 python3 scripts/visual_evidence.py times /path/to/frames.json
 python3 scripts/visual_evidence.py sheet /path/to/frames.json --render-report /path/to/render.json --output /path/to/evidence
 python3 scripts/studio_check.py

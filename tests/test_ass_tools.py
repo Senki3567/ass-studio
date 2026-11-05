@@ -110,11 +110,12 @@ class AssToolsContracts(unittest.TestCase):
 
 
     def test_lint_tags_detects_trailing_backslash_duplicate_pos_and_nested_t(self):
-        bad_text = r"{\pos(100,200)\pos(300,400)\t(0,200,\t(0,100,\blur2))\}Xin chào"
+        bad_text = r"{\pos(100,200)\pos(300,400)\opacity50\t(0,200,\t(0,100,\blur2))\}Xin chào"
         res = ass_tools.lint_event_text(bad_text)
         issue_kinds = {item["issue"] for item in res["issues"]}
         self.assertIn("trailing_backslash_before_brace_close", issue_kinds)
         self.assertIn("duplicate_singleton_tag_in_block", issue_kinds)
+        self.assertIn("hallucinated_override_tag", issue_kinds)
         self.assertIn("nested_transform_tag", issue_kinds)
         self.assertEqual(res["visible_text"], "Xin chào")
 
@@ -194,3 +195,9 @@ Dialogue: 0,0:00:00.04,0:00:00.05,Default,,0,0,0,,Frame 1\r
             ev1 = out_doc.events[14]
             self.assertEqual(ev1.data()['Start'], '0:02:34.82')
             self.assertEqual(ev1.data()['End'], '0:02:34.83')
+
+            # Verify custom FPS (e.g. 25.0 fps: 100 frames = 4.00s)
+            out_25 = Path(td) / "out25.ass"
+            ass_tools.sync_fbf_document(doc, offset_frames=100, fps=25.0, output_path=str(out_25))
+            doc_25 = ass_tools.Document.read(str(out_25))
+            self.assertEqual(doc_25.events[13].data()['Start'], '0:00:04.00')

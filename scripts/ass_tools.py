@@ -18,6 +18,7 @@ NAMES = {x.casefold(): x for x in STANDARD}
 NAMES['actor'] = 'Name'
 
 SINGLETON_BLOCK_TAGS = ('pos', 'move', 'an', 'org', 'fad', 'fade', 'q')
+HALLUCINATED_TAGS = ('opacity', 'scale', 'rotate', 'rotation', 'glow', 'color', 'x', 'y', 'z', 'size', 'align')
 DRAWING_TOKEN_RE = re.compile(r'^[mnlbspc]|^-?\d+(?:\.\d+)?$')
 
 
@@ -397,6 +398,10 @@ def lint_event_text(text):
             inner = t_match.group(0)[3:-1]
             if '\\t(' in inner:
                 issues.append({'issue': 'nested_transform_tag', 'block_index': b_idx})
+        # Check hallucinated tags (e.g. \opacity, \scale, \rotate, \glow)
+        for htag in HALLUCINATED_TAGS:
+            if re.search(rf'\\{htag}(?![a-zA-Z])', blk):
+                issues.append({'issue': 'hallucinated_override_tag', 'tag': htag, 'block_index': b_idx})
         # Check duplicate singleton tags outside \t(...)
         stripped_no_t = re.sub(r'\\t\((?:[^()]*|\([^()]*\))*\)', '', blk)
         for stag in SINGLETON_BLOCK_TAGS:
@@ -822,7 +827,10 @@ def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, out
         
         n_orig = round(st_sec * fps)
         n_target = n_orig + offset_frames
-        pts_ms = round((n_target * 1001 * 1000) / 24000)
+        if abs(fps - (24000.0 / 1001.0)) < 1e-4:
+            pts_ms = round((n_target * 1001 * 1000) / 24000)
+        else:
+            pts_ms = round((n_target * 1000.0) / fps)
         
         st_cs = pts_ms // 10
         et_cs = st_cs + dur_cs
@@ -858,22 +866,26 @@ def main(argv=None):
 
     lint_p = sub.add_parser('lint-tags', help='Audit ASS override tag syntax, unclosed braces, trailing \\}, and duplicate block tags')
     lint_p.add_argument('ass'); lint_p.add_argument('--encoding')
+    lint_p.add_argument('--strict', action='store_true', help='Return non-zero exit code if any tag lint issue is found')
 
     tqc_p = sub.add_parser('timing-qc', help='Audit dialogue CPS, flash cues, micro-gaps, and scene-cut bleeds with 1:N cluster immunity')
     tqc_p.add_argument('ass'); tqc_p.add_argument('--styles', help='Comma-separated dialogue styles')
     tqc_p.add_argument('--cuts-ms', type=int, nargs='*', help='Scene cut timestamps in ms')
-    tqc_p.add_argument('--max-cps', type=float, default=22.0)
-    tqc_p.add_argument('--min-duration-ms', type=int, default=350)
+    tqc_p.add_argument('--bleed-scene-cuts', help='Optional JSON file containing scene cut timestamps in ms')
+    tqc_p.add_argument('--max-cps', '--cps-warn', dest='max_cps', type=float, default=22.0)
+    tqc_p.add_argument('--min-duration-ms', '--flash-ms', dest='min_duration_ms', type=int, default=350)
     tqc_p.add_argument('--min-gap-ms', type=int, default=120)
     tqc_p.add_argument('--cut-bleed-ms', type=int, default=120)
     tqc_p.add_argument('--encoding')
 
     fa_p = sub.add_parser('font-audit', help='Verify font family names, Vietnamese glyph coverage, and [Fonts] uuencoding')
     fa_p.add_argument('ass'); fa_p.add_argument('--font-dir', action='append', default=[])
+    fa_p.add_argument('--check-vietnamese', action='store_true', help='Verify Vietnamese glyph coverage (enabled by default)')
     fa_p.add_argument('--encoding')
 
     sa_p = sub.add_parser('series-audit', help='Compare multiple episode ASS files for Style, PlayRes, YCbCr Matrix, and Actor consistency')
-    sa_p.add_argument('ass_files', nargs='+'); sa_p.add_argument('--encoding')
+    sa_p.add_argument('ass_files', nargs='+'); sa_p.add_argument('--strict-styles', action='store_true')
+    sa_p.add_argument('--encoding')
 
     fbf_p = sub.add_parser('sync-fbf', help='Sync FBF lines with integer millisecond floor division')
     fbf_p.add_argument('ass')
@@ -894,8 +906,12 @@ def main(argv=None):
         elif args.command == 'lint-tags':
             result = lint_document_tags(Document.read(args.ass, args.encoding))
         elif args.command == 'timing-qc':
+            cuts = list(args.cuts_ms or [])
+            if getattr(args, 'bleed_scene_cuts', None):
+                sc_data = json.loads(Path(args.bleed_scene_cuts).read_text(encoding='utf-8'))
+                cuts.extend(sc_data if isinstance(sc_data, list) else sc_data.get('cuts_ms', []))
             result = audit_timing(
-                Document.read(args.ass, args.encoding), styles=args.styles, cuts_ms=args.cuts_ms,
+                Document.read(args.ass, args.encoding), styles=args.styles, cuts_ms=cuts,
                 max_cps=args.max_cps, min_duration_ms=args.min_duration_ms,
                 min_gap_ms=args.min_gap_ms, cut_bleed_ms=args.cut_bleed_ms
             )

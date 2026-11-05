@@ -121,11 +121,8 @@ def probe_frames(manifest_path, roi=None, track_path=None, bg_color=None, fg_thr
 
     track_by_frame = {}
     if track_path:
-        track_data = json.loads(Path(track_path).resolve().read_text(encoding='utf-8'))
-        for seg in track_data.get('segments', []):
-            for fr in seg.get('frames', []):
-                if fr.get('matrix_reference_to_current'):
-                    track_by_frame[int(fr['frame_index_0based'])] = fr['matrix_reference_to_current']
+        for f_idx, fr in _load_surface_track_map(track_path).items():
+            track_by_frame[f_idx] = fr['matrix_reference_to_current']
 
     samples = []
     prev_patch = None
@@ -469,10 +466,21 @@ def _load_surface_track_map(track_path):
         return {}
     data = json.loads(Path(track_path).resolve().read_text(encoding='utf-8'))
     by_frame = {}
+    raw_frames = list(data.get('frames', []))
     for seg in data.get('segments', []):
-        for fr in seg.get('frames', []):
-            if fr.get('matrix_reference_to_current'):
-                by_frame[int(fr['frame_index_0based'])] = fr
+        raw_frames.extend(seg.get('frames', []))
+    for fr in raw_frames:
+        mat = fr.get('matrix_reference_to_current') or fr.get('matrix_reference_to_frame')
+        if not mat:
+            continue
+        norm = dict(fr)
+        norm['matrix_reference_to_current'] = mat
+        if 'similarity_parameters' not in norm and ('scale' in norm or 'rotation_clockwise_deg_y_down' in norm):
+            norm['similarity_parameters'] = {
+                'scale': float(norm.get('scale', 1.0)),
+                'rotation_clockwise_deg_y_down': float(norm.get('rotation_clockwise_deg_y_down', 0.0)),
+            }
+        by_frame[int(fr['frame_index_0based'])] = norm
     return by_frame
 
 
@@ -663,15 +671,34 @@ def compile_declarative_spec(spec_path):
 
             dx_kfs = curves.get('dx', [])
             dy_kfs = curves.get('dy', [])
-            if dx_kfs or dy_kfs:
-                x0 = base_pos[0] + evaluate_keyframes(start_ms, dx_kfs, 0.0)
-                y0 = base_pos[1] + evaluate_keyframes(start_ms, dy_kfs, 0.0)
-                x1 = base_pos[0] + evaluate_keyframes(end_ms, dx_kfs, 0.0)
-                y1 = base_pos[1] + evaluate_keyframes(end_ms, dy_kfs, 0.0)
+            p_start = [
+                base_pos[0] + evaluate_keyframes(start_ms, dx_kfs, 0.0),
+                base_pos[1] + evaluate_keyframes(start_ms, dy_kfs, 0.0),
+            ]
+            p_end = [
+                base_pos[0] + evaluate_keyframes(end_ms, dx_kfs, 0.0),
+                base_pos[1] + evaluate_keyframes(end_ms, dy_kfs, 0.0),
+            ]
+            track_frames_sorted = sorted(
+                (fr for fr in track_map.values() if start_ms - 1e-6 <= float(fr.get('pts_ms', start_ms)) <= end_ms + 1e-6),
+                key=lambda r: int(r['frame_index_0based'])
+            ) if track_map else []
+            if not track_frames_sorted and track_map:
+                track_frames_sorted = [track_map[k] for k in sorted(track_map)]
+            if track_frames_sorted:
+                p0_screen = _apply_matrix_2d(track_frames_sorted[0]['matrix_reference_to_current'], p_start)
+                p1_screen = _apply_matrix_2d(track_frames_sorted[-1]['matrix_reference_to_current'], p_end)
+                if math.hypot(p1_screen[0] - p0_screen[0], p1_screen[1] - p0_screen[1]) > 1e-3 or dx_kfs or dy_kfs:
+                    t_m0 = 0
+                    t_m1 = max(0, int(round(end_ms - start_ms)))
+                    tags.append(f'\\move({p0_screen[0]:.2f},{p0_screen[1]:.2f},{p1_screen[0]:.2f},{p1_screen[1]:.2f},{t_m0},{t_m1})')
+                else:
+                    tags.append(f'\\pos({p0_screen[0]:.2f},{p0_screen[1]:.2f})')
+            elif dx_kfs or dy_kfs:
                 all_pos_kfs = dx_kfs + dy_kfs
                 t_move_0 = int(round(min(float(k['time_ms']) for k in all_pos_kfs) - start_ms))
                 t_move_1 = int(round(max(float(k['time_ms']) for k in all_pos_kfs) - start_ms))
-                tags.append(f'\\move({x0:.2f},{y0:.2f},{x1:.2f},{y1:.2f},{max(0, t_move_0)},{max(0, t_move_1)})')
+                tags.append(f'\\move({p_start[0]:.2f},{p_start[1]:.2f},{p_end[0]:.2f},{p_end[1]:.2f},{max(0, t_move_0)},{max(0, t_move_1)})')
             else:
                 tags.append(f'\\pos({base_pos[0]:.2f},{base_pos[1]:.2f})')
 
@@ -1388,12 +1415,14 @@ def main(argv=None):
     p_shape.add_argument('--matrix', nargs=9, type=float, required=True, help='Row-major 3x3 homogeneous matrix')
     p_shape.add_argument('--p-scale', type=int, default=1, help='ASS \\pN scale exponent (default 1)')
     p_shape.add_argument('--precision', type=int, default=2, help='Decimal precision for output coordinates')
+    p_shape.add_argument('--output', help='Optional output JSON path')
 
     p_quad = sub.add_parser('quad-to-ass3d', help='Decompose a 4-corner planar quad [TL, TR, BR, BL] into native ASS 3D perspective tags')
     p_quad.add_argument('--quad', nargs=8, type=float, required=True, metavar=('TLX', 'TLY', 'TRX', 'TRY', 'BRX', 'BRY', 'BLX', 'BLY'))
     p_quad.add_argument('--ref-size', nargs=2, type=float, default=[200.0, 100.0], metavar=('W', 'H'))
     p_quad.add_argument('--org', nargs=2, type=float, metavar=('OX', 'OY'))
     p_quad.add_argument('--camera-dist', type=float, default=312.5)
+    p_quad.add_argument('--output', help='Optional output JSON path')
 
     p_t2s = sub.add_parser('text-to-shape', help='Convert text + font into exact ASS \\p1 vector drawing paths')
     p_t2s.add_argument('--text', required=True)
@@ -1402,6 +1431,7 @@ def main(argv=None):
     p_t2s.add_argument('--spacing', type=float, default=0.0)
     p_t2s.add_argument('--p-scale', type=int, default=1)
     p_t2s.add_argument('--precision', type=int, default=2)
+    p_t2s.add_argument('--output', help='Optional output JSON path')
 
     p_grad = sub.add_parser('clip-gradient', help='Generate rectangular strip-clip gradient ASS lines')
     p_grad.add_argument('spec_json', help='Gradient specification JSON')
@@ -1410,9 +1440,10 @@ def main(argv=None):
 
     p_extra = sub.add_parser('extrapolate-track', help='Extrapolate tracking data forwards/backwards using k-fold cross-validated polynomials')
     p_extra.add_argument('series_json', help='JSON with {"frames": [...], "values": [...]}')
-    p_extra.add_argument('--count', type=int, default=10, help='Number of extra frames to extrapolate')
+    p_extra.add_argument('--count', '--count-extra', dest='count', type=int, default=10, help='Number of extra frames to extrapolate')
     p_extra.add_argument('--direction', choices=['start', 'end'], default='end')
     p_extra.add_argument('--max-degree', type=int, default=4)
+    p_extra.add_argument('--output', help='Optional output JSON path')
 
     p_wobble = sub.add_parser('wobble', help='Generate organic shake, harmonic vibration, or gelatin jiggle')
     p_wobble.add_argument('spec_json', help='Wobble specification JSON')
@@ -1458,13 +1489,26 @@ def main(argv=None):
         elif args.command == 'transform-shape':
             m = [args.matrix[0:3], args.matrix[3:6], args.matrix[6:9]]
             transformed = transform_ass_drawing(args.drawing, m, p_scale=args.p_scale, precision=args.precision)
-            print(json.dumps({'p_scale': args.p_scale, 'transformed_drawing': transformed}, ensure_ascii=False))
+            payload = {'p_scale': args.p_scale, 'transformed_drawing': transformed}
+            if getattr(args, 'output', None):
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            print(json.dumps(payload, ensure_ascii=False))
         elif args.command == 'quad-to-ass3d':
             q = [args.quad[0:2], args.quad[2:4], args.quad[4:6], args.quad[6:8]]
             res = solve_ass_perspective_quad(q, ref_w=args.ref_size[0], ref_h=args.ref_size[1], org_xy=args.org, camera_dist=args.camera_dist)
+            if getattr(args, 'output', None):
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.command == 'text-to-shape':
             res = text_to_ass_shape(args.text, args.font, fontsize=args.fontsize, spacing=args.spacing, p_scale=args.p_scale, precision=args.precision)
+            if getattr(args, 'output', None):
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.command == 'clip-gradient':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
@@ -1476,6 +1520,10 @@ def main(argv=None):
         elif args.command == 'extrapolate-track':
             data = json.loads(Path(args.series_json).read_text(encoding='utf-8'))
             res = extrapolate_tracking_series(data['frames'], data['values'], count_extra=args.count, direction=args.direction, max_degree=args.max_degree)
+            if getattr(args, 'output', None):
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.command == 'wobble':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))

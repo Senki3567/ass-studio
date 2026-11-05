@@ -49,7 +49,7 @@ python3 scripts/motion_studio.py quad-to-ass3d --quad x0 y0 x1 y1 x2 y2 x3 y3 --
 ### Trích xuất Vector Glyph từ Font (`text-to-shape`)
 Khi cần khoét chữ, làm hiệu ứng vỡ vụn hoặc biến dạng phối cảnh vượt ngoài giới hạn của `\frx/\fry`:
 ```bash
-python3 scripts/motion_studio.py text-to-shape "VĂN BẢN" /path/to/font.ttf --fontsize 64 --p-scale 1 --output work/shape.json
+python3 scripts/motion_studio.py text-to-shape --text "VĂN BẢN" --font /path/to/font.ttf --fontsize 64 --p-scale 1 --output work/shape.json
 ```
 - Sử dụng `fontTools.ttLib` đọc trực tiếp bảng `glyf` (TrueType) hoặc `CFF ` (OpenType).
 - Tự động nâng bậc đường cong Bézier bậc 2 (Quadratic: $P_0, P_1, P_2$) của TrueType lên Bézier bậc 3 (Cubic: $P_0, C_1, C_2, P_3$) tương thích với lệnh `b` của ASS:
@@ -58,7 +58,7 @@ python3 scripts/motion_studio.py text-to-shape "VĂN BẢN" /path/to/font.ttf --
 
 ### Chiếu Vector Shape qua Ma trận Homography 3×3 (`transform-shape`)
 ```bash
-python3 scripts/motion_studio.py transform-shape --input-file shape.ass --matrix-json track.json --output transformed.ass
+python3 scripts/motion_studio.py transform-shape --drawing "m 0 0 l 100 0 100 50 0 50 c" --matrix 1 0 10 0 1 20 0 0 1 --p-scale 1 --output work/transformed.json
 ```
 - Phân tích cú pháp chuỗi vẽ ASS (`m x y`, `l x y`, `b x1 y1 x2 y2 x3 y3`).
 - Nhân từng điểm điều khiển qua ma trận đồng nhất $3\times 3$:
@@ -77,8 +77,7 @@ Khi cắt một dòng chữ có viền `\bord` thành 50 dải gradient hẹp:
 - **Hiện tượng lỗi**: Mép cắt của từng dải sẽ cắt ngang qua đường viền, để lại các vết sọc đứt gãy hoặc viền bị nhân đôi do khử răng cưa chồng lấn.
 - **Giải pháp tách lớp của `motion_studio.py clip-gradient`**:
   ```bash
-  python3 scripts/motion_studio.py clip-gradient --bounds 100 200 500 300 --axis vertical --step-px 4 \
-    --colors-rgb "255,100,50" "50,150,255" --separate-border --text "GRADIENT" --output work/grad.ass
+  python3 scripts/motion_studio.py clip-gradient work/gradient_spec.json --output-ass work/grad.ass
   ```
   1. **Lớp nền (Underlay Layer)**: Nằm ở layer thấp hơn, vẽ toàn bộ văn bản nhưng ẩn màu ruột (`\1a&HFF&`), giữ nguyên viền `\3c` và bóng `\4c` không áp clip.
   2. **Các dải màu (Fill Strips)**: Nằm ở layer cao hơn, triệt tiêu viền (`\bord0\shad0`), chỉ tô màu ruột `\1c` đổi dần và cắt theo từng dải `\clip`.
@@ -90,8 +89,7 @@ Khi cắt một dòng chữ có viền `\bord` thành 50 dải gradient hẹp:
 
 Khi một biển hiệu trượt ra khỏi khung hình hoặc bị nhạt màu (fade) khiến tracker quang học bị mất dấu:
 ```bash
-python3 scripts/motion_studio.py extrapolate-track --frames 100 101 102 103 104 --values 10.5 12.0 14.2 17.1 20.8 \
-  --count-extra 10 --direction end --output work/extrap.json
+python3 scripts/motion_studio.py extrapolate-track work/series.json --count 10 --direction end --output work/extrap.json
 ```
 - **Kiểm định chéo LOOCV (Leave-One-Out Cross-Validation)**: Thử nghiệm lần lượt các bậc đa thức $1 \le k \le 4$.
 - **Nguyên lý Occam's Razor chống Overfitting**: Nếu bậc $k$ đã đạt sai số thực tế không đáng kể ($< 10^{-8}$) hoặc bậc $k+1$ không cải thiện ít nhất 5% sai số so với bậc $k$, thuật toán sẽ giữ lại bậc $k$ thấp hơn, ngăn chặn hiện tượng đường cong bị quẫy đuôi (Runge's phenomenon).
