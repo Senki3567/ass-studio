@@ -41,7 +41,9 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 | Đánh giá độ phủ và chất lượng prompt toàn workflow | [workflow-evals.md](references/workflow-evals.md); phần hình chuyên sâu ở [visual-evals.md](references/visual-evals.md) |
 | Dựng một bản sub từ nguồn đến bản giao; chọn thứ tự việc và tiêu chí qua bước | [production-workflow.md](references/production-workflow.md) |
 | Time thoại hoặc karaoke từ audio, scene cut và frame thực; kiểm toán CPS/flash/gap/cut-bleed | [timing-practice.md](references/timing-practice.md) |
-| Tìm, phân loại, thử và kiểm toán độ phủ glyph dấu tiếng Việt / đính kèm `[Fonts]` | [font-selection.md](references/font-selection.md) |
+| Tìm, phân loại, thử và kiểm toán độ phủ glyph dấu tiếng Việt / đính kèm `[Fonts]`, và **Tầng 1: Việt hóa thô tự động** | [font-selection.md](references/font-selection.md) (Luồng E1) |
+| Dựng font từ footage, glyph và **Việt hóa thô tự động M7.1** (cũng như chuyển tiếp sang **Tầng 2**) | [font-reconstruction.md](references/font-reconstruction.md) |
+| **Tầng 2: Tinh chỉnh dấu/glyph font sau Việt hóa thô theo yêu cầu người dùng** (`recipe.json`, `tweak`, `export-svg`) | Skill đồng hành `vi-font-patch` (`SKILL.md` + `diacritic-refinement-guide.md`) |
 | Chọn Karaoke Templater, Blender/AAE export hay generator/compiler riêng | [automation-tooling.md](references/automation-tooling.md) |
 | Viết/chạy KFX bằng Templater gốc, karaOK hoặc The0x539; kiểm cú pháp, clock và `fx` | [kfx-templater-compatibility.md](references/kfx-templater-compatibility.md) |
 | Chạy Automation macro cộng đồng bằng aegisub-cli; kiểm fork, tham số, giới hạn và output | [aegisub-cli.md](references/aegisub-cli.md) |
@@ -56,7 +58,7 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 | QC hoặc chỉnh một số trường với bằng chứng rõ | [field-edits-qc.md](references/field-edits-qc.md) |
 | Render softsub, tối ưu, đo cache và bitmap | [render-performance.md](references/render-performance.md) |
 | Triển khai qua tập, fold, render encode, Git/LFS | [delivery-projects.md](references/delivery-projects.md) |
-| Dựng font từ footage, glyph và dấu tiếng Việt | [font-reconstruction.md](references/font-reconstruction.md) |
+| Dựng font từ footage và glyph tiếng Việt (xem [font-selection.md](references/font-selection.md) cho Luồng E Việt hóa tự động) | [font-reconstruction.md](references/font-reconstruction.md) |
 | Gọt shape, chiếu vector `\p1` qua ma trận (`transform-shape`), Declarative Motion IR, FBF và ngoại suy fade/blur | [geometry-animation.md](references/geometry-animation.md) |
 | Playback lệch/drop hoặc trim/apply thừa frame | [playback-diagnostics.md](references/playback-diagnostics.md) |
 | Chạy OCR hardsub từ extraction tới PR/rescue/export | [ocr-workflow.md](references/ocr-workflow.md), [ocr-source-preservation.md](references/ocr-source-preservation.md) |
@@ -69,6 +71,7 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 | Cần bài học từ Houseki, OCR, OP/ED và các chat khác | [cross-project-evidence.md](references/cross-project-evidence.md) |
 | Tìm bài học và nguồn từ các chat của repo | [history-evidence.md](references/history-evidence.md) |
 | Cần ví dụ thực tế và các lỗi từng gặp | [worked-cases.md](references/worked-cases.md) |
+| Tra cứu kho phụ đề local, cloud Hugging Face (CuongBa956/Subtitles), SeaDex và kho torrent | [user-subtitle-archives.md](references/user-subtitle-archives.md) |
 
 Đọc phần liên quan khi cần; không nạp tất cả tài liệu cho một chỉnh sửa nhỏ. Các workflow OCR/căn/dịch đã tích hợp đầy đủ bên trong skill. Không cần gọi skill bên ngoài; nếu người dùng chỉ định một phiên bản workflow khác, giữ đúng hợp đồng của phiên bản họ chọn.
 
@@ -77,6 +80,7 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 - Với sign/effect mới hoặc dịch ngược từ raw: khảo sát footage đủ đầu-giữa-cuối và điểm chuyển pha; dùng `motion_studio.py probe` đo cadence (1s/2s/3s), tách motion bề mặt khỏi animation nội tại và dùng `motion_studio.py fit-curve` khôi phục hàm tiến triển (`linear`, `power`/`accel`, `cubic-bezier`, `spring`, `step`); biên dịch qua `motion_studio.py compile`, `quad-to-ass3d`, `text-to-shape`, `clip-gradient` hoặc `transform-shape` trên một đoạn đại diện; render chữ/font/tag thật trên video và chấm đủ 5 trục Perceptual Critic; rồi mới nhân rộng. Không thay thế thiết kế bằng các hiệu ứng trang trí mặc định.
 - Với vẽ vector phức tạp, logo sign và motion tracking nâng cao: khai thác bộ đôi MCP/CLI VectorCraft & EffectCraft (đã tích hợp qua `mcp_config.json` và `scripts/craft_bridge.py`). Dùng VectorCraft vẽ đường bao Bézier, nắn shape hoặc convert SVG/AI sang chuỗi vẽ ASS `\p1`; dùng EffectCraft để dựng comp tracking, tính toán keyframe chuyển động (vị trí, xoay, scale, opacity) rồi xuất sang ASS FBF hoặc `\t` qua `craft_bridge.py keyframes-to-ass`, và gọi `render_frame` để lấy ảnh kiểm chứng thị giác tức thì. Đọc [craft-apps-integration.md](references/craft-apps-integration.md).
 - Với tracking phối cảnh: xác định bề mặt và quan sát đủ ràng buộc vị trí, hai chiều kích thước và biến dạng; dùng `motion_studio.py quad-to-ass3d` để giải chính xác bộ tag 3D nội bộ của `libass` ($d = 312.5$, thứ tự quay $Y \leftarrow X \leftarrow Z$, shear trước scale) hoặc dùng `text-to-shape` + `transform-shape` khi mặt phẳng nghiêng gắt. Đọc [community-automation-algorithms.md](references/community-automation-algorithms.md) và [perspective-motion.md](references/perspective-motion.md).
+- Với tìm, chọn, nhận diện và thay thế font tiếng Việt: kết hợp song song DB cục bộ `scripts/font_db.py` (5,094 face trong `~/.local/share/fonts/`, neural embedding `FontDNA-V2`, mô tả/tag visual, giải phẫu chữ, `cap_scale` và kiểm chứng `libass`) với web catalog `scripts/typesetting_fonts.py` (`https://fonts.typesetting.cc`: `search --describe --lang vie --verify-vi` tự gắn cờ `installed_locally`, `detect --identify` trên cả frame anime, `preview --text` qua `/subset` và `ass-fonts`). Không đoán phong cách font từ tên file hay `PANOSE`; luôn bù `cap_scale`, kiểm `Bold`/`Italic`, `missing_text_chars` và dấu hiệu Trial watermark trước khi chốt. Khi **bắt buộc giữ nguyên font gốc thiếu dấu Việt**, vận hành tách biệt rõ **2 tầng**: (1) **Tầng 1 — Việt hóa thô tự động (M7.1)** bằng `scripts/font_vi_patch.py` (`plan --profile auto` → `patch --scope sign --profile auto --save-recipe <recipe.json>` → `verify --out-sheet ... --out-bord4 ...`) để ra bản nháp sạch metric/topology kèm `recipe.json` + ảnh QA; (2) **Tầng 2 — Tinh chỉnh tương tác** bằng cách bàn giao `recipe.json` + ảnh QA sang skill đồng hành `vi-font-patch` (`tweak --profile / --set` hoặc `export-svg` / `render-p1`) khi ảnh kiểm chứng hoặc người dùng yêu cầu chỉnh chi tiết dáng dấu/glyph. Đọc [font-selection.md](references/font-selection.md) và [font-reconstruction.md](references/font-reconstruction.md).
 - Với kiểm toán kỹ thuật sâu trên 1 file `.ass`: chạy `ass_tools.py lint-tags` để bắt lỗi cú pháp tag (`\}`, ngoặc lẻ, `\t` lồng nhau, tag tĩnh trùng lặp); chạy `ass_tools.py timing-qc` để kiểm CPS, flash, micro-gap và cut-bleed có miễn nhiễm cụm tách $1:N$; chạy `ass_tools.py font-audit` để xác minh tên family nội bộ, độ phủ glyph tiếng Việt và giải mã `[Fonts]`; chạy `scan_layout_overflow.py` để đo chiều rộng pixel thực tế qua libass.
 - Với dự án full-scale nhiều tập: duy trì `series_bible.json` (ma trận xưng hô có hướng theo giai đoạn, glossary thuật ngữ, sổ đăng ký khối OP/ED/Sign dùng chung) và chạy `ass_tools.py series-audit` để phát hiện lệch Style, PlayRes, YCbCr Matrix hoặc Actor giữa các tập. Đọc [full-scale-series-production.md](references/full-scale-series-production.md).
 - Với chỉnh sửa có giới hạn: chọn đúng event, ghi giá trị trước và sau, thay đúng trường, so phần không được phép thay. Cú pháp hợp lệ hoặc số cue đúng chỉ là kiểm tra cấu trúc.
@@ -114,6 +118,25 @@ python3 scripts/ass_tools.py sync-fbf /path/to/source.ass --offset-frames 3711 -
 python3 scripts/typesetting_subs.py login --password <PASS>
 python3 scripts/typesetting_subs.py search Kaguya
 python3 scripts/typesetting_subs.py download /sub/123.ass --output-dir /path/to/subs
+python3 scripts/font_db.py inspect /path/to/font_or_family
+python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --remote --contact-sheet /path/to/compare.png --verify-libass
+python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích"
+python3 scripts/font_db.py match-image /path/to/sign_crop.png --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
+python3 scripts/typesetting_fonts.py search --describe "hand-painted dry brush strokes energetic" --lang vie --verify-vi
+python3 scripts/typesetting_fonts.py detect /path/to/frame.png --identify --max-lines 4
+python3 scripts/typesetting_fonts.py preview <id1> <id2> --text "Câu tiếng Việt đích" --out /path/to/preview.png
+python3 scripts/typesetting_fonts.py ass-fonts /path/to/episode.ass
+python3 scripts/typesetting_fonts.py download <family_id> --mode hero --out ~/.local/share/fonts
+# Tầng 1: Việt hóa thô tự động (M7.1)
+python3 scripts/font_vi_patch.py --list-profiles
+python3 scripts/font_vi_patch.py plan /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --profile auto
+python3 scripts/font_vi_patch.py patch /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --scope sign --profile auto --out-dir /path/to/Fonts --save-recipe /path/to/Fonts/sign_recipe.json --patch-ass /path/to/episode_vi.ass
+python3 scripts/font_vi_patch.py verify /path/to/orig.ttf /path/to/Fonts/Orig_VI.ttf --text "Câu tiếng Việt đích" --out-sheet /path/to/qa.png --out-bord4 /path/to/qa_bord4.png
+
+# Tầng 2: Tinh chỉnh tương tác qua skill vi-font-patch (từ recipe.json & ảnh QA)
+python3 scripts/font_vi_patch.py tweak /path/to/Fonts/sign_recipe.json --set marks.hookabove.sx=1.12 --rebuild --out-font /path/to/Fonts/Orig_VI.ttf --verify-sheet /path/to/qa_v2.png --verify-bord4 /path/to/qa_v2_bord4.png
+python3 scripts/font_vi_patch.py export-svg /path/to/orig.ttf --chars "Đ,Ơ,Ự" --out-dir /path/to/svg_edit
+python3 scripts/font_vi_patch.py render-p1 /path/to/orig.otf --text "Đêm Hè" --fontsize 64
 python3 scripts/ass_tools.py patch /path/to/file.ass /path/to/plan.json --output /path/to/candidate.ass
 python3 scripts/ass_tools.py compare /path/to/before.ass /path/to/after.ass --allowed-fields Effect
 python3 scripts/kfx_inspect.py /path/to/karaoke.ass
@@ -146,6 +169,8 @@ python3 scripts/studio_check.py
 `scripts/ocr_worker.py` chứa extraction/checkpoint/Gemini/rescue/PR/export; cần ffmpeg/ffprobe và Pillow, key/model allowlist ở cấu hình riêng. `scripts/alignment/sub_align.py` cùng parser/mapping đi kèm chạy bằng thư viện chuẩn; có regression suite `scripts/alignment/test_sub_align.py`. JP là workflow dịch/ngữ cảnh do agent thực hiện, không có script tự suy nghĩa.
 
 `ass_tools.py` dùng thư viện chuẩn (và tự động tận dụng `fontTools` khi chạy `font-audit`), giữ nguyên những dòng không đổi, bảo vệ section `[Fonts]` khỏi bị cắt nhầm bởi dòng uuencode bắt đầu bằng `[`, kiểm tra baseline trước khi ghi candidate, kết nối trực tiếp kho phụ đề https://subs.typesetting.cc qua CLI  và MCP server  để tìm kiếm/tải ASS fansub tự động, đồng thời cung cấp các bộ kiểm toán chuyên sâu: `lint-tags` (cú pháp override tag), `timing-qc` (CPS, flash, micro-gap, scene-cut bleed với miễn nhiễm cụm 1:N), `font-audit` (đối chiếu tên family nội bộ, độ phủ glyph tiếng Việt và giải mã `[Fonts]`), và `series-audit` (đối chiếu nhất quán Style/PlayRes/Matrix/Actor qua nhiều tập). `scan_layout_overflow.py` dùng `libass` để đo chính xác chiều rộng pixel unwrapped (`WrapStyle: 2`) của từng dòng so với lề hiệu dụng (`PlayResX - MarginL - MarginR`) và gợi ý vị trí ngắt dòng. `video_frames.py` dùng ffmpeg/ffprobe để lấy đúng chỉ số frame bằng một lần giải mã từ đầu; đọc giới hạn chi phí trong tài liệu video. `libass_render.py` cần libass hệ thống; NumPy/Pillow chỉ cần khi xuất PNG. Render này là overlay và đo CPU, không thay cho kiểm tra composite trên footage hoặc playback thực tế.
+
+`font_db.py` và `typesetting_fonts.py` tạo thành cặp công cụ font song song cho `ass-studio`: `font_db.py` tra cứu `font_intel.sqlite` cục bộ (tự nạp ONNX `FontDNA-V2` nếu có `.venv`, kiểm `vi_count`, `vi_fake_cmap`, `all_caps`, `collision_warning`, `cap_scale`, FTS5 `--vibe`, và render đối chứng `libass` chuẩn hóa chiều cao), còn `typesetting_fonts.py` kết nối `https://fonts.typesetting.cc` (`search --describe --lang vie --verify-vi`, `detect --identify`, `info`, `preview --text` qua `/subset`, `ass-fonts`, `download`) và tự đối chiếu ngược vào `font_intel.sqlite` để gắn cờ `installed_locally` cho mọi font đã có sẵn trên máy. Khi bắt buộc giữ nguyên font gốc thiếu dấu Việt, `font_vi_patch.py` (+ `font_vi_ff_ops.py`) đảm nhận **Tầng 1 (Việt hóa thô tự động M7.1)** trên cả `glyf` TTF lẫn `CFF` OTF với 11 profile thích ứng (`--profile auto`, hỗ trợ `hollow_outline` kèm bóng 3D `hollow_shadow_dx/dy`, `distressed_textured` `erode_and_speckle`, `angular_pixel_display` bám lưới `pixel_grid`, `high_contrast_serif`, `script_italic`, `condensed_narrow`, `wide_heavy_display`, `hairline_light`, `allcaps_compact`), kiểm chứng `0x00D0` (`eth_verify`), bảo toàn cờ `ITALIC`, hàn boolean `weld_union`, khóa cứng `OS/2.usWinAscent/Descent`, kiểm chứng `\bord4` và xuất `recipe.json`. Sau bản thô đó, **Tầng 2 (tinh chỉnh tương tác theo phản hồi người dùng)** do skill đồng hành `vi-font-patch` phụ trách thông qua `tweak` (`--profile`, `--set`), `export-svg` → VectorCraft hoặc `render-p1`.
 
 `kfx_inspect.py` chỉ kiểm kê source/component/output, dấu hiệu dialect và clock `\k`; nó không chạy Lua, không quyết định template đúng hình và không tự nhận quyền xoá các dòng `fx`. Dùng report để chọn đúng implementation và fixture trước khi gọi Aegisub/Aegisub CLI.
 

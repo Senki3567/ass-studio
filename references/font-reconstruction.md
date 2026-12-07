@@ -2,6 +2,25 @@
 
 Đọc khi người dùng cần bộ chữ riêng từ footage, chữ editable bằng font, hoặc glyph/dấu chưa đồng bộ. Dựng giống hình gốc và tìm font tương tự là hai nhiệm vụ khác nhau; yêu cầu dựng từ hình không được thay bằng chọn font gần giống.
 
+## Kiến trúc 2 Tầng: Việt hóa thô tự động (`M7.1`) → Tinh chỉnh tương tác (`vi-font-patch`)
+
+Khi có sẵn file font gốc (`.ttf`/`.otf`/`.ttc`) thiếu dấu Việt và người dùng **bắt buộc giữ nguyên font gốc** (không đổi sang font tương tự), tách rạch ròi 2 tầng trách nhiệm:
+
+| Tầng | Phạm vi & Người phụ trách | Công cụ / Lệnh | Đầu ra & Hợp đồng bàn giao |
+|---|---|---|---|
+| **Tầng 1: Việt hóa thô tự động (`M7.1`)** | `ass-studio` (Luồng E1) — tạo nền tảng sạch topology/metrics hàng loạt hoặc từng sign | `font_vi_patch.py plan` → `patch --scope sign --profile auto --save-recipe` → `verify` | `Orig_VI_xxxxxx.ttf` + `sign_recipe.json` + `qa_sheet.png` & `qa_bord4.png` |
+| **Tầng 2: Tinh chỉnh tương tác theo phản hồi** | Skill `vi-font-patch` — nắn dáng dấu, vị trí chồng, bóng 3D, hạt rỗ hoặc vẽ tay glyph theo mắt người / yêu cầu user | `font_vi_patch.py tweak <recipe.json> --profile / --set ... --rebuild --verify-sheet` hoặc `export-svg` → VectorCraft → `svg_path` | Font đã tinh chỉnh + `recipe.json` cập nhật + ảnh QA mới đã xem qua `read_file` |
+
+### Quy tắc kỹ thuật cốt lõi của động cơ M7.1
+1. **Kiểm tra Tier 0 & Phân luồng (`plan --profile auto`)**:
+   - Nếu đã có bản Việt hóa thật trong DB (`USE_EXISTING_VI`) hoặc trên `fonts.typesetting.cc` / `https://vietfont.vn/cua-hang/rows.json?n=2045`, dùng lại trực tiếp (vẫn kiểm `cap_scale` và `usWinAscent`).
+   - Với `GO_SIGN_PATCH` / `CONDITIONAL_SIGN_PATCH` (cả `glyf` TTF lẫn `CFF` OTF không CID), `analyze_font_profile()` tự chọn trong 10 profile (`standard_sans`, `high_contrast_serif`, `script_italic`, `condensed_narrow`, `wide_heavy_display`, `hollow_outline` hỗ trợ bóng 3D `hollow_shadow_dx/dy`, `distressed_textured` với `erode_and_speckle`, `allcaps_compact`, `hairline_light`, `angular_pixel_display` cho cả pixel 8-bit `pixel_grid` và Blackletter có kiểm chứng `0x00D0` `eth_verify`). Luôn hàn boolean union (`font_vi_ff_ops.py`), khóa cứng byte-for-byte `OS/2.usWinAscent/Descent` + `hhea`, và giữ cờ `ITALIC` (`0x0001`).
+   - **Tuyệt đối không dùng AI/neural raster-to-trace hay LLM sinh trực tiếp đường cong SVG** (`FontDiffuser`, `VQ-Font`, `StarVector`, `VecGlypher`) vì tạo node răng cưa, self-intersection và hỏng stem weight.
+   - Với CID-keyed `CFF`, `cmap` hỏng, hoặc font phấn/rỗ nét siêu mảnh (`edge_roughness >= 1.20` + `stroke_ratio <= 0.08` như `DK Crayon Crumble`), chuyển sang Mode C (`render-p1` `\p1`) hoặc thay bằng song sinh `FontDNA-V2`.
+2. **Bàn giao sang `vi-font-patch`**: Luôn lưu `--save-recipe <recipe.json>` ở Tầng 1 và tự mở `qa_sheet.png`/`qa_bord4.png` bằng `read_file`. Nếu người dùng muốn chỉnh chi tiết từng dấu/glyph, chuyển sang skill `vi-font-patch` (`tweak` hoặc `export-svg` → VectorCraft).
+
+---
+
 ## Chọn mẫu đủ hình trước khi trace
 
 Xem nhiều native frame rõ, cùng kích thước và không có sub thử nghiệm. Chữ trong wipe/split/occlusion có thể chỉ hiện một nửa: không lấy phần nhìn thấy làm silhouette đầy đủ. Case JAPAN BRANCH từng làm thân trái B quá mỏng vì B đang bị hai nửa chuyển động che nhau; cần frame mở đủ trước khi quyết định tỷ lệ.
