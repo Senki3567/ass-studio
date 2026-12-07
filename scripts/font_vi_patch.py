@@ -42,8 +42,9 @@ def _ensure_venv() -> None:
         pass
     here = Path(__file__).resolve().parent
     for cand in (
-        here / ".venv/bin/python",
         here.parent / ".venv/bin/python",
+        here / ".venv/bin/python",
+        Path.home() / ".local/share/ass-studio/.venv/bin/python",
         Path("/media/cuongba956/Download/Fonts DB/.venv/bin/python"),
     ):
         if cand.exists() and Path(sys.executable).resolve() != cand.resolve():

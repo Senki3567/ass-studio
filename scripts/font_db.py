@@ -33,9 +33,10 @@ from PIL import Image, ImageDraw, ImageFont
 SCHEMA_VERSION = "1.0"
 DEFAULT_DB_CANDIDATES = [
     os.environ.get("ASS_STUDIO_FONT_DB", ""),
+    str(Path(__file__).resolve().parent.parent / "data" / "font_intel.sqlite"),
+    str(Path.home() / ".local/share/ass-studio/font_intel.sqlite"),
     str(Path.cwd() / "font_intel.sqlite"),
     "/media/cuongba956/Download/Fonts DB/font_intel.sqlite",
-    str(Path.home() / ".local/share/ass-studio/font_intel.sqlite"),
 ]
 
 # Full 134 Vietnamese precomposed Latin characters with diacritics
@@ -125,7 +126,7 @@ def resolve_db_path(db_arg: str | None) -> Path:
     for cand in DEFAULT_VI_CANDIDATE_LIST():
         if cand and Path(cand).expanduser().exists():
             return Path(cand).expanduser().resolve()
-    return Path("/media/cuongba956/Download/Fonts DB/font_intel.sqlite")
+    return Path.home() / ".local/share/ass-studio/font_intel.sqlite"
 
 
 def DEFAULT_VI_CANDIDATE_LIST() -> list[str]:
@@ -1553,12 +1554,16 @@ def _visual_distance_and_penalty(src: dict[str, Any], r: dict[str, Any]) -> tupl
 
 
 FONTDNA_MODEL_CANDIDATES = (
+    Path(__file__).resolve().parent.parent / "models" / "fontdna-v2" / "glyphdna.onnx",
     Path(__file__).resolve().parent / "models" / "fontdna-v2" / "glyphdna.onnx",
+    Path.home() / ".local" / "share" / "ass-studio" / "models" / "fontdna-v2" / "glyphdna.onnx",
     Path("/media/cuongba956/Download/Fonts DB/models/fontdna-v2/glyphdna.onnx"),
 )
 DEFAULT_FONTDNA_MODEL = next((p for p in FONTDNA_MODEL_CANDIDATES if p.is_file()), FONTDNA_MODEL_CANDIDATES[0])
 LOCAL_VENV_SITE_CANDIDATES = (
+    Path(__file__).resolve().parent.parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
     Path(__file__).resolve().parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
+    Path.home() / ".local" / "share" / "ass-studio" / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
     Path(f"/media/cuongba956/Download/Fonts DB/.venv/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"),
 )
 DNA_WORDS_MIXED = ("Hamburgefonstiv", "QuayGlyphs", "Handwriting")

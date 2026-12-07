@@ -26,11 +26,18 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+import os
+
 CONFIG_FILE = Path.home() / ".config" / "ass-studio" / "typesetting_fonts.json"
 DEFAULT_PASSWORD = "SansSerifSloth"
-LOCAL_DB_CANDIDATES = (
-    Path(__file__).resolve().parent / "font_intel.sqlite",
-    Path("/media/cuongba956/Download/Fonts DB/font_intel.sqlite"),
+LOCAL_DB_CANDIDATES = tuple(
+    p for p in (
+        Path(os.environ["ASS_STUDIO_FONT_DB"]).expanduser() if os.environ.get("ASS_STUDIO_FONT_DB") else None,
+        Path(__file__).resolve().parent.parent / "data" / "font_intel.sqlite",
+        Path.home() / ".local" / "share" / "ass-studio" / "font_intel.sqlite",
+        Path(__file__).resolve().parent / "font_intel.sqlite",
+        Path("/media/cuongba956/Download/Fonts DB/font_intel.sqlite"),
+    ) if p is not None
 )
 
 
