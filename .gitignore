@@ -23,5 +23,6 @@ tmp/
 *.tmp
 *.bak.*
 .venv/
+.cache/
 data/font_intel.sqlite
 font_intel.sqlite

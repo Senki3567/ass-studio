@@ -1,0 +1,17 @@
+# Core Python dependencies for ASS Studio (fonts, rendering diff, motion, OCR helpers)
+numpy>=1.24
+Pillow>=10.0
+opencv-python>=4.8
+fonttools>=4.50
+onnxruntime>=1.16
+
+# Optional (advanced curve fitting / motion studio)
+scipy>=1.10
+
+# Required system packages (install via OS package manager, e.g. apt):
+# - libass9 (libass.so.9 for exact pixel rendering, layout scan & font QA)
+# - ffmpeg, ffprobe (frame/audio extraction & verification)
+# - python3-fontforge (FontForge Python bindings for M7.1 boolean weld_union/hollow/exclude)
+# Optional system tools:
+# - blender (camera/plane tracking import)
+# - aegisub-cli (Lua automation / KFX templater execution)

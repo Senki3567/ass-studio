@@ -5,6 +5,7 @@ import ctypes.util
 import importlib.metadata
 import importlib.util
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -12,7 +13,63 @@ import subprocess
 import sys
 
 
+def _find_onnxruntime(skill_root: Path) -> dict:
+    spec = importlib.util.find_spec('onnxruntime')
+    if spec is not None:
+        try:
+            ver = importlib.metadata.version('onnxruntime')
+        except importlib.metadata.PackageNotFoundError:
+            ver = None
+        return {'available': True, 'version': ver, 'source': 'active_python'}
+
+    py_tag = f'python{sys.version_info.major}.{sys.version_info.minor}'
+    venv_sites = [
+        skill_root / '.venv' / 'lib' / py_tag / 'site-packages',
+        Path.home() / '.local' / 'share' / 'ass-studio' / '.venv' / 'lib' / py_tag / 'site-packages',
+        Path(f'/media/cuongba956/Download/Fonts DB/.venv/lib/{py_tag}/site-packages'),
+    ]
+    for sp in venv_sites:
+        if (sp / 'onnxruntime').is_dir():
+            return {'available': True, 'version': None, 'source': str(sp)}
+    return {'available': False, 'version': None, 'source': None}
+
+
+def _check_fontforge_sys(probe: bool = False) -> dict:
+    sys_py = '/usr/bin/python3'
+    if not Path(sys_py).exists():
+        return {'available': False, 'python': None}
+    if not probe:
+        # Fast spec check on system python3
+        try:
+            p = subprocess.run([sys_py, '-c', 'import fontforge; print(fontforge.version())'], capture_output=True, text=True, timeout=8)
+            if p.returncode == 0:
+                return {'available': True, 'python': sys_py, 'version': p.stdout.strip()}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return {'available': False, 'python': sys_py}
+    try:
+        p = subprocess.run([sys_py, '-c', 'import fontforge; print(fontforge.version())'], capture_output=True, text=True, timeout=10)
+        return {'available': p.returncode == 0, 'python': sys_py, 'version': p.stdout.strip() if p.returncode == 0 else None}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'available': False, 'python': sys_py, 'error': str(exc)}
+
+
+def _resolve_font_db(skill_root: Path) -> dict:
+    cands = [
+        os.environ.get('ASS_STUDIO_FONT_DB', ''),
+        str(skill_root / 'data' / 'font_intel.sqlite'),
+        str(Path.home() / '.local/share/ass-studio/font_intel.sqlite'),
+        str(Path.cwd() / 'font_intel.sqlite'),
+        '/media/cuongba956/Download/Fonts DB/font_intel.sqlite',
+    ]
+    for c in cands:
+        if c and Path(c).expanduser().is_file():
+            return {'available': True, 'path': str(Path(c).expanduser().resolve())}
+    return {'available': False, 'path': str(Path.home() / '.local/share/ass-studio/font_intel.sqlite')}
+
+
 def inspect_environment(probe=False):
+    skill_root = Path(__file__).resolve().parent.parent
     modules = {}
     for module, package in [('PIL', 'Pillow'), ('numpy', 'numpy'), ('scipy', 'scipy'),
                             ('cv2', 'opencv-python'), ('fontTools', 'fonttools')]:
@@ -22,6 +79,13 @@ def inspect_environment(probe=False):
         except importlib.metadata.PackageNotFoundError:
             version = None
         modules[module] = {'available': available, 'version': version}
+
+    modules['onnxruntime'] = _find_onnxruntime(skill_root)
+    ff_info = _check_fontforge_sys(probe=probe)
+    font_db_info = _resolve_font_db(skill_root)
+    onnx_model_p = skill_root / 'models' / 'fontdna-v2' / 'glyphdna.onnx'
+    onnx_model_ok = onnx_model_p.is_file()
+
     commands = {name: {'path': shutil.which(name)} for name in
                 ['ffmpeg', 'ffprobe', 'blender', 'aegisub-cli', 'claude', 'opencode', 'agy']}
     if probe:
@@ -36,13 +100,21 @@ def inspect_environment(probe=False):
                 commands[name].update(exit_code=p.returncode, version_line=lines[0] if lines else '')
             except (OSError, subprocess.TimeoutExpired) as exc:
                 commands[name]['probe_error'] = str(exc)
+
     libass = ctypes.util.find_library('ass')
     return {
         'schema': 'ass-studio.environment.v1',
-        'skill_root': str(Path(__file__).resolve().parent.parent),
+        'skill_root': str(skill_root),
         'python': {'executable': sys.executable, 'version': platform.python_version()},
-        'platform': platform.system(), 'commands': commands, 'modules': modules,
+        'platform': platform.system(),
+        'commands': commands,
+        'modules': modules,
+        'fontforge': ff_info,
         'libass_library': libass,
+        'font_assets': {
+            'font_intel_sqlite': font_db_info,
+            'fontdna_onnx': {'available': onnx_model_ok, 'path': str(onnx_model_p)},
+        },
         'capabilities': {
             'field_edits': True,
             'frame_extraction': all(commands[n]['path'] for n in ['ffmpeg', 'ffprobe']),
@@ -51,6 +123,9 @@ def inspect_environment(probe=False):
             'motion_reverse_and_compile': bool(modules['PIL']['available'] and modules['numpy']['available']),
             'layout_overflow_scan': bool(libass),
             'rgba_render_prerequisites': bool(libass and modules['PIL']['available'] and modules['numpy']['available']),
+            'font_db_ready': bool(font_db_info['available'] and modules['fontTools']['available'] and modules['cv2']['available']),
+            'font_dna_onnx_ready': bool(onnx_model_ok and modules['onnxruntime']['available']),
+            'vi_font_patch_ready': bool(libass and modules['fontTools']['available'] and modules['cv2']['available'] and ff_info['available']),
             'image_perception': 'unknown: verify the current model and image-view tool',
             'automation_macros': 'unknown: binary, include paths, script dependencies and display need a real macro trial',
         },

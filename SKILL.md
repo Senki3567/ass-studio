@@ -27,51 +27,75 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 
 ## Chọn tài liệu theo việc đang làm
 
+### Nền tảng & Chiến lược
 | Công việc | Đọc |
 |---|---|
-| Giải phẫu thuật toán Automation cộng đồng (`arch.Perspective`, `ILL/Shapery`, `Gradient Everything`, `Vector Gradient`, `Inner Glow`, `libass` internals) | [community-automation-algorithms.md](references/community-automation-algorithms.md) |
-| Quản trị dự án phụ đề full-scale (nhiều tập), 5 tầng kỹ thuật của 1 file `.ass`, `series_bible.json` và cổng kiểm toán tự động | [full-scale-series-production.md](references/full-scale-series-production.md) |
-| Kiến trúc vận hành Agent Motion, 4 vai trò, dịch ngược video (Reverse Engineering), Declarative Motion IR và chấm 5 trục | [agent-motion-architecture.md](references/agent-motion-architecture.md) |
 | Chọn phương pháp theo bản chất vấn đề, nguồn bằng chứng và phép thử quyết định | [problem-solving.md](references/problem-solving.md) |
+| Dựng một bản sub từ nguồn đến bản giao; chọn thứ tự việc và tiêu chí qua bước | [production-workflow.md](references/production-workflow.md) |
 | Chọn công cụ/discovery theo Codex, Claude Code, OpenCode, Antigravity hoặc harness khác | [harness-compatibility.md](references/harness-compatibility.md) |
-| Suy FX/motion từ raw; chọn phép đo, thử giả thuyết, khoanh nguyên nhân lỗi hình | [visual-reasoning.md](references/visual-reasoning.md) |
+| Hiểu hoặc sửa cấu trúc, AST override tags, style, font, section | [ass-model.md](references/ass-model.md) |
+
+### Font chữ & Việt hóa Font 2 Tầng
+| Công việc | Đọc |
+|---|---|
+| Tìm, phân loại, thử và kiểm toán độ phủ glyph dấu tiếng Việt / đính kèm `[Fonts]`, và **Tầng 1: Việt hóa thô tự động** | [font-selection.md](references/font-selection.md) (Luồng E1) |
+| Dựng font từ footage, glyph và quy chuẩn kỹ thuật **Việt hóa thô M7.1** | [font-reconstruction.md](references/font-reconstruction.md) |
+| **Tầng 2: Tinh chỉnh dấu/glyph font sau Việt hóa thô theo yêu cầu người dùng** (`recipe.json`, `tweak`, `export-svg`) | [vi-font-refinement.md](references/vi-font-refinement.md) |
+
+### Typeset, Motion, 3D & Craft
+| Công việc | Đọc |
+|---|---|
+| Kiến trúc vận hành Agent Motion, 4 vai trò, dịch ngược video (Reverse Engineering), Declarative Motion IR và chấm 5 trục | [agent-motion-architecture.md](references/agent-motion-architecture.md) |
+| Giải phẫu thuật toán Automation cộng đồng (`arch.Perspective`, `ILL/Shapery`, `Gradient Everything`, `Vector Gradient`, `Inner Glow`, `libass` internals) | [community-automation-algorithms.md](references/community-automation-algorithms.md) |
+| Làm sign, đo layout, tracking, masking, perspective, blur | [typesetting-tracking.md](references/typesetting-tracking.md) |
 | Camera đổi góc/scale, nhiều lớp bám một mặt, lỗi phối cảnh/độ hòa cảnh hoặc đổi neo trên track đã chốt | [perspective-motion.md](references/perspective-motion.md) |
 | Fit transform theo frame từ landmark đã đo, residual, outlier và frame thiếu | [motion-measurement.md](references/motion-measurement.md) |
+| Gọt shape, chiếu vector `\p1` qua ma trận (`transform-shape`), Declarative Motion IR, FBF và ngoại suy fade/blur | [geometry-animation.md](references/geometry-animation.md) |
+| Làm FX sign nhiều lớp, mask/fade, glow, shape và FBF | [sign-fx-recipes.md](references/sign-fx-recipes.md) |
 | Giữ `scene.json` v2 (`motion_graph`, `iteration_history`, `falsified_hypotheses`) để sửa tiếp bằng prompt hoặc chuyển harness | [scene-contract.md](references/scene-contract.md) |
-| Đánh giá độ phủ và chất lượng prompt toàn workflow | [workflow-evals.md](references/workflow-evals.md); phần hình chuyên sâu ở [visual-evals.md](references/visual-evals.md) |
-| Dựng một bản sub từ nguồn đến bản giao; chọn thứ tự việc và tiêu chí qua bước | [production-workflow.md](references/production-workflow.md) |
-| Time thoại hoặc karaoke từ audio, scene cut và frame thực; kiểm toán CPS/flash/gap/cut-bleed | [timing-practice.md](references/timing-practice.md) |
-| Tìm, phân loại, thử và kiểm toán độ phủ glyph dấu tiếng Việt / đính kèm `[Fonts]`, và **Tầng 1: Việt hóa thô tự động** | [font-selection.md](references/font-selection.md) (Luồng E1) |
-| Dựng font từ footage, glyph và **Việt hóa thô tự động M7.1** (cũng như chuyển tiếp sang **Tầng 2**) | [font-reconstruction.md](references/font-reconstruction.md) |
-| **Tầng 2: Tinh chỉnh dấu/glyph font sau Việt hóa thô theo yêu cầu người dùng** (`recipe.json`, `tweak`, `export-svg`) | [vi-font-refinement.md](references/vi-font-refinement.md) |
+| Tích hợp VectorCraft (vẽ/convert vector sign/clip `\p1`) & EffectCraft (motion tracking/keyframe/render frame) | [craft-apps-integration.md](references/craft-apps-integration.md) |
+| Track Blender → AAE → Aegisub-Motion; so frame, smoothing, Power Pin và option nhập | [blender-aae-motion.md](references/blender-aae-motion.md) |
+| Suy FX/motion từ raw; chọn phép đo, thử giả thuyết, khoanh nguyên nhân lỗi hình | [visual-reasoning.md](references/visual-reasoning.md) |
+| Xem raw, lấy frame, xác định PTS/cut/audio/grade | [video-evidence.md](references/video-evidence.md) |
+
+### Karaoke & KFX
+| Công việc | Đọc |
+|---|---|
+| Karaoke, thiết kế intro/highlight/outro, glyph, timing | [karaoke-design.md](references/karaoke-design.md) |
 | Chọn Karaoke Templater, Blender/AAE export hay generator/compiler riêng | [automation-tooling.md](references/automation-tooling.md) |
 | Viết/chạy KFX bằng Templater gốc, karaOK hoặc The0x539; kiểm cú pháp, clock và `fx` | [kfx-templater-compatibility.md](references/kfx-templater-compatibility.md) |
-| Chạy Automation macro cộng đồng bằng aegisub-cli; kiểm fork, tham số, giới hạn và output | [aegisub-cli.md](references/aegisub-cli.md) |
-| Hiểu hoặc sửa cấu trúc, AST override tags, style, font, section | [ass-model.md](references/ass-model.md) |
-| Xem raw, lấy frame, xác định PTS/cut/audio/grade | [video-evidence.md](references/video-evidence.md) |
-| Làm sign, đo layout, tracking, masking, perspective, blur | [typesetting-tracking.md](references/typesetting-tracking.md) |
-| Tích hợp VectorCraft (vẽ/convert vector sign/clip \p1) & EffectCraft (motion tracking/keyframe/render frame) | [craft-apps-integration.md](references/craft-apps-integration.md) |
-| Track Blender → AAE → Aegisub-Motion; so frame, smoothing, Power Pin và option nhập | [blender-aae-motion.md](references/blender-aae-motion.md) |
-| Làm FX sign nhiều lớp, mask/fade, glow, shape và FBF | [sign-fx-recipes.md](references/sign-fx-recipes.md) |
-| Karaoke, thiết kế intro/highlight/outro, glyph, timing | [karaoke-design.md](references/karaoke-design.md) |
-| Dịch, căn EN/VI/JP, xưng hô, lời lặp giữa các tập, ngắt dòng theo chiều rộng pixel libass | [dialogue-localization.md](references/dialogue-localization.md) |
-| QC hoặc chỉnh một số trường với bằng chứng rõ | [field-edits-qc.md](references/field-edits-qc.md) |
-| Render softsub, tối ưu, đo cache và bitmap | [render-performance.md](references/render-performance.md) |
-| Triển khai qua tập, fold, render encode, Git/LFS | [delivery-projects.md](references/delivery-projects.md) |
-| Dựng font từ footage và glyph tiếng Việt (xem [font-selection.md](references/font-selection.md) cho Luồng E Việt hóa tự động) | [font-reconstruction.md](references/font-reconstruction.md) |
-| Gọt shape, chiếu vector `\p1` qua ma trận (`transform-shape`), Declarative Motion IR, FBF và ngoại suy fade/blur | [geometry-animation.md](references/geometry-animation.md) |
-| Playback lệch/drop hoặc trim/apply thừa frame | [playback-diagnostics.md](references/playback-diagnostics.md) |
+| Chạy Automation macro cộng đồng bằng `aegisub-cli`; kiểm fork, tham số, giới hạn và output | [aegisub-cli.md](references/aegisub-cli.md) |
+| Biên dịch lyric, khôi phục/đổi font và layout karaoke | [lyrics-layout-retargeting.md](references/lyrics-layout-retargeting.md) |
+
+### Workflow Ngôn ngữ & Kho Phụ đề
+| Công việc | Đọc |
+|---|---|
 | Chạy OCR hardsub từ extraction tới PR/rescue/export | [ocr-workflow.md](references/ocr-workflow.md), [ocr-source-preservation.md](references/ocr-source-preservation.md) |
 | Chạy căn EN-VI và xuất Full.vi.ass | [alignment-workflow.md](references/alignment-workflow.md), [map schema](references/alignment/map_schema.md) |
 | Dịch trực tiếp JP thành bản riêng có trans note | [direct-japanese-workflow.md](references/direct-japanese-workflow.md) |
+| Dịch, căn EN/VI/JP, xưng hô, lời lặp giữa các tập, ngắt dòng theo chiều rộng pixel libass | [dialogue-localization.md](references/dialogue-localization.md) |
+| Tra cứu kho phụ đề local, cloud Hugging Face (CuongBa956/Subtitles), SeaDex và kho torrent | [user-subtitle-archives.md](references/user-subtitle-archives.md) |
+
+### Kiểm toán, Hiệu năng, Series & Phát hành
+| Công việc | Đọc |
+|---|---|
+| Time thoại hoặc karaoke từ audio, scene cut và frame thực; kiểm toán CPS/flash/gap/cut-bleed | [timing-practice.md](references/timing-practice.md) |
+| QC hoặc chỉnh một số trường với bằng chứng rõ | [field-edits-qc.md](references/field-edits-qc.md) |
 | So phiên bản, sync Text/Effect, stable grouping, audit đồng bộ nhiều tập và dọn tag | [version-sync-organization.md](references/version-sync-organization.md) |
 | Gradient/chu kỳ palette và migration matrix màu | [color-palette-validation.md](references/color-palette-validation.md) |
-| Biên dịch lyric, khôi phục/đổi font và layout karaoke | [lyrics-layout-retargeting.md](references/lyrics-layout-retargeting.md) |
+| Quản trị dự án phụ đề full-scale (nhiều tập), 5 tầng kỹ thuật của 1 file `.ass`, `series_bible.json` và cổng kiểm toán tự động | [full-scale-series-production.md](references/full-scale-series-production.md) |
 | Audit theo lượt, delegation khi được phép và ghi chú đúng phạm vi | [multi-agent-qc.md](references/multi-agent-qc.md) |
+| Render softsub, tối ưu, đo cache và bitmap | [render-performance.md](references/render-performance.md) |
+| Playback lệch/drop hoặc trim/apply thừa frame | [playback-diagnostics.md](references/playback-diagnostics.md) |
+| Triển khai qua tập, fold, render encode, Git/LFS | [delivery-projects.md](references/delivery-projects.md) |
+
+### Bằng chứng, Case thực tế & Đánh giá
+| Công việc | Đọc |
+|---|---|
+| Đánh giá độ phủ và chất lượng prompt toàn workflow | [workflow-evals.md](references/workflow-evals.md); phần hình chuyên sâu ở [visual-evals.md](references/visual-evals.md) |
+| Cần ví dụ thực tế và các lỗi từng gặp | [worked-cases.md](references/worked-cases.md) |
 | Cần bài học từ Houseki, OCR, OP/ED và các chat khác | [cross-project-evidence.md](references/cross-project-evidence.md) |
 | Tìm bài học và nguồn từ các chat của repo | [history-evidence.md](references/history-evidence.md) |
-| Cần ví dụ thực tế và các lỗi từng gặp | [worked-cases.md](references/worked-cases.md) |
-| Tra cứu kho phụ đề local, cloud Hugging Face (CuongBa956/Subtitles), SeaDex và kho torrent | [user-subtitle-archives.md](references/user-subtitle-archives.md) |
 
 Đọc phần liên quan khi cần; không nạp tất cả tài liệu cho một chỉnh sửa nhỏ. Các workflow OCR/căn/dịch đã tích hợp đầy đủ bên trong skill. Không cần gọi skill bên ngoài; nếu người dùng chỉ định một phiên bản workflow khác, giữ đúng hợp đồng của phiên bản họ chọn.
 
