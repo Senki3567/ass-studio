@@ -1,0 +1,200 @@
+{
+  "schema": "ass-studio.companion-skills.v1",
+  "version": "1.0.0",
+  "description": "Danh sách chuẩn (Single Source of Truth) gồm 7 companion skills bổ trợ cho ASS Studio về Motion Design, Visual/Typography, Vector/SVG, WebGL/Particles, Declarative Choreography, FFmpeg và Delivery QC — dùng để đồng bộ và cài đặt nhất quán trên mọi thiết bị.",
+  "architecture": {
+    "model": "Spec -> Compile -> Verify",
+    "principles": [
+      "Companion skills là tầng bổ trợ tùy chọn; ASS Studio luôn vận hành độc lập 100% khi máy chưa cài chúng.",
+      "Companion skills chỉ cung cấp nguyên lý thiết kế, toán học chuyển động, kịch bản choreography hoặc hạ tầng media/QC.",
+      "Toàn bộ bước biên dịch sang định dạng ASS (override tags, \\p1, \\clip, \\t, FBF, scene.json v2) và kiểm chứng pixel libass phải đi qua ASS Studio core.",
+      "Cấm rò rỉ cú pháp CSS, HTML, React/TSX, GSAP JS, GLSL hoặc Three.js vào file .ass đầu ra."
+    ]
+  },
+  "skills": [
+    {
+      "id": "motion-design-skills",
+      "name": "iart-ai/motion-design-skills",
+      "layer": "design_motion_spec",
+      "repo_url": "https://github.com/iart-ai/motion-design-skills",
+      "skill_path": null,
+      "install": {
+        "method": "npx_skills",
+        "command": "npx skills add iart-ai/motion-design-skills",
+        "fallback_command": "git clone https://github.com/iart-ai/motion-design-skills.git",
+        "verify_hint": "Kiểm tra thư mục skill animation-principles / motion-design-skills trong harness skills dir"
+      },
+      "ass_studio_roles": ["Decomposer", "Motion Architect"],
+      "coordinate_descent_tiers": ["Tier 1: Temporal/Cadence", "Tier 4: Local Easing", "Tier 5: Photometric Blend"],
+      "use_when": [
+        "Thiết kế timing, spacing, anticipation, overshoot, follow-through và secondary action cho sign/OP/ED",
+        "Phân tích nguyên lý hoạt họa (12 principles), nhịp điệu typography và bố cục chuyển động từ raw"
+      ],
+      "compile_target_in_ass_studio": [
+        "scene.json v2 (curves: linear/power/cubic-bezier/spring/step)",
+        "scripts/motion_studio.py (fit-curve, compile, wobble, wave)"
+      ],
+      "boundary_rule": "Chỉ dùng làm hệ nguyên lý motion/timing/color; mọi đường cong phải được biên dịch sang \\t đa phân đoạn hoặc FBF không restart qua motion_studio.py.",
+      "standalone_fallback": "references/agent-motion-architecture.md + references/sign-fx-recipes.md"
+    },
+    {
+      "id": "canvas-design",
+      "name": "canvas-design",
+      "layer": "design_motion_spec",
+      "repo_url": "https://github.com/anthropics/skills",
+      "skill_path": "skills/canvas-design",
+      "install": {
+        "method": "npx_skills",
+        "command": "npx skills add https://github.com/anthropics/skills --skill canvas-design",
+        "fallback_command": "git clone --depth 1 https://github.com/anthropics/skills.git && cp -r skills/skills/canvas-design <HARNESS_SKILLS_DIR>/canvas-design",
+        "verify_hint": "Kiểm tra thư mục canvas-design (có SKILL.md và canvas-fonts/) trong harness skills dir"
+      },
+      "ass_studio_roles": ["Motion Architect", "Perceptual Critic"],
+      "coordinate_descent_tiers": ["Tier 3: Glyph Layout & Mask", "Tier 5: Photometric Blend"],
+      "use_when": [
+        "Định hướng mỹ thuật (art direction), phân cấp thị giác, khoảng trắng và tỷ lệ bố cục cho title card, hero sign, poster-style ED/OP",
+        "Đánh giá thẩm mỹ tổng thể, độ cân bằng chữ và độ tương phản màu của sign sau khi typeset"
+      ],
+      "compile_target_in_ass_studio": [
+        "scripts/font_db.py + scripts/typesetting_fonts.py (chọn font Việt thực, bù cap_scale)",
+        "scripts/font_vi_patch.py (Việt hóa 2 tầng M7.1 nếu giữ font gốc)",
+        "scripts/libass_render.py + scripts/visual_evidence.py"
+      ],
+      "boundary_rule": "Không thay thế hệ kiểm tra độ phủ 134 dấu tiếng Việt, cap_scale hay kiểm chứng libass bằng font mặc định của canvas-design.",
+      "standalone_fallback": "references/font-selection.md + references/typesetting-tracking.md + references/visual-evals.md"
+    },
+    {
+      "id": "web-animation-skills",
+      "name": "iart-ai/web-animation-skills",
+      "layer": "vector_webgl_math",
+      "repo_url": "https://github.com/iart-ai/web-animation-skills",
+      "skill_path": null,
+      "install": {
+        "method": "npx_skills",
+        "command": "npx skills add iart-ai/web-animation-skills",
+        "fallback_command": "git clone https://github.com/iart-ai/web-animation-skills.git",
+        "verify_hint": "Kiểm tra các skill svg-animation / gsap-web / 60fps-animation trong harness skills dir"
+      },
+      "ass_studio_roles": ["Motion Architect", "Executor"],
+      "coordinate_descent_tiers": ["Tier 3: Glyph Layout & Mask", "Tier 4: Local Easing", "Tier 5: Performance"],
+      "use_when": [
+        "Thiết kế đường cong SVG, morphing vector, reveal theo path/mask và choreography timeline nhiều lớp (stagger, overlap)",
+        "Lập ngân sách hiệu năng khung hình để tối ưu số lượng vertex/event trước khi biên dịch softsub"
+      ],
+      "compile_target_in_ass_studio": [
+        "scripts/craft_bridge.py (svg-to-ass --format drawing|clip|iclip)",
+        "scripts/motion_studio.py (text-to-shape, transform-shape, path-motion, envelope-warp)",
+        "references/render-performance.md"
+      ],
+      "boundary_rule": "Tuyệt đối không xuất CSS keyframes, DOM/SVG markup hay mã GSAP vào file .ass; mọi path SVG phải qua craft_bridge.py hoặc motion_studio.py sang \\p1 / \\clip.",
+      "standalone_fallback": "references/geometry-animation.md + references/craft-apps-integration.md + references/render-performance.md"
+    },
+    {
+      "id": "webgl-animation-skills",
+      "name": "iart-ai/webgl-animation-skills",
+      "layer": "vector_webgl_math",
+      "repo_url": "https://github.com/iart-ai/webgl-animation-skills",
+      "skill_path": null,
+      "install": {
+        "method": "npx_skills",
+        "command": "npx skills add iart-ai/webgl-animation-skills",
+        "fallback_command": "git clone https://github.com/iart-ai/webgl-animation-skills.git",
+        "verify_hint": "Kiểm tra các skill particle-system / shader-glsl / threejs-animation trong harness skills dir"
+      },
+      "ass_studio_roles": ["Motion Architect", "Executor"],
+      "coordinate_descent_tiers": ["Tier 2: Surface Geometry", "Tier 4: Local Easing", "Tier 5: Photometric Blend & Performance"],
+      "use_when": [
+        "Thiết kế hệ hạt (particle emitter: hoa rơi, tia sáng, bụi phát sáng, mưa/tuyết) cho karaoke/KFX hoặc sign đặc biệt",
+        "Mô hình hóa phép chiếu 3D, ánh sáng/glow đa tầng và biến đổi trường procedural trước khi xấp xỉ sang softsub"
+      ],
+      "compile_target_in_ass_studio": [
+        "scripts/motion_studio.py (quad-to-ass3d với d=312.5, clip-gradient, compile)",
+        "references/karaoke-design.md + references/community-automation-algorithms.md (Inner Glow, Vector Gradient, KFX Lua/Python generator)"
+      ],
+      "boundary_rule": "Không sinh mã GLSL/Three.js làm sản phẩm cuối; mọi phép chiếu 3D phải tuân thủ camera nội bộ libass (d=312.5, thứ tự quay Y <- X <- Z) và hạt phải nằm trong ngưỡng bitmap/CPU của render-performance.md.",
+      "standalone_fallback": "references/perspective-motion.md + references/community-automation-algorithms.md + references/karaoke-design.md"
+    },
+    {
+      "id": "claude-remotion-skill",
+      "name": "haidrrrry/claude-remotion-skill (remotion-motion-graphics)",
+      "layer": "declarative_choreography",
+      "repo_url": "https://github.com/haidrrrry/claude-remotion-skill",
+      "skill_path": "remotion-motion-graphics",
+      "install": {
+        "method": "npx_skills_or_git",
+        "command": "npx skills add https://github.com/haidrrrry/claude-remotion-skill --skill remotion-motion-graphics",
+        "fallback_command": "git clone --depth 1 https://github.com/haidrrrry/claude-remotion-skill.git && cp -r claude-remotion-skill/remotion-motion-graphics <HARNESS_SKILLS_DIR>/remotion-motion-graphics",
+        "verify_hint": "Kiểm tra thư mục remotion-motion-graphics trong harness skills dir"
+      },
+      "ass_studio_roles": ["Motion Architect", "Perceptual Critic"],
+      "coordinate_descent_tiers": ["Tier 1: Temporal/Cadence", "Tier 4: Local Easing"],
+      "use_when": [
+        "Dựng đồ thị chuyển động khai báo theo khung hình (frame-accurate spring, stagger, kinetic typography, scene transition) khớp trực tiếp với mô hình scene.json v2",
+        "Áp dụng quy tắc kiểm chứng frame-level bằng FFmpeg đối chiếu từng mốc chuyển pha"
+      ],
+      "compile_target_in_ass_studio": [
+        "scene.json v2 (motion_graph, content_clock_onsets với settled_by_ms <= sung_start_ms)",
+        "scripts/motion_studio.py compile",
+        "scripts/visual_evidence.py"
+      ],
+      "boundary_rule": "Chỉ mượn tư duy đồ thị khai báo (Declarative Motion Graph) và pattern kinetic; không tạo dự án React/Remotion TSX trừ khi người dùng yêu cầu riêng render video thay vì softsub ASS.",
+      "standalone_fallback": "references/agent-motion-architecture.md + references/scene-contract.md"
+    },
+    {
+      "id": "ffmpeg-skill",
+      "name": "kajisho5/ffmpeg-skill",
+      "layer": "media_pipeline",
+      "repo_url": "https://github.com/kajisho5/ffmpeg-skill",
+      "skill_path": null,
+      "install": {
+        "method": "npx_cli",
+        "command": "npx ffmpeg-skill",
+        "target_flags": {
+          "claude": "",
+          "codex": "--codex",
+          "cursor": "--cursor",
+          "all": "--all"
+        },
+        "verify_command": "npx ffmpeg-skill doctor",
+        "fallback_command": "git clone https://github.com/kajisho5/ffmpeg-skill.git",
+        "verify_hint": "Chạy `npx ffmpeg-skill doctor` để xác nhận ffmpeg/ffprobe và contract tool"
+      },
+      "ass_studio_roles": ["Decomposer", "Perceptual Critic", "Delivery"],
+      "coordinate_descent_tiers": ["Tier 1: Temporal/Cadence", "Tier 5: Delivery"],
+      "use_when": [
+        "Probe chi tiết stream/codec/HDR/YCbCr/audio, tách track âm thanh để time thoại/karaoke hoặc tìm scene-cut",
+        "Tạo contact sheet nhanh, encode bản xem thử burn-in (hardsub preview) hoặc remux MKV kèm font attachments"
+      ],
+      "compile_target_in_ass_studio": [
+        "scripts/video_frames.py (giữ quyền chuẩn cho trích frame 0-based đúng PTS phục vụ motion_fit.py & visual_evidence.py)",
+        "references/video-evidence.md + references/delivery-projects.md"
+      ],
+      "boundary_rule": "Với tác vụ tracking/đo tọa độ chính xác PTS của ASS Studio, vẫn ưu tiên scripts/video_frames.py để bảo toàn schema frames.json; dùng ffmpeg-skill cho media ops rộng hơn (probe, audio, contact-sheet, burn-in, mux).",
+      "standalone_fallback": "scripts/video_frames.py + references/video-evidence.md + references/delivery-projects.md"
+    },
+    {
+      "id": "qc-skill",
+      "name": "kajisho5/qc-skill",
+      "layer": "delivery_qc",
+      "repo_url": "https://github.com/kajisho5/qc-skill",
+      "skill_path": null,
+      "install": {
+        "method": "git_pip",
+        "command": "git clone https://github.com/kajisho5/qc-skill.git && cd qc-skill && pip install -e .",
+        "fallback_command": "git clone https://github.com/kajisho5/qc-skill.git && python3 -m pip install -e ./qc-skill",
+        "verify_hint": "Kiểm tra CLI/package qc-skill đã cài trong Python và SKILL.md đã đặt vào harness skills dir (cần ffmpeg/ffprobe trên PATH)"
+      },
+      "ass_studio_roles": ["Perceptual Critic", "Delivery"],
+      "coordinate_descent_tiers": ["Tier 5: Delivery & Final Audit"],
+      "use_when": [
+        "Chạy cổng kiểm toán kỹ thuật tất định (read-only pass/fail verdict) trên video/audio/subtitle/container sau khi mux hoặc encode phát hành",
+        "Xác minh không có lỗi stream, lệch đồng bộ A/V, sai thông số container hoặc quy chuẩn phát hành"
+      ],
+      "compile_target_in_ass_studio": [
+        "Bổ trợ sau bộ cổng nội bộ của ASS Studio: ass_tools.py (lint-tags, timing-qc, font-audit, series-audit), scan_layout_overflow.py, libass_render.py"
+      ],
+      "boundary_rule": "qc-skill chỉ đọc và trả phán quyết (không tự sửa file); mọi chỉnh sửa .ass sau khi QC phát hiện lỗi phải đi qua ass_tools.py patch (có baseline_sha256) hoặc compiler nguồn.",
+      "standalone_fallback": "scripts/ass_tools.py + scripts/scan_layout_overflow.py + references/field-edits-qc.md + references/delivery-projects.md"
+    }
+  ]
+}

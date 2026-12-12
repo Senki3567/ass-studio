@@ -34,6 +34,7 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 | Dựng một bản sub từ nguồn đến bản giao; chọn thứ tự việc và tiêu chí qua bước | [production-workflow.md](references/production-workflow.md) |
 | Chọn công cụ/discovery theo Codex, Claude Code, OpenCode, Antigravity hoặc harness khác | [harness-compatibility.md](references/harness-compatibility.md) |
 | Hiểu hoặc sửa cấu trúc, AST override tags, style, font, section | [ass-model.md](references/ass-model.md) |
+| Kết hợp 7 companion skills bổ trợ (Motion/Design/Vector/WebGL/Remotion/FFmpeg/QC) theo ranh giới Spec → Compile → Verify | [companion-skills.md](references/companion-skills.md) |
 
 ### Font chữ & Việt hóa Font 2 Tầng
 | Công việc | Đọc |
@@ -97,7 +98,7 @@ Không suy đoán thoại/sign chỉ từ một tên style hay Actor. Đọc lo�
 | Cần bài học từ Houseki, OCR, OP/ED và các chat khác | [cross-project-evidence.md](references/cross-project-evidence.md) |
 | Tìm bài học và nguồn từ các chat của repo | [history-evidence.md](references/history-evidence.md) |
 
-Đọc phần liên quan khi cần; không nạp tất cả tài liệu cho một chỉnh sửa nhỏ. Các workflow OCR/căn/dịch đã tích hợp đầy đủ bên trong skill. Không cần gọi skill bên ngoài; nếu người dùng chỉ định một phiên bản workflow khác, giữ đúng hợp đồng của phiên bản họ chọn.
+Đọc phần liên quan khi cần; không nạp tất cả tài liệu cho một chỉnh sửa nhỏ. Các workflow OCR/căn/dịch đã tích hợp đầy đủ bên trong skill — không cần gọi skill ngoài cho chúng. Riêng **Tầng Companion Skills (tùy chọn)** khai báo trong `companion-skills.json` (7 skill về Motion Design, Canvas Design, Web/SVG Animation, WebGL/Particles, Remotion Choreography, FFmpeg và Delivery QC) chỉ đóng vai trò *Spec* (nguyên lý thiết kế/chuyển động/toán học) hoặc *Media/Delivery QC*; toàn bộ bước *Compile* sang `.ass` và kiểm chứng `libass` luôn đi qua core ASS Studio, tuyệt đối không để rò rỉ cú pháp CSS/React/WebGL vào phụ đề (chi tiết ở [companion-skills.md](references/companion-skills.md)). Khi thiết bị chưa cài companion skills, ASS Studio vẫn chạy độc lập 100%.
 
 ## Cách tiến hành
 
@@ -189,6 +190,8 @@ python3 scripts/craft_bridge.py render-compare /path/to/candidate.ass --time-s 1
 python3 scripts/visual_evidence.py times /path/to/frames.json
 python3 scripts/visual_evidence.py sheet /path/to/frames.json --render-report /path/to/render.json --output /path/to/evidence
 python3 scripts/studio_check.py
+bash scripts/install_companion_skills.sh --list
+bash scripts/install_companion_skills.sh --dry-run --target all
 ```
 
 `scripts/ocr_worker.py` chứa extraction/checkpoint/Gemini/rescue/PR/export; cần ffmpeg/ffprobe và Pillow, key/model allowlist ở cấu hình riêng. `scripts/alignment/sub_align.py` cùng parser/mapping đi kèm chạy bằng thư viện chuẩn; có regression suite `scripts/alignment/test_sub_align.py`. JP là workflow dịch/ngữ cảnh do agent thực hiện, không có script tự suy nghĩa.

@@ -85,6 +85,13 @@ def inspect_environment(probe=False):
     font_db_info = _resolve_font_db(skill_root)
     onnx_model_p = skill_root / 'models' / 'fontdna-v2' / 'glyphdna.onnx'
     onnx_model_ok = onnx_model_p.is_file()
+    comp_manifest_p = skill_root / 'companion-skills.json'
+    comp_skills_count = 0
+    if comp_manifest_p.is_file():
+        try:
+            comp_skills_count = len(json.loads(comp_manifest_p.read_text(encoding='utf-8')).get('skills', []))
+        except (OSError, json.JSONDecodeError):
+            comp_skills_count = 0
 
     commands = {name: {'path': shutil.which(name)} for name in
                 ['ffmpeg', 'ffprobe', 'blender', 'aegisub-cli', 'claude', 'opencode', 'agy']}
@@ -114,6 +121,12 @@ def inspect_environment(probe=False):
         'font_assets': {
             'font_intel_sqlite': font_db_info,
             'fontdna_onnx': {'available': onnx_model_ok, 'path': str(onnx_model_p)},
+        },
+        'companion_skills': {
+            'manifest_available': comp_manifest_p.is_file(),
+            'manifest_path': str(comp_manifest_p),
+            'registered_count': comp_skills_count,
+            'installer_available': (skill_root / 'scripts' / 'install_companion_skills.sh').is_file(),
         },
         'capabilities': {
             'field_edits': True,

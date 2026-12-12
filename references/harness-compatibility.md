@@ -67,3 +67,15 @@ Với việc nhiều bước, giữ task state chung trong [problem-solving.md](
 Với tác vụ hình phức tạp, giữ `scene.json` và artifact paths theo [scene-contract.md](scene-contract.md) để chuyển harness/sau compaction. Bằng chứng có thể xem lại giúp model tiếp tục từ trạng thái đã kiểm; không phụ thuộc vào việc nó có nhớ thủ pháp từ cuộc trò chuyện trước. Đánh giá từng harness/model bằng bộ tình huống rộng ở [workflow-evals.md](workflow-evals.md) và tập hình chuyên sâu ở [visual-evals.md](visual-evals.md); ghi rõ phần nào mới được kiểm định dạng, phần nào đã chạy tools, phần nào đã qua đánh giá nội dung/hình/audio thật.
 
 Với motion phức tạp, dùng checkpoint theo [perspective-motion.md](perspective-motion.md): giữ dữ liệu đo, câu hỏi chưa giải, mô hình đã bác bỏ, ảnh đã xem và phép thử tiếp theo. Model thiếu context nên thực hiện từng quyết định có đầu vào/đầu ra kiểm được; không chỉ nhận một lời nhắc dài yêu cầu “track chính xác”. Không coi skill là huấn luyện trọng số hoặc tuyên bố một model khác đã qua bài thực hành khi chưa chạy nó.
+
+## Đồng bộ Companion Skills qua nhiều thiết bị và harness
+
+Danh sách 7 companion skills bổ trợ được lưu cố định tại [`companion-skills.json`](../companion-skills.json) ngay trong repo `ass-studio` (không phụ thuộc cấu hình riêng của từng máy). Khi cài `ass-studio` lên thiết bị hoặc harness mới (`gemini`, `claude`, `codex`, `cursor`, `opencode`), chạy:
+
+```bash
+bash scripts/install_companion_skills.sh --list
+bash scripts/install_companion_skills.sh --dry-run --target all
+bash scripts/install_companion_skills.sh --target all
+```
+
+Toàn bộ 7 companion skills là tùy chọn: nếu thiết bị chưa cài chúng (ví dụ môi trường không có `npx` hoặc chỉ chạy bản tối giản), `ass-studio` vẫn vận hành độc lập hoàn chỉnh. Xem phân tầng và ranh giới biên dịch ở [companion-skills.md](companion-skills.md).
