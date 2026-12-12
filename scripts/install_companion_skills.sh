@@ -96,7 +96,12 @@ resolve_harness_dirs() {
   case "$TARGET" in
     gemini)   echo "${HOME}/.gemini/config/skills" ;;
     claude)   echo "${HOME}/.claude/skills" ;;
-    codex)    echo "${HOME}/.codex/skills" ;;
+    codex)
+      echo "${HOME}/.codex/skills"
+      if [[ -d "${HOME}/.agents" ]]; then
+        echo "${HOME}/.agents/skills"
+      fi
+      ;;
     cursor)   echo "${HOME}/.cursor/skills" ;;
     opencode) echo "${HOME}/.config/opencode/skills" ;;
     all)
@@ -105,6 +110,7 @@ resolve_harness_dirs() {
         "${HOME}/.gemini/config/skills" \
         "${HOME}/.claude/skills" \
         "${HOME}/.codex/skills" \
+        "${HOME}/.agents/skills" \
         "${HOME}/.config/opencode/skills" \
         "${HOME}/.cursor/skills"; do
         if [[ -d "$(dirname "$d")" ]]; then
@@ -130,7 +136,7 @@ resolve_skills_agents() {
       local agents=()
       [[ -d "${HOME}/.gemini/config" ]] && agents+=("antigravity")
       [[ -d "${HOME}/.claude" ]] && agents+=("claude-code")
-      [[ -d "${HOME}/.codex" ]] && agents+=("codex")
+      [[ -d "${HOME}/.codex" || -d "${HOME}/.agents" ]] && agents+=("codex")
       [[ -d "${HOME}/.config/opencode" ]] && agents+=("opencode")
       [[ -d "${HOME}/.cursor" ]] && agents+=("cursor")
       if [[ ${#agents[@]} -eq 0 ]]; then
@@ -253,9 +259,6 @@ install_one() {
         run_cmd mkdir -p "$hdir"
         run_cmd npx --yes ffmpeg-skill --dir "$hdir"
       done
-      if [[ "$TARGET" == "all" || "$TARGET" == "codex" ]] && [[ -d "${HOME}/.agents" ]]; then
-        run_cmd npx --yes ffmpeg-skill --codex
-      fi
       run_cmd npx --yes ffmpeg-skill doctor
       ;;
     git_pip)
@@ -273,6 +276,9 @@ install_one() {
       run_cmd mkdir -p "${HOME}/.local/bin"
       if [[ "$DRY_RUN" -eq 1 ]] || [[ -x "${qc_venv}/bin/qc" ]]; then
         run_cmd ln -sfn "${qc_venv}/bin/qc" "${HOME}/.local/bin/qc"
+        if [[ "$DRY_RUN" -eq 0 && ":${PATH}:" != *":${HOME}/.local/bin:"* ]]; then
+          echo "NOTE: Hãy thêm '${HOME}/.local/bin' vào PATH để gọi trực tiếp lệnh 'qc'."
+        fi
       else
         echo "WARN: Không tìm thấy ${qc_venv}/bin/qc để tạo symlink." >&2
       fi

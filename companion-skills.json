@@ -148,16 +148,16 @@
       "skill_path": null,
       "install": {
         "method": "npx_cli",
-        "command": "npx ffmpeg-skill",
+        "command": "npx --yes ffmpeg-skill",
         "target_flags": {
           "claude": "",
           "codex": "--codex",
           "cursor": "--cursor",
           "all": "--all"
         },
-        "verify_command": "npx ffmpeg-skill doctor",
+        "verify_command": "npx --yes ffmpeg-skill doctor",
         "fallback_command": "git clone https://github.com/kajisho5/ffmpeg-skill.git",
-        "verify_hint": "Chạy `npx ffmpeg-skill doctor` để xác nhận ffmpeg/ffprobe và contract tool"
+        "verify_hint": "Chạy `npx --yes ffmpeg-skill doctor` để xác nhận ffmpeg/ffprobe và contract tool"
       },
       "ass_studio_roles": ["Decomposer", "Perceptual Critic", "Delivery"],
       "coordinate_descent_tiers": ["Tier 1: Temporal/Cadence", "Tier 5: Delivery"],
@@ -180,9 +180,9 @@
       "skill_path": null,
       "install": {
         "method": "git_pip",
-        "command": "git clone https://github.com/kajisho5/qc-skill.git && cd qc-skill && pip install -e .",
-        "fallback_command": "git clone https://github.com/kajisho5/qc-skill.git && python3 -m pip install -e ./qc-skill",
-        "verify_hint": "Kiểm tra CLI/package qc-skill đã cài trong Python và SKILL.md đã đặt vào harness skills dir (cần ffmpeg/ffprobe trên PATH)"
+        "command": "git clone https://github.com/kajisho5/qc-skill.git && python3 -m venv qc-skill/.venv && qc-skill/.venv/bin/pip install -e ./qc-skill",
+        "fallback_command": "git clone https://github.com/kajisho5/qc-skill.git && python3 -m venv qc-skill/.venv && qc-skill/.venv/bin/pip install -e ./qc-skill",
+        "verify_hint": "Kiểm tra CLI qc (~/.local/bin/qc hoặc .venv/bin/qc) và SKILL.md đã đặt vào harness skills dir (cần ffmpeg/ffprobe trên PATH)"
       },
       "ass_studio_roles": ["Perceptual Critic", "Delivery"],
       "coordinate_descent_tiers": ["Tier 5: Delivery & Final Audit"],

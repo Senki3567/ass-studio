@@ -3,8 +3,24 @@ set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CUSTOM_DST=""
+ALL_TARGETS=0
 WITH_COMPANIONS=0
 COMPANION_TARGET="all"
+
+usage() {
+  cat <<'EOF'
+Usage: bash scripts/sync_skill.sh [OPTIONS] [CUSTOM_DST]
+
+Đồng bộ repo ass-studio sang các thư mục harness đã tồn tại trên máy.
+Mặc định kiểm tra ~/.gemini/config, ~/.agents, ~/.claude (fallback ~/.gemini/config/skills/ass-studio).
+
+Options:
+  --all-targets                Tạo và sync cả 3 đích mặc định kể cả khi thư mục cha chưa tồn tại
+  --with-companions            Chạy tiếp install_companion_skills.sh sau khi sync
+  --companion-target <harness> Đích truyền vào install_companion_skills.sh (mặc định: all)
+  -h, --help                   Hiển thị hướng dẫn này
+EOF
+}
 
 require_arg() {
   if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
@@ -15,6 +31,10 @@ require_arg() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --all-targets)
+      ALL_TARGETS=1
+      shift
+      ;;
     --with-companions)
       WITH_COMPANIONS=1
       shift
@@ -24,6 +44,15 @@ while [[ $# -gt 0 ]]; do
       COMPANION_TARGET="$2"
       shift 2
       ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: Tham số không hợp lệ: $1" >&2
+      usage >&2
+      exit 2
+      ;;
     *)
       CUSTOM_DST="$1"
       shift
@@ -31,14 +60,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+DEFAULT_TARGETS=(
+  "${HOME}/.gemini/config/skills/ass-studio"
+  "${HOME}/.agents/skills/ass-studio"
+  "${HOME}/.claude/skills/ass-studio"
+)
+
 if [[ -n "$CUSTOM_DST" ]]; then
   TARGETS=("$CUSTOM_DST")
+elif [[ "$ALL_TARGETS" -eq 1 ]]; then
+  TARGETS=("${DEFAULT_TARGETS[@]}")
 else
-  TARGETS=(
-    "${HOME}/.gemini/config/skills/ass-studio"
-    "${HOME}/.agents/skills/ass-studio"
-    "${HOME}/.claude/skills/ass-studio"
-  )
+  TARGETS=()
+  for t in "${DEFAULT_TARGETS[@]}"; do
+    parent_root="$(dirname "$(dirname "$t")")"
+    if [[ -d "$parent_root" ]]; then
+      TARGETS+=("$t")
+    fi
+  done
+  if [[ ${#TARGETS[@]} -eq 0 ]]; then
+    TARGETS=("${HOME}/.gemini/config/skills/ass-studio")
+  fi
 fi
 
 for DST in "${TARGETS[@]}"; do
