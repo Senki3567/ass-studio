@@ -301,8 +301,77 @@ def _draw_motion_trail_on_image(rgb_img, trail_pts, crop_origin=(0, 0), scale=(1
     return Image.alpha_composite(out, ov).convert('RGB')
 
 
+def _load_som_marks(spec_path):
+    """Load Set-of-Mark annotations from a JSON file (list or {'marks': [...]})."""
+    if not spec_path:
+        return []
+    p = Path(spec_path).resolve()
+    raw = json.loads(p.read_text(encoding='utf-8-sig'))
+    items = raw.get('marks', raw) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise ValueError('--som-marks JSON must be a list of mark objects or {"marks": [...]}')
+    marks = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f'SoM mark[{idx}] must be an object')
+        mark_id = str(item.get('id', f'M{idx + 1}'))
+        x = float(item['x'])
+        y = float(item['y'])
+        w = float(item['w']) if item.get('w') is not None else None
+        h = float(item['h']) if item.get('h') is not None else None
+        color = item.get('color') or [255, 72, 64]
+        if len(color) != 3:
+            color = [255, 72, 64]
+        marks.append({
+            'id': mark_id,
+            'x': x,
+            'y': y,
+            'w': w,
+            'h': h,
+            'color': (int(color[0]), int(color[1]), int(color[2])),
+        })
+    return marks
+
+
+def _draw_som_marks_on_image(rgb_img, marks, crop_origin=(0, 0), scale=(1.0, 1.0)):
+    """Draw Set-of-Mark alphanumeric ID badges and point/bbox markers onto rgb_img."""
+    if not marks:
+        return rgb_img
+    Image, ImageDraw, ImageFont = imaging()
+    base = rgb_img.convert('RGBA')
+    w_img, h_img = base.size
+    overlay = Image.new('RGBA', (w_img, h_img), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+    ox, oy = crop_origin
+    sx, sy = scale
+    for mk in marks:
+        mx = (mk['x'] - ox) * sx
+        my = (mk['y'] - oy) * sy
+        col = mk['color']
+        lbl = mk['id']
+        if mk['w'] is not None and mk['h'] is not None:
+            mx1 = mx + mk['w'] * sx
+            my1 = my + mk['h'] * sy
+            od.rectangle((mx, my, mx1, my1), outline=(*col, 235), width=2)
+            bx = max(0, min(w_img - 36, int(round(mx))))
+            by = max(0, min(h_img - 14, int(round(my - 13 if my >= 14 else my + 2))))
+        else:
+            r = 5
+            od.ellipse((mx - r, my - r, mx + r, my + r), fill=(*col, 210), outline=(255, 255, 255, 240), width=1)
+            od.line((mx - 8, my, mx + 8, my), fill=(*col, 220), width=1)
+            od.line((mx, my - 8, mx, my + 8), fill=(*col, 220), width=1)
+            bx = max(0, min(w_img - 36, int(round(mx + 6))))
+            by = max(0, min(h_img - 14, int(round(my - 6))))
+        badge_w = max(18, len(lbl) * 7 + 6)
+        od.rectangle((bx, by, min(w_img - 1, bx + badge_w), min(h_img - 1, by + 12)), fill=(16, 18, 24, 225), outline=(*col, 245), width=1)
+        od.text((bx + 3, by + 1), lbl, fill=(255, 255, 255, 255), font=font)
+    return Image.alpha_composite(base, overlay).convert('RGB')
+
+
 def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=None,
-               ass_offset_ms=0, points_csv=None, force=False, ruler_grid=None, motion_trail=None):
+               ass_offset_ms=0, points_csv=None, force=False, ruler_grid=None, motion_trail=None,
+               som_marks=None):
     Image, ImageDraw, ImageFont = imaging()
     if not 1 <= columns <= 12 or not 32 <= width <= 4096:
         raise ValueError('Choose 1..12 columns and a cell width of 32..4096 pixels')
@@ -313,6 +382,11 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
     if not records:
         raise ValueError('Frame manifest is empty')
     overlays, input_paths = {}, [source]
+    loaded_som_marks = []
+    if som_marks:
+        som_path = Path(som_marks).resolve()
+        input_paths.append(som_path)
+        loaded_som_marks = _load_som_marks(som_path)
     trail_pts = []
     if motion_trail:
         trail_path = Path(motion_trail).resolve()
@@ -367,7 +441,7 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
     if len({row['frame'] for row in prepared}) != len(prepared):
         raise ValueError('Duplicate frame indices in manifest')
     crop = checked_roi(roi, native_size)
-    want_scaffold = (ruler_grid is not None) or bool(trail_pts)
+    want_scaffold = (ruler_grid is not None) or bool(trail_pts) or bool(loaded_som_marks)
     outputs = [folder/'sheet.png', folder/'evidence.json']
     if want_scaffold:
         outputs.append(folder/'sheet_scaffold.png')
@@ -415,6 +489,8 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
                     sc_thumb = _draw_ruler_grid_on_image(sc_thumb, step_px=ruler_grid, crop_origin=(crop[0], crop[1]), scale=(sx, sy))
                 if trail_pts and (panel == len(views) - 1) and i == 0:
                     sc_thumb = _draw_motion_trail_on_image(sc_thumb, trail_pts, crop_origin=(crop[0], crop[1]), scale=(sx, sy))
+                if loaded_som_marks and (panel == len(views) - 1):
+                    sc_thumb = _draw_som_marks_on_image(sc_thumb, loaded_som_marks, crop_origin=(crop[0], crop[1]), scale=(sx, sy))
                 scaffold_sheet.paste(sc_thumb, (left, y))
                 scaffold_draw.text((left+4, y+height+2), label, fill='white', font=font)
             marker = ImageDraw.Draw(thumb)
@@ -442,6 +518,7 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
               'native_size':list(native_size),'ass_offset_ms':ass_offset_ms,
               'ruler_grid_px':int(ruler_grid) if ruler_grid is not None else None,
               'motion_trail_points':len(trail_pts),
+              'som_marks_count':len(loaded_som_marks),
               'sheet':str(folder/'sheet.png'),
               'scaffold_sheet':str(scaffold_path) if scaffold_path is not None else None,
               'panels':mapping,
@@ -788,20 +865,116 @@ def _auto_detect_roi(img_a, img_b, pad=24):
     return (left, top, right, bottom)
 
 
+def _rgb_array_to_oklab(rgb_u8):
+    """Vectorized sRGB [..., 3] (0..255) -> OKLab [..., 3]."""
+    np = _numpy()
+    c = np.clip(rgb_u8.astype(np.float64) / 255.0, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_ = np.cbrt(l)
+    m_ = np.cbrt(m)
+    s_ = np.cbrt(s)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    A = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    B = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return np.stack([L, A, B], axis=-1)
+
+
+def _compute_compare_metrics(left_rgba, right_rgba, changed_mask):
+    """Compute quantitative alignment & color metrics: shift_px, iou_mask, delta_e_oklab_p50/p95."""
+    np = _numpy()
+    arr_a = np.asarray(left_rgba, dtype=np.float64)
+    arr_b = np.asarray(right_rgba, dtype=np.float64)
+    alpha_a = arr_a[:, :, 3]
+    alpha_b = arr_b[:, :, 3]
+    has_transparency = bool((alpha_a < 250.0).any() or (alpha_b < 250.0).any())
+
+    luma_a = 0.2126 * arr_a[:, :, 0] + 0.7152 * arr_a[:, :, 1] + 0.0722 * arr_a[:, :, 2]
+    luma_b = 0.2126 * arr_b[:, :, 0] + 0.7152 * arr_b[:, :, 1] + 0.0722 * arr_b[:, :, 2]
+
+    if has_transparency:
+        mask_a = alpha_a > 10.0
+        mask_b = alpha_b > 10.0
+        sig_a = (0.5 * alpha_a + 0.5 * (luma_a * alpha_a / 255.0)).astype(np.float32)
+        sig_b = (0.5 * alpha_b + 0.5 * (luma_b * alpha_b / 255.0)).astype(np.float32)
+    else:
+        bg_a = float(np.median(luma_a))
+        bg_b = float(np.median(luma_b))
+        mask_a = np.abs(luma_a - bg_a) > 12.0
+        mask_b = np.abs(luma_b - bg_b) > 12.0
+        sig_a = luma_a.astype(np.float32)
+        sig_b = luma_b.astype(np.float32)
+
+    union = mask_a | mask_b
+    union_cnt = int(union.sum())
+    iou_mask = float((mask_a & mask_b).sum() / union_cnt) if union_cnt > 0 else None
+
+    dx, dy, shift_method = 0.0, 0.0, 'none'
+    try:
+        cv2 = _cv2()
+    except ImportError:
+        cv2 = None
+    if cv2 is not None and min(sig_a.shape) >= 4 and float(sig_a.std()) > 1e-4 and float(sig_b.std()) > 1e-4:
+        (cdx, cdy), resp = cv2.phaseCorrelate(sig_a, sig_b)
+        if math.isfinite(cdx) and math.isfinite(cdy) and float(resp) > 0.05:
+            dx, dy, shift_method = float(cdx), float(cdy), 'phase_correlate'
+    if shift_method == 'none' and bool(mask_a.any()) and bool(mask_b.any()):
+        wa = np.where(mask_a, np.maximum(sig_a, 1.0), 0.0)
+        wb = np.where(mask_b, np.maximum(sig_b, 1.0), 0.0)
+        ys, xs = np.indices(sig_a.shape, dtype=np.float64)
+        cxa, cya = float((xs * wa).sum() / wa.sum()), float((ys * wa).sum() / wa.sum())
+        cxb, cyb = float((xs * wb).sum() / wb.sum()), float((ys * wb).sum() / wb.sum())
+        dx, dy, shift_method = cxb - cxa, cyb - cya, 'centroid'
+
+    eval_mask = union | changed_mask
+    if bool(eval_mask.any()):
+        # Composite onto mid-gray when comparing transparent renders so RGB in alpha=0 never distorts OKLab
+        if has_transparency:
+            aa = (alpha_a / 255.0)[..., None]
+            ab = (alpha_b / 255.0)[..., None]
+            comp_a = arr_a[:, :, :3] * aa + 128.0 * (1.0 - aa)
+            comp_b = arr_b[:, :, :3] * ab + 128.0 * (1.0 - ab)
+        else:
+            comp_a = arr_a[:, :, :3]
+            comp_b = arr_b[:, :, :3]
+        ok_a = _rgb_array_to_oklab(comp_a)[eval_mask]
+        ok_b = _rgb_array_to_oklab(comp_b)[eval_mask]
+        de = np.linalg.norm(ok_a - ok_b, axis=-1)
+        de_p50 = float(np.percentile(de, 50))
+        de_p95 = float(np.percentile(de, 95))
+    else:
+        de_p50 = 0.0
+        de_p95 = 0.0
+
+    return {
+        'shift_px': {'dx': round(dx, 3), 'dy': round(dy, 3), 'method': shift_method},
+        'iou_mask': round(iou_mask, 4) if iou_mask is not None else None,
+        'delta_e_oklab_p50': round(de_p50, 4),
+        'delta_e_oklab_p95': round(de_p95, 4),
+    }
+
+
 def compare_images(before, after, output, roi=None, force=False, hf_grain=False, native_crop=None,
-                   auto_roi=False, ruler_grid=None, overlay_bboxes=None):
+                   auto_roi=False, ruler_grid=None, overlay_bboxes=None, som_marks=None):
     Image, _, _ = imaging()
     np = _numpy()
     source_a, source_b, folder = Path(before).resolve(), Path(after).resolve(), Path(output).resolve()
     native_crop_path = Path(native_crop).resolve() if native_crop else None
     parsed_bboxes = [parse_roi_spec(b) for b in (overlay_bboxes or ())]
-    want_scaffold = (ruler_grid is not None) or bool(parsed_bboxes)
+    loaded_som_marks = _load_som_marks(som_marks) if som_marks else []
+    want_scaffold = (ruler_grid is not None) or bool(parsed_bboxes) or bool(loaded_som_marks)
     outputs = [folder/'difference.png', folder/'blend.png', folder/'compare.json']
     if native_crop_path is not None:
         outputs.append(native_crop_path)
     if want_scaffold:
         outputs.append(folder/'scaffold.png')
-    preflight(outputs, [source_a, source_b], force)
+    preflight_inputs = [source_a, source_b]
+    if som_marks:
+        preflight_inputs.append(Path(som_marks).resolve())
+    preflight(outputs, preflight_inputs, force)
     roi_box = parse_roi_spec(roi)
     with Image.open(source_a) as a, Image.open(source_b) as b:
         if a.size != b.size:
@@ -824,11 +997,13 @@ def compare_images(before, after, output, roi=None, force=False, hf_grain=False,
     folder.mkdir(parents=True,exist_ok=True)
     Image.fromarray(heat).save(folder/'difference.png')
     Image.blend(left,right,.5).save(folder/'blend.png')
+    metrics = _compute_compare_metrics(left, right, changed)
     report={'schema':'ass-studio.compare.v1','before':str(source_a),'after':str(source_b),
             'native_crop_box':list(crop),'auto_roi_used':bool(auto_roi and roi is None),
             'changed_pixels':int(changed.sum()),'roi_pixels':int(changed.size),
             'max_premultiplied_rgba_error_255':float(delta.max()*255),
             'rmse_premultiplied_rgba_255':float(np.sqrt((delta**2).mean())*255),
+            'metrics':metrics,
             'limits':'Premultiplied RGBA difference, ignoring invisible RGB. Heatmap is amplified 8x; metrics measure this ROI only, not semantic correctness.'}
     if grain_report is not None:
         report['hf_grain'] = grain_report
@@ -840,12 +1015,15 @@ def compare_images(before, after, output, roi=None, force=False, hf_grain=False,
             right.convert('RGB'), step_px=scaf_step, crop_origin=(crop[0], crop[1]),
             scale=(1.0, 1.0), overlay_bboxes=parsed_bboxes,
         )
+        if loaded_som_marks:
+            scaf_img = _draw_som_marks_on_image(scaf_img, loaded_som_marks, crop_origin=(crop[0], crop[1]), scale=(1.0, 1.0))
         scaf_path = folder / 'scaffold.png'
         scaf_img.save(scaf_path)
         report['scaffold'] = {
             'path': str(scaf_path),
             'ruler_grid_px': scaf_step,
             'overlay_bboxes': [list(b) for b in parsed_bboxes],
+            'som_marks_count': len(loaded_som_marks),
         }
     (folder/'compare.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     return report
@@ -1464,6 +1642,7 @@ def main(argv=None):
     sheet.add_argument('--roi',type=int,nargs=4,metavar=('LEFT','TOP','RIGHT','BOTTOM'))
     sheet.add_argument('--ruler-grid',type=int,nargs='?',const=100,default=None,help='Save companion sheet_scaffold.png with translucent Axis-Grid coordinate ruler (step in native px, default 100)')
     sheet.add_argument('--motion-trail',default=None,help='Overlay Motion-as-Prompt trajectory on sheet_scaffold.png from track JSON or ASS file')
+    sheet.add_argument('--som-marks',default=None,help='JSON file of Set-of-Mark annotations to draw on sheet_scaffold.png')
     sheet.add_argument('--output',required=True);sheet.add_argument('--force',action='store_true')
 
     compare=commands.add_parser('compare');compare.add_argument('before');compare.add_argument('after')
@@ -1471,6 +1650,7 @@ def main(argv=None):
     compare.add_argument('--auto-roi',action='store_true',help='ViCrop-style auto ROI detection around nonzero diff/alpha (+24px pad)')
     compare.add_argument('--ruler-grid',type=int,nargs='?',const=100,default=None,help='Save companion scaffold.png with coordinate ruler grid (step px, default 100)')
     compare.add_argument('--overlay-bbox',action='append',default=[],metavar='X,Y,W,H',help='Overlay labeled bbox & baseline guide on scaffold.png')
+    compare.add_argument('--som-marks',default=None,help='JSON file of Set-of-Mark annotations to draw on scaffold.png')
     compare.add_argument('--output',required=True);compare.add_argument('--force',action='store_true')
     compare.add_argument('--hf-grain',action='store_true',help='Compute HF grain (im - GaussianBlur sigma=1.5) std in ROI vs dilated background ring')
     compare.add_argument('--native-crop',metavar='OUT_PNG',help='Save 1:1 native-res crop panel alongside overview comparison')
@@ -1528,6 +1708,10 @@ def main(argv=None):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
             @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+            @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -1540,6 +1724,23 @@ def main(argv=None):
                 else:
                     print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+                return 0
+
+            @staticmethod
+            def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
+                err = {'code': str(code), 'message': str(message)}
+                if field_path is not None:
+                    err['field_path'] = field_path
+                if hint is not None:
+                    err['hint'] = hint
+                if schema_cmd is not None:
+                    err['schema_cmd'] = schema_cmd
+                print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
+                return int(exit_code)
+
         agent_io = _AgentIOFallback
     for _sp in commands.choices.values():
         agent_io.add_compact_arg(_sp)
@@ -1551,7 +1752,8 @@ def main(argv=None):
         elif args.command=='sheet':
             report=make_sheet(args.manifest,args.output,args.roi,args.columns,args.width,
                               args.render_report,args.ass_offset_ms,args.points_csv,args.force,
-                              ruler_grid=args.ruler_grid,motion_trail=args.motion_trail)
+                              ruler_grid=args.ruler_grid,motion_trail=args.motion_trail,
+                              som_marks=args.som_marks)
             summary={'sheet':report['sheet'],'panels':len(report['panels'])}
             if report.get('scaffold_sheet'):
                 summary['scaffold_sheet']=report['scaffold_sheet']
@@ -1560,7 +1762,8 @@ def main(argv=None):
             agent_io.emit_json(compare_images(args.before,args.after,args.output,args.roi,args.force,
                                               hf_grain=args.hf_grain,native_crop=args.native_crop,
                                               auto_roi=args.auto_roi,ruler_grid=args.ruler_grid,
-                                              overlay_bboxes=args.overlay_bbox),compact=args.compact)
+                                              overlay_bboxes=args.overlay_bbox,
+                                              som_marks=args.som_marks),compact=args.compact)
         elif args.command=='readability-check':
             report=readability_check(args.overlay,args.background,args.roi,args.min_delta_l,args.ring_px)
             agent_io.emit_json(report,compact=args.compact)

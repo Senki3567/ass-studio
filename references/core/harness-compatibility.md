@@ -84,7 +84,23 @@ Với motion phức tạp, dùng checkpoint theo [perspective-motion.md](../type
   - Metadata Codex tại `agents/openai.yaml`.
 - **Tiết kiệm token cho agent**: ưu tiên `scripts/studio_pipeline.py` (`qc`, `visual-qa`, `series-qc`) và truyền `--compact` (hoặc đặt biến môi trường `ASS_STUDIO_COMPACT=1`) trên các script CLI để nhận JSON 1 dòng kèm đường dẫn `full_report` thay vì dump mảng lớn vào context.
 - **Đồng bộ đa harness (`scripts/sync_skill.sh`)**: hỗ trợ 5 đích `claude`, `codex`, `opencode`, `antigravity-ide`, `antigravity-cli`:
-  - Mặc định đồng bộ bản gọn (loại `tests/`, `references/archive/`, `references/evals/`, `.git/`, `__pycache__/`, `.venv/`).
+  - Mặc định đồng bộ bản gọn (loại `tests/`, `references/archive/`, `references/evals/`, `evals/`, `.git/`, `__pycache__/`, `.venv/`).
   - Thêm `--with-agents` để cài kèm subagent đọc-only vào `~/.claude/agents/` và `~/.config/opencode/agents/`.
   - Thêm `--full` để kèm cả `tests/`, `archive/`, `evals/`; thêm `--dry-run` để kiểm tra danh sách đích và cổng kiểm tra (`SKILL.md <= 10 KB` + `py_compile`) trước khi ghi thật.
+
+## Lớp vỏ MCP tùy chọn (6 Mega-Tools qua `uv`)
+
+- Lõi CLI Python 0-dep vẫn là đường chuẩn trên mọi harness. Nếu harness hỗ trợ MCP và muốn gom lệnh cho model nhẹ/nhanh đỡ đoán cờ, đăng ký `scripts/ass_studio_mcp.py` bằng `uv` (không cài thêm gói vào Python hệ thống):
+  ```json
+  {
+    "mcpServers": {
+      "ass-studio": {
+        "command": "uv",
+        "args": ["run", "--with", "mcp", "python3", "<skill_root>/scripts/ass_studio_mcp.py"]
+      }
+    }
+  }
+  ```
+- Kiểm tra danh mục 6 tool (`ass_qc`, `ass_edit`, `ass_visual`, `ass_motion`, `ass_font`, `ass_colab`) không cần `mcp` cài sẵn:
+  `python3 scripts/ass_studio_mcp.py --list-tools --compact`
 

@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Executable deterministic Golden Eval suite for ASS Studio.
+
+Covers 6 core regression & multi-model reliability contracts:
+  1. field_edit_effect_only
+  2. layoutres_3d_trap
+  3. schema_self_heal
+  4. tps_cloth_warp_budget
+  5. visual_metrics_som
+  6. mcp_and_colab_contract
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT / "scripts"
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import agent_io  # noqa: E402
+
+
+def _eval_field_edit_effect_only() -> dict[str, Any]:
+    import ass_tools
+
+    src = FIXTURES_DIR / "golden_ep.ass"
+    raw = src.read_bytes()
+    doc = ass_tools.Document.read(src)
+    events = list(doc.events.values())
+    target = events[1]  # Dialogue 1
+    row = target.data()
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        cand = td_p / "cand.ass"
+        plan_ok = td_p / "plan_ok.json"
+        plan_ok.write_text(json.dumps({
+            "baseline_sha256": doc.sha256,
+            "allowed_fields": ["Effect"],
+            "edits": [{
+                "line": target.line,
+                "kind": target.kind,
+                "expect": {k: row[k] for k in ("Start", "End", "Style", "Name", "Text")},
+                "set": {"Effect": "checked_ok"},
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        p_ok = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "ass_tools.py"), "patch", str(src), str(plan_ok), "--output", str(cand), "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        res_ok = json.loads(p_ok.stdout)
+        assert res_ok["scope_pass"] is True
+        after = ass_tools.Document.read(cand)
+        assert after.bom == doc.bom
+        assert after.events[events[0].line].kind == "Comment"
+        assert after.events[events[2].line].data()["Text"] == events[2].data()["Text"]
+
+        # Verify stale baseline returns structured self-healing JSON error
+        plan_bad = td_p / "plan_bad.json"
+        plan_bad.write_text(json.dumps({
+            "baseline_sha256": "0" * 64,
+            "allowed_fields": ["Effect"],
+            "edits": [],
+        }), encoding="utf-8")
+        p_bad = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "ass_tools.py"), "patch", str(src), str(plan_bad), "--output", str(td_p / "bad.ass")],
+            capture_output=True, text=True,
+        )
+        assert p_bad.returncode == 2
+        err = json.loads(p_bad.stderr)
+        assert err["ok"] is False and err["error"]["code"] == "stale_baseline_sha256"
+        assert err["error"]["field_path"] == "$.baseline_sha256"
+        assert "hint" in err["error"]
+    return {"baseline_bytes": len(raw), "scope_pass": True, "stale_hash_rejected": True}
+
+
+def _eval_layoutres_3d_trap() -> dict[str, Any]:
+    import ass_tools
+    import studio_pipeline
+
+    ass_bad = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Sign,Arial,48\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Sign,S,0,0,0,,{\\frx25\\fry-15\\org(960,540)}3D SIGN\n"
+    )
+    ass_good = ass_bad.replace("PlayResY: 1080\n", "PlayResY: 1080\nLayoutResX: 1920\nLayoutResY: 1080\nScaledBorderAndShadow: yes\n")
+    doc_bad = ass_tools.Document(ass_bad.encode("utf-8"))
+    doc_good = ass_tools.Document(ass_good.encode("utf-8"))
+    g_bad = studio_pipeline._check_3d_layoutres_guard(doc_bad, strict=True)
+    g_good = studio_pipeline._check_3d_layoutres_guard(doc_good, strict=True)
+    assert g_bad["status"] == "FAIL" and set(g_bad["missing_headers"]) == {"LayoutResX", "LayoutResY", "ScaledBorderAndShadow"}
+    assert g_good["status"] == "PASS"
+
+    cli_strict_fail_verified = False
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            vid = td_p / "v.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=0.2:r=24", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)],
+                capture_output=True, check=True,
+            )
+            bad_p = td_p / "bad3d.ass"
+            bad_p.write_text(ass_bad, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "studio_pipeline.py"), "visual-qa", str(bad_p), "--video", str(vid), "--frames", "0", "--strict-3d-headers", "--out-dir", str(td_p / "out"), "--compact"],
+                capture_output=True, text=True,
+            )
+            assert proc.returncode == 3
+            rep = json.loads(proc.stdout)
+            assert rep["verdict"] == "FAIL" and "layoutres_3d_warning" in rep
+            cli_strict_fail_verified = True
+    return {"guard_bad_status": g_bad["status"], "guard_good_status": g_good["status"], "cli_strict_fail_verified": cli_strict_fail_verified}
+
+
+def _eval_schema_self_heal() -> dict[str, Any]:
+    targets = [
+        ["ass_tools.py", "patch", "--schema", "--compact"],
+        ["studio_pipeline.py", "visual-qa", "--schema", "--compact"],
+        ["motion_studio.py", "compile", "--schema", "--compact"],
+        ["motion_studio.py", "tps-warp", "--schema", "--compact"],
+        ["motion_studio.py", "per-char-warp", "--schema", "--compact"],
+        ["motion_studio.py", "fold-shading", "--schema", "--compact"],
+        ["colab_bridge.py", "run", "--schema", "--compact"],
+    ]
+    checked = []
+    for args in targets:
+        proc = subprocess.run([sys.executable, str(SCRIPTS_DIR / args[0]), *args[1:]], capture_output=True, text=True, check=True)
+        parsed = json.loads(proc.stdout)
+        assert parsed.get("schema") == "ass-studio.cli-schema.v1"
+        assert "minimal_example" in parsed
+        checked.append(f"{args[0]} {args[1]}")
+
+    # Also test missing-arg self-healing error on motion_studio.py
+    p_err = subprocess.run([sys.executable, str(SCRIPTS_DIR / "motion_studio.py"), "tps-warp"], capture_output=True, text=True)
+    assert p_err.returncode == 2
+    err = json.loads(p_err.stderr)
+    assert err["ok"] is False and "schema_cmd" in err["error"]
+    return {"schemas_checked": len(checked), "commands": checked}
+
+
+def _eval_tps_cloth_warp_budget() -> dict[str, Any]:
+    from PIL import Image, ImageDraw
+    import motion_studio
+
+    # 1. Chained `l` + adaptive subdivision curves straight horizontal edge under wave warp
+    grid = [[[i * 50.0, j * 25.0] for j in range(4)] for i in range(4)]
+    grid[1][0][1] -= 18.0
+    grid[2][0][1] += 18.0
+    warped_sub = motion_studio.deform_drawing_envelope("m 0 0 l 150 0 150 75 0 75 c", grid, max_curve_err=0.5, subdivide=True)
+    assert " b " in warped_sub, f"Expected adaptive subdivision to emit Bezier curves, got: {warped_sub}"
+    assert warped_sub.startswith("m ") and warped_sub.endswith(" c")
+
+    # 2. TPS warp with cadence=2 across 4 frames + budget warning
+    src_pts = [[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0], [50.0, 0.0], [50.0, 60.0]]
+    frames = []
+    for i in range(4):
+        shift = i * 4.0
+        dst_pts = [[x, y + (shift if x == 50.0 else 0.0)] for x, y in src_pts]
+        frames.append({"time_ms": i * 42, "end_ms": (i + 1) * 42, "dst_points": dst_pts, "visibility": [1] * len(src_pts)})
+    tps_res = motion_studio.generate_tps_warp_sequence({
+        "drawing": "m 0 0 l 100 0 100 60 0 60 c",
+        "src_points": src_pts,
+        "frames": frames,
+        "cadence": 2,
+        "max_cmds_per_frame": 600,
+    })
+    assert tps_res["event_count"] == 2 and tps_res["cadence_applied"] == 2
+    assert not tps_res["budget_exceeded"]
+    tps_tight = motion_studio.generate_tps_warp_sequence({
+        "drawing": "m 0 0 l 100 0 100 60 0 60 c",
+        "src_points": src_pts,
+        "frames": frames[:1],
+        "max_cmds_per_frame": 2,
+    })
+    assert tps_tight["budget_exceeded"] is True
+
+    # 3. Per-char Jacobian warp
+    pcw = motion_studio.generate_per_char_warp({
+        "text": "VẢI",
+        "x0": 15.0, "y0": 30.0, "char_advance_px": 25.0,
+        "src_points": src_pts,
+        "frames": frames[:2],
+        "cadence": 1,
+    })
+    assert pcw["event_count"] == 6  # 3 chars x 2 frames
+    assert all("\\pos(" in ev["ass_line"] and "\\frz" in ev["ass_line"] for ev in pcw["events"])
+
+    # 4. Fold shading strip + shadow-layer
+    with tempfile.TemporaryDirectory() as td:
+        fp = Path(td) / "cloth.png"
+        im = Image.new("RGB", (120, 80), (220, 220, 220))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((40, 0, 80, 79), fill=(110, 110, 110))  # shadow fold valley
+        im.save(fp)
+        fs_strip = motion_studio.generate_fold_shading({"frame_png": str(fp), "roi": [0, 0, 120, 80], "mode": "strip", "bands": 6, "text": "FOLD"})
+        fs_shad = motion_studio.generate_fold_shading({"frame_png": str(fp), "roi": [0, 0, 120, 80], "mode": "shadow-layer", "warped_drawing": "m 20 10 l 100 10 100 70 20 70 c"})
+        assert fs_strip["strip_count"] >= 2
+        assert fs_shad["shadow_contours"] >= 1 and fs_shad["boolean_intersected"] is True and len(fs_shad["lines"]) == 1
+
+    return {"tps_events": tps_res["event_count"], "per_char_events": pcw["event_count"], "fold_strips": fs_strip["strip_count"]}
+
+
+def _eval_visual_metrics_som() -> dict[str, Any]:
+    from PIL import Image, ImageDraw
+    import visual_evidence
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        a_p = td_p / "a.png"
+        b_p = td_p / "b.png"
+        som_p = td_p / "marks.json"
+        out_p = td_p / "diff"
+
+        ia = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        ImageDraw.Draw(ia).rectangle((30, 40, 70, 70), fill=(240, 240, 240, 255))
+        ia.save(a_p)
+
+        ib = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        ImageDraw.Draw(ib).rectangle((35, 37, 75, 67), fill=(240, 180, 160, 255))
+        ib.save(b_p)
+
+        som_p.write_text(json.dumps([
+            {"id": "Q1", "x": 35, "y": 37},
+            {"id": "S1", "x": 35, "y": 37, "w": 40, "h": 30},
+        ]), encoding="utf-8")
+
+        rep = visual_evidence.compare_images(a_p, b_p, out_p, ruler_grid=32, som_marks=som_p, force=True)
+        m = rep["metrics"]
+        assert abs(m["shift_px"]["dx"] - 5.0) <= 0.25, m
+        assert abs(m["shift_px"]["dy"] - (-3.0)) <= 0.25, m
+        assert 0.5 < m["iou_mask"] < 0.9, m
+        assert m["delta_e_oklab_p95"] > 0.05, m
+        assert (out_p / "scaffold.png").is_file()
+        assert rep["scaffold"]["som_marks_count"] == 2
+        return m
+
+
+def _eval_mcp_and_colab_contract() -> dict[str, Any]:
+    import ass_studio_mcp
+    import colab_bridge
+
+    assert set(ass_studio_mcp.TOOL_CATALOG.keys()) == {"ass_qc", "ass_edit", "ass_visual", "ass_motion", "ass_font", "ass_colab"}
+    qc_out = json.loads(ass_studio_mcp.dispatch_ass_qc("probe_env"))
+    assert qc_out.get("schema") == "ass-studio.environment.v1"
+    bad_out = json.loads(ass_studio_mcp.dispatch_ass_qc("bogus_action"))
+    assert bad_out["ok"] is False and bad_out["error"]["code"] == "invalid_action"
+
+    workers = sorted(colab_bridge.WORKER_REGISTRY.keys())
+    for w in workers:
+        plan = colab_bridge.cmd_run(w, mode="ephemeral", gpu="T4", dry_run=True)
+        assert plan["dry_run"] is True and plan["mode"] == "ephemeral"
+        assert Path(plan["worker_script"]).is_file()
+    return {"mcp_tools": len(ass_studio_mcp.TOOL_CATALOG), "colab_workers_verified": workers}
+
+
+CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+    ("field_edit_effect_only", _eval_field_edit_effect_only),
+    ("layoutres_3d_trap", _eval_layoutres_3d_trap),
+    ("schema_self_heal", _eval_schema_self_heal),
+    ("tps_cloth_warp_budget", _eval_tps_cloth_warp_budget),
+    ("visual_metrics_som", _eval_visual_metrics_som),
+    ("mcp_and_colab_contract", _eval_mcp_and_colab_contract),
+]
+
+
+def run_eval_suite(case_filter: list[str] | None = None) -> dict[str, Any]:
+    selected = [(name, fn) for name, fn in CASES if not case_filter or name in case_filter]
+    results = []
+    passed = 0
+    failed = 0
+    for name, fn in selected:
+        t0 = time.monotonic()
+        try:
+            detail = fn()
+            status = "PASS"
+            passed += 1
+            err_msg = None
+        except Exception as exc:
+            detail = {}
+            status = "FAIL"
+            failed += 1
+            err_msg = f"{type(exc).__name__}: {exc}"
+        results.append({
+            "case": name,
+            "status": status,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "details": detail,
+            **({"error": err_msg} if err_msg else {}),
+        })
+    total = len(results)
+    return {
+        "schema": "ass-studio.eval-report.v1",
+        "suite": "deterministic",
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "cases": results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("deterministic",), default="deterministic")
+    parser.add_argument("--case", action="append", default=[], help="Optional specific case name (repeatable)")
+    parser.add_argument("--output", help="Optional JSON report path")
+    agent_io.add_compact_arg(parser)
+    args = parser.parse_args(argv)
+
+    rep = run_eval_suite(args.case or None)
+    out_p = Path(args.output).resolve() if args.output else None
+    if out_p is not None:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    agent_io.emit_json(rep, compact=args.compact, report_path=out_p, max_items=20)
+    return 0 if rep["failed"] == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

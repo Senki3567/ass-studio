@@ -30,6 +30,10 @@ except ImportError:
             p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
         @staticmethod
+        def add_schema_arg(p):
+            p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+        @staticmethod
         def is_compact(flag=False):
             import os as _os
             return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -42,8 +46,84 @@ except ImportError:
             else:
                 print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
+        @classmethod
+        def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+            cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+            return 0
+
+        @staticmethod
+        def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
+            err = {'code': str(code), 'message': str(message)}
+            if field_path is not None:
+                err['field_path'] = field_path
+            if hint is not None:
+                err['hint'] = hint
+            if schema_cmd is not None:
+                err['schema_cmd'] = schema_cmd
+            print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
+            return int(exit_code)
+
     agent_io = _AgentIOFallback
+import re
 import ass_tools
+
+
+_3D_TAG_RE = re.compile(r"\\(?:frx|fry|org)\b")
+
+_PIPELINE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "qc": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py qc",
+        "description": "One-shot technical QC gate (lint-tags + timing-qc + font-audit + layout-overflow + optional compare).",
+        "required_args": ["ass"],
+        "optional_flags": ["--font-dir", "--cuts-json", "--cuts-ms", "--styles", "--compare-baseline", "--allowed-fields", "--skip-overflow", "--out-dir", "--strict", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc_out/ --compact",
+    },
+    "visual-qa": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py visual-qa",
+        "description": "One-shot frame extraction + libass RGBA render + sheet/scaffold + 3D LayoutRes guard + readability check.",
+        "required_args": ["ass", "--video", "--frames", "--out-dir"],
+        "optional_flags": ["--font-dir", "--size", "--tonemap", "--ruler-grid", "--som-marks", "--roi", "--ring-px", "--strict-3d-headers", "--force", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 0 24 --out-dir vqa/ --compact",
+    },
+    "series-qc": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py series-qc",
+        "description": "Multi-episode consistency audit + per-episode technical QC.",
+        "required_args": ["ass_files"],
+        "optional_flags": ["--font-dir", "--styles", "--out-dir", "--fail-on-style-conflict", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py series-qc ep01.ass ep02.ass --out-dir series_qc/ --compact",
+    },
+}
+
+
+def _check_3d_layoutres_guard(doc: Any, *, strict: bool = False) -> dict[str, Any]:
+    """Detect missing LayoutResX/Y or ScaledBorderAndShadow when 3D tags (\\frx/\\fry/\\org) are used."""
+    uses_3d = False
+    sample_lines: list[int] = []
+    for ev in doc.events.values():
+        txt = ev.data().get("Text", "")
+        for blk in re.findall(r"\{([^}]*)\}", txt):
+            if _3D_TAG_RE.search(blk):
+                uses_3d = True
+                if len(sample_lines) < 5:
+                    sample_lines.append(ev.line)
+                break
+    info_lower = {str(k).casefold(): str(v).strip() for k, v in getattr(doc, "info", {}).items()}
+    required = ("LayoutResX", "LayoutResY", "ScaledBorderAndShadow")
+    missing = [h for h in required if not info_lower.get(h.casefold())]
+    if not uses_3d:
+        return {"status": "PASS", "uses_3d_tags": False, "missing_headers": []}
+    if not missing:
+        return {"status": "PASS", "uses_3d_tags": True, "missing_headers": [], "sample_lines": sample_lines}
+    return {
+        "status": "FAIL" if strict else "WARN",
+        "uses_3d_tags": True,
+        "missing_headers": missing,
+        "sample_lines": sample_lines,
+        "hint": "Copy full [Script Info] (including LayoutResX/Y and ScaledBorderAndShadow) from master ASS; temporary test renders without them severely distort \\frx/\\fry/\\org 3D perspective.",
+    }
 
 
 def _load_cuts_ms(cuts_json: str | None, cuts_ms: list[int] | None) -> list[int] | None:
@@ -379,14 +459,18 @@ def run_visual_qa(
     size: tuple[int, int] | None = None,
     tonemap: str = "auto",
     ruler_grid: int | None = 100,
+    som_marks: str | Path | None = None,
     roi: str | None = None,
     ring_px: int = 6,
+    strict_3d_headers: bool = False,
     force: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run cache-aware frame extraction -> libass RGBA render -> sheet (+ scaffold) -> optional readability check."""
     import video_frames
 
     ass_p = Path(ass_path).resolve()
+    doc = ass_tools.Document.read(ass_p)
+    layoutres_guard = _check_3d_layoutres_guard(doc, strict=strict_3d_headers)
     vid_p = Path(video_path).resolve()
     if not vid_p.is_file():
         raise ValueError(f"Video does not exist: {vid_p}")
@@ -448,7 +532,6 @@ def run_visual_qa(
     try:
         import libass_render
 
-        doc = ass_tools.Document.read(ass_p)
         content = "".join(doc.lines).encode("utf-8")
         renderer = libass_render.Renderer(render_size, render_size, font_dirs or [])
         try:
@@ -491,6 +574,7 @@ def run_visual_qa(
                 evidence_dir,
                 render_report=render_report_path,
                 ruler_grid=effective_ruler_grid,
+                som_marks=som_marks,
                 force=True,
             )
             sheet_info = {
@@ -521,7 +605,7 @@ def run_visual_qa(
             except Exception as exc:
                 readability_info = {"status": "UNKNOWN", "reason": f"readability_check failed: {exc}"}
 
-    if render_status == "FAIL":
+    if render_status == "FAIL" or layoutres_guard.get("status") == "FAIL":
         verdict = "FAIL"
     elif (
         render_status == "UNKNOWN"
@@ -529,7 +613,7 @@ def run_visual_qa(
         or (readability_info is not None and readability_info.get("status") == "UNKNOWN")
     ):
         verdict = "UNKNOWN"
-    elif readability_info and readability_info.get("status") == "WARN":
+    elif (readability_info and readability_info.get("status") == "WARN") or layoutres_guard.get("status") == "WARN":
         verdict = "WARN"
     else:
         verdict = "PASS"
@@ -543,6 +627,7 @@ def run_visual_qa(
         "frames_reused_from_cache": reused_frames,
         "frames_json": str(sheet_manifest_path),
         "frame_count": len(selected_records),
+        "guards": {"layoutres_3d": layoutres_guard},
         "render": {
             "status": render_status,
             "reason": render_reason,
@@ -565,6 +650,7 @@ def run_visual_qa(
         "scaffold_sheet": sheet_info.get("scaffold_sheet"),
         "font_fallbacks": len(diagnostics.get("font_fallbacks", [])),
         "missing_glyphs": len(diagnostics.get("missing_glyphs", [])),
+        **({"layoutres_3d_warning": layoutres_guard} if layoutres_guard.get("status") != "PASS" else {}),
         **({"render_reason": render_reason} if render_reason else {}),
         **({"readability": readability_info} if readability_info is not None else {}),
         "full_report": str(report_path),
@@ -673,7 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_qc = sub.add_parser("qc", help="One-shot technical QC gate for a single ASS file")
-    p_qc.add_argument("ass", help="Path to .ass file")
+    p_qc.add_argument("ass", nargs="?", help="Path to .ass file")
     p_qc.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
     p_qc.add_argument("--cuts-json", help="Scene cuts JSON from shot_detect.py")
     p_qc.add_argument("--cuts-ms", type=int, nargs="*", help="Explicit scene cut timestamps in ms")
@@ -686,32 +772,48 @@ def main(argv: list[str] | None = None) -> int:
     p_qc.add_argument("--out-dir", help="Directory to write full JSON report")
     p_qc.add_argument("--strict", action="store_true", help="Exit 3 on FAIL verdict")
     agent_io.add_compact_arg(p_qc)
+    agent_io.add_schema_arg(p_qc)
 
     p_vqa = sub.add_parser("visual-qa", help="One-shot frame extract + libass render + visual sheet + readability")
-    p_vqa.add_argument("ass", help="Path to .ass file")
-    p_vqa.add_argument("--video", required=True, help="Source video path")
-    p_vqa.add_argument("--frames", type=int, nargs="+", required=True, help="0-based native frame indices")
+    p_vqa.add_argument("ass", nargs="?", help="Path to .ass file")
+    p_vqa.add_argument("--video", help="Source video path")
+    p_vqa.add_argument("--frames", type=int, nargs="+", help="0-based native frame indices")
     p_vqa.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
     p_vqa.add_argument("--size", type=_parse_size, default=None, help="Render size WIDTHxHEIGHT (default: auto from video)")
     p_vqa.add_argument("--tonemap", choices=("off", "auto"), default="auto")
     p_vqa.add_argument("--ruler-grid", type=int, default=100, help="Scaffold ruler grid step in px (0 to disable)")
+    p_vqa.add_argument("--som-marks", help="Optional JSON file of Set-of-Mark annotations for scaffold sheet")
     p_vqa.add_argument("--roi", help="Optional X,Y,W,H ROI for OKLab readability-check")
     p_vqa.add_argument("--ring-px", type=int, default=6)
-    p_vqa.add_argument("--out-dir", required=True, help="Output directory for frames, renders, sheet and report")
+    p_vqa.add_argument("--strict-3d-headers", action="store_true", help="FAIL visual-qa if 3D tags are used without LayoutResX/Y or ScaledBorderAndShadow")
+    p_vqa.add_argument("--out-dir", help="Output directory for frames, renders, sheet and report")
     p_vqa.add_argument("--force", action="store_true", help="Force re-extraction even if frames cache exists")
     agent_io.add_compact_arg(p_vqa)
+    agent_io.add_schema_arg(p_vqa)
 
     p_ser = sub.add_parser("series-qc", help="One-shot multi-episode series-audit + per-episode QC")
-    p_ser.add_argument("ass_files", nargs="+", help="Episode .ass files")
+    p_ser.add_argument("ass_files", nargs="*", help="Episode .ass files")
     p_ser.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
     p_ser.add_argument("--styles", help="Comma-separated style names for timing-qc")
     p_ser.add_argument("--out-dir", help="Directory to write full JSON reports")
     p_ser.add_argument("--fail-on-style-conflict", action="store_true", help="Exit 3 when conflicts or FAIL detected")
     agent_io.add_compact_arg(p_ser)
+    agent_io.add_schema_arg(p_ser)
 
     args = parser.parse_args(argv)
     try:
+        if getattr(args, "schema", False) and args.command in _PIPELINE_SCHEMAS:
+            return agent_io.emit_schema(_PIPELINE_SCHEMAS[args.command], compact=args.compact)
+
         if args.command == "qc":
+            if not args.ass:
+                return agent_io.emit_error(
+                    "missing_ass_path",
+                    "qc requires an <ass> file path",
+                    field_path="$.ass",
+                    hint="Pass path to an .ass file or inspect usage with --schema.",
+                    schema_cmd="python3 scripts/studio_pipeline.py qc --schema",
+                )
             styles = [s.strip() for s in args.styles.split(",") if s.strip()] if args.styles else None
             allowed = [s.strip() for s in args.allowed_fields.split(",") if s.strip()] if args.allowed_fields else None
             summary, full = run_qc(
@@ -734,6 +836,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "visual-qa":
+            if not args.ass or not args.video or not args.frames or not args.out_dir:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    "visual-qa requires <ass>, --video, --frames, and --out-dir",
+                    field_path="$",
+                    hint="Provide all 4 required inputs or run --schema to see an example.",
+                    schema_cmd="python3 scripts/studio_pipeline.py visual-qa --schema",
+                )
             summary, full = run_visual_qa(
                 args.ass,
                 video_path=args.video,
@@ -743,8 +853,10 @@ def main(argv: list[str] | None = None) -> int:
                 size=args.size,
                 tonemap=args.tonemap,
                 ruler_grid=args.ruler_grid,
+                som_marks=args.som_marks,
                 roi=args.roi,
                 ring_px=args.ring_px,
+                strict_3d_headers=args.strict_3d_headers,
                 force=args.force,
             )
             payload = summary if agent_io.is_compact(args.compact) else full
@@ -752,6 +864,14 @@ def main(argv: list[str] | None = None) -> int:
             return 3 if summary["verdict"] == "FAIL" else 0
 
         if args.command == "series-qc":
+            if not args.ass_files:
+                return agent_io.emit_error(
+                    "missing_ass_files",
+                    "series-qc requires one or more .ass file paths",
+                    field_path="$.ass_files",
+                    hint="Pass two or more episode .ass files or run --schema.",
+                    schema_cmd="python3 scripts/studio_pipeline.py series-qc --schema",
+                )
             styles = [s.strip() for s in args.styles.split(",") if s.strip()] if args.styles else None
             summary, full = run_series_qc(
                 args.ass_files,
@@ -765,8 +885,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             return 0
     except (ValueError, OSError, KeyError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        return agent_io.emit_error("pipeline_error", str(exc))
     return 0
 
 

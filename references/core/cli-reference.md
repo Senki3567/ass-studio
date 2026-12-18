@@ -14,11 +14,19 @@ python3 scripts/studio_pipeline.py qc /path/to/ep.ass \
   --font-dir /path/to/Fonts --cuts-json /path/to/cuts.json \
   --out-dir /path/to/qc_out --compact
 
-# Chạy toàn bộ vòng Render & Visual QA trong 1 lệnh: trích frame (tái dùng cache) -> libass_render -> sheet + scaffold -> readability-check*
+# Chạy toàn bộ vòng Render & Visual QA trong 1 lệnh: trích frame (tái dùng cache) -> libass_render -> sheet + scaffold -> guard LayoutRes 3D -> readability-check*
 python3 scripts/studio_pipeline.py visual-qa /path/to/ep.ass \
   --video /path/to/video.mkv --frames 120 145 180 \
-  --font-dir /path/to/Fonts --ruler-grid 100 --roi 100,80,400,200 \
-  --out-dir /path/to/vqa_out --compact
+  --font-dir /path/to/Fonts --ruler-grid 100 --som-marks /path/to/marks.json --roi 100,80,400,200 \
+  --strict-3d-headers --out-dir /path/to/vqa_out --compact
+
+# Tự tra JSON Schema tối thiểu của các lệnh nhận spec JSON hoặc pipeline
+python3 scripts/ass_tools.py patch --schema --compact
+python3 scripts/studio_pipeline.py visual-qa --schema --compact
+python3 scripts/motion_studio.py tps-warp --schema --compact
+
+# Kiểm kê 6 Mega-Tool MCP gom miền (chạy server qua `uv run --with mcp python3 scripts/ass_studio_mcp.py`)
+python3 scripts/ass_studio_mcp.py --list-tools --compact
 
 # Kiểm toán đa tập: series-audit liên tập + qc từng tập, chỉ báo các tập/xung đột lỗi
 python3 scripts/studio_pipeline.py series-qc /path/to/ep01.ass /path/to/ep02.ass \
@@ -58,8 +66,8 @@ python3 scripts/shot_detect.py detect /path/to/video.mkv --output /path/to/cuts.
 python3 scripts/shot_detect.py sync-alass /path/to/ref.mkv /path/to/in.ass /path/to/out.ass
 python3 scripts/libass_render.py /path/to/file.ass --font-dir /path/to/Fonts --size 1920x1080 --times-ms 116742 116783 --png-dir /path/to/rgba --report /path/to/render.json --summary-stats --fail-on-font-fallback --compact
 python3 scripts/visual_evidence.py times /path/to/frames.json
-python3 scripts/visual_evidence.py sheet /path/to/frames.json --render-report /path/to/render.json --ruler-grid 100 --output /path/to/evidence --compact
-python3 scripts/visual_evidence.py compare /path/to/before.png /path/to/after.png --auto-roi --ruler-grid 100 --overlay-bbox 100,80,400,200 --hf-grain --native-crop /path/to/crop.png --output /path/to/diff --compact
+python3 scripts/visual_evidence.py sheet /path/to/frames.json --render-report /path/to/render.json --ruler-grid 100 --som-marks /path/to/marks.json --output /path/to/evidence --compact
+python3 scripts/visual_evidence.py compare /path/to/before.png /path/to/after.png --auto-roi --ruler-grid 100 --overlay-bbox 100,80,400,200 --som-marks /path/to/marks.json --hf-grain --native-crop /path/to/crop.png --output /path/to/diff --compact
 python3 scripts/visual_evidence.py readability-check /path/to/overlay.png /path/to/background.png --roi 100,80,400,200 --ring-px 6 --compact
 python3 scripts/visual_evidence.py seam-check /path/to/file.ass --boundaries-ms 12000,15000 --window-ms 1 --size 1920x1080 --report /path/to/seam.json --compact
 python3 scripts/visual_evidence.py blur-calib --blurs 0.5,1,2,4,8 --playres 1920x1080 --size 1920x1080 --target-sigma 1.8 --report /path/to/blur.json --compact
@@ -88,7 +96,10 @@ python3 scripts/motion_studio.py extrapolate-track /path/to/series.json --count 
 python3 scripts/motion_studio.py wobble /path/to/wobble_spec.json
 python3 scripts/motion_studio.py wave /path/to/wave_spec.json
 python3 scripts/motion_studio.py path-motion /path/to/path_spec.json
-python3 scripts/motion_studio.py envelope-warp --drawing "m 0 0 l 150 0 150 75 0 75 c" --grid-json /path/to/grid.json
+python3 scripts/motion_studio.py envelope-warp --drawing "m 0 0 l 150 0 150 75 0 75 c" --grid-json /path/to/grid.json --max-curve-err 0.5
+python3 scripts/motion_studio.py tps-warp /path/to/tps_spec.json --output-ass /path/to/cloth.ass --compact
+python3 scripts/motion_studio.py per-char-warp /path/to/char_spec.json --output-ass /path/to/skin.ass --compact
+python3 scripts/motion_studio.py fold-shading /path/to/fold_spec.json --output-ass /path/to/shade.ass --compact
 
 # 11 Primitive DepCtrl Craft thuần Python (đều gọi qua motion_studio.py)
 python3 scripts/motion_studio.py magic-gradient /path/to/magic_spec.json --output-ass /path/to/magic.ass
@@ -113,6 +124,9 @@ python3 scripts/shape_ops.py feathered-wipe --angle 0 --pos 500 --width 120 --ba
 python3 scripts/shape_ops.py boolean --op difference --backend auto --a "m 0 0 l 100 0 100 100 0 100" --b "m 20 20 l 80 20 80 80 20 80" --fallback-raster
 python3 scripts/occlusion_clip.py check --model /path/to/isnetis.onnx
 python3 scripts/colab_vector_worker.py prepare --input-dir /path/to/sign_crops --output /path/to/batch.json
+python3 scripts/colab_bridge.py status --usage --compact
+python3 scripts/colab_bridge.py run mesh-track --mode ephemeral --gpu T4 --dry-run --compact
+python3 scripts/colab_workers/mesh_track_roto_worker.py --task mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --out-dir /path/to/mesh_out --compact
 python3 scripts/craft_bridge.py check
 python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --parser auto --normalize-svg --format clip
 python3 scripts/craft_bridge.py extract-keyframes --project /path/to/sign.ecproj --layer "SignText" --start-s 0.0 --end-s 2.0 --fps 23.976 --output /path/to/track_data.json

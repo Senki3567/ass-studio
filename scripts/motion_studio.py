@@ -1706,9 +1706,118 @@ def animate_along_path(spec):
     }
 
 
-def deform_drawing_envelope(drawing_str, grid_4x4, p_scale=1, precision=2):
+def _subdivide_cubic_adaptive(p0, c1, c2, p3, warp_fn, scale, max_curve_err, depth, max_depth, budget_counter, max_total_cmds):
+    """Recursively bisect cubic Bezier (in native px) when warped curve deviates > max_curve_err at t={0.25,0.5,0.75}."""
+    import numpy as _np
+    if budget_counter[0] >= max_total_cmds:
+        return [{"cmd": "b", "pts": [(c1 * scale).tolist(), (c2 * scale).tolist(), (p3 * scale).tolist()]}]
+    wp0 = _np.asarray(warp_fn(p0), dtype=float)
+    wc1 = _np.asarray(warp_fn(c1), dtype=float)
+    wc2 = _np.asarray(warp_fn(c2), dtype=float)
+    wp3 = _np.asarray(warp_fn(p3), dtype=float)
+    err = 0.0
+    for t in (0.25, 0.5, 0.75):
+        mt = 1.0 - t
+        b0, b1, b2, b3 = mt ** 3, 3.0 * mt * mt * t, 3.0 * mt * t * t, t ** 3
+        pt_src = b0 * p0 + b1 * c1 + b2 * c2 + b3 * p3
+        pt_bez = b0 * wp0 + b1 * wc1 + b2 * wc2 + b3 * wp3
+        pt_act = _np.asarray(warp_fn(pt_src), dtype=float)
+        err = max(err, float(_np.linalg.norm(pt_act - pt_bez)))
+    if err > max_curve_err and depth < max_depth and budget_counter[0] + 1 <= max_total_cmds:
+        budget_counter[0] += 1  # reserve net +1 command before recursing
+        q0 = 0.5 * (p0 + c1)
+        q1 = 0.5 * (c1 + c2)
+        q2 = 0.5 * (c2 + p3)
+        r0 = 0.5 * (q0 + q1)
+        r1 = 0.5 * (q1 + q2)
+        mid = 0.5 * (r0 + r1)
+        left = _subdivide_cubic_adaptive(p0, q0, r0, mid, warp_fn, scale, max_curve_err, depth + 1, max_depth, budget_counter, max_total_cmds)
+        right = _subdivide_cubic_adaptive(mid, r1, q2, p3, warp_fn, scale, max_curve_err, depth + 1, max_depth, budget_counter, max_total_cmds)
+        return left + right
+    return [{"cmd": "b", "pts": [(c1 * scale).tolist(), (c2 * scale).tolist(), (p3 * scale).tolist()]}]
+
+
+def subdivide_ass_drawing(drawing_str, warp_fn, *, max_curve_err=0.5, max_depth=5, p_scale=1, max_total_cmds=4000):
+    """Expand implicit ASS drawing chains and adaptively subdivide l/b segments under warp_fn."""
+    np = _numpy()
+    scale = float(1 << (max(1, int(p_scale)) - 1))
+    cmds = _expand_drawing_commands(drawing_str)
+    out = []
+    curr = None
+    sub_start = None
+    err_thresh = max(0.05, float(max_curve_err))
+    cmd_cap = max(len(cmds), int(max_total_cmds))
+    budget_counter = [len(cmds)]
+
+    def _emit_line_or_curve(p0, p1):
+        w0 = np.asarray(warp_fn(p0), dtype=float)
+        w1 = np.asarray(warp_fn(p1), dtype=float)
+        dev = 0.0
+        for t in (0.25, 0.5, 0.75):
+            pt = (1.0 - t) * p0 + t * p1
+            wt_chord = (1.0 - t) * w0 + t * w1
+            wt_act = np.asarray(warp_fn(pt), dtype=float)
+            dev = max(dev, float(np.linalg.norm(wt_act - wt_chord)))
+        if dev <= err_thresh or max_depth <= 0:
+            return [{"cmd": "l", "pts": [(p1 * scale).tolist()]}]
+        c1 = p0 + (p1 - p0) / 3.0
+        c2 = p0 + (2.0 * (p1 - p0)) / 3.0
+        return _subdivide_cubic_adaptive(p0, c1, c2, p1, warp_fn, scale, err_thresh, 0, max_depth, budget_counter, cmd_cap)
+
+    for c in cmds:
+        kind = c["cmd"]
+        if kind in ("m", "n"):
+            pt = np.asarray(c["pts"][0], dtype=float) / scale
+            curr = pt.copy()
+            sub_start = pt.copy()
+            out.append({"cmd": kind, "pts": [(pt * scale).tolist()]})
+        elif kind == "l":
+            p1 = np.asarray(c["pts"][0], dtype=float) / scale
+            if curr is None:
+                curr = p1.copy()
+                sub_start = p1.copy()
+                out.append({"cmd": "m", "pts": [(p1 * scale).tolist()]})
+                continue
+            out.extend(_emit_line_or_curve(curr, p1))
+            curr = p1
+        elif kind == "b":
+            pts_px = [np.asarray(pt, dtype=float) / scale for pt in c["pts"]]
+            if curr is None:
+                curr = pts_px[-1].copy()
+                out.append({"cmd": "b", "pts": [(pt * scale).tolist() for pt in pts_px]})
+                continue
+            out.extend(_subdivide_cubic_adaptive(curr, pts_px[0], pts_px[1], pts_px[2], warp_fn, scale, err_thresh, 0, max_depth, budget_counter, cmd_cap))
+            curr = pts_px[2]
+        elif kind == "c":
+            if curr is not None and sub_start is not None and float(np.linalg.norm(curr - sub_start)) > 1e-6 and budget_counter[0] + 1 <= cmd_cap:
+                budget_counter[0] += 1
+                closing = _emit_line_or_curve(curr, sub_start)
+                if len(closing) > 1 or closing[0]["cmd"] == "b":
+                    out.extend(closing)
+                else:
+                    budget_counter[0] -= 1
+                curr = sub_start.copy()
+            out.append({"cmd": "c", "pts": []})
+        else:
+            out.append({"cmd": kind, "pts": []})
+    return out
+
+
+def _format_drawing_commands(cmds, precision=2):
+    fmt = f"{{:.{precision}f}}"
+    def _f(v):
+        return fmt.format(float(v)).rstrip("0").rstrip(".") or "0"
+    tokens = []
+    for c in cmds:
+        tokens.append(c["cmd"])
+        for pt in c["pts"]:
+            tokens.append(f"{_f(pt[0])} {_f(pt[1])}")
+    return " ".join(tokens)
+
+
+def deform_drawing_envelope(drawing_str, grid_4x4, p_scale=1, precision=2, *, max_curve_err=0.5, max_depth=5, subdivide=True):
     """Deform an ASS \\p1..\\p4 vector drawing using a 4x4 bicubic Bezier / Coons patch mesh
-    (ILL.EnvelopeDistort / Shapery equivalent for banners, cylinder wraps, and perspective bulges).
+    (ILL.EnvelopeDistort / Shapery equivalent) with expanded command chains and adaptive subdivision.
     """
     np = _numpy()
     grid = np.asarray(grid_4x4, dtype=float)
@@ -1716,14 +1825,11 @@ def deform_drawing_envelope(drawing_str, grid_4x4, p_scale=1, precision=2):
         raise ValueError("grid_4x4 must have shape (4, 4, 2) defining 16 control points")
 
     scale = float(1 << (max(1, int(p_scale)) - 1))
-    cmds = parse_ass_drawing_commands(drawing_str)
-    all_coords = []
-    for c in cmds:
-        for pt in c["pts"]:
-            all_coords.append(pt)
+    cmds = _expand_drawing_commands(drawing_str)
+    all_coords = [pt for c in cmds for pt in c["pts"]]
     if not all_coords:
         return drawing_str
-    coords_arr = np.array(all_coords) / scale
+    coords_arr = np.array(all_coords, dtype=float) / scale
     min_x, min_y = coords_arr[:, 0].min(), coords_arr[:, 1].min()
     max_x, max_y = coords_arr[:, 0].max(), coords_arr[:, 1].max()
     span_x = max(1e-6, max_x - min_x)
@@ -1733,24 +1839,523 @@ def deform_drawing_envelope(drawing_str, grid_4x4, p_scale=1, precision=2):
         t = float(np.clip(t_val, 0.0, 1.0))
         return np.array([(1 - t)**3, 3 * (1 - t)**2 * t, 3 * (1 - t) * t**2, t**3])
 
-    def _warp_pt(pt):
-        u = (pt[0] / scale - min_x) / span_x
-        v = (pt[1] / scale - min_y) / span_y
+    def _warp_px(pt_px):
+        u = (pt_px[0] - min_x) / span_x
+        v = (pt_px[1] - min_y) / span_y
         bu = _bernstein_3(u)
         bv = _bernstein_3(v)
-        warped = np.einsum("i,j,ijk->k", bu, bv, grid) * scale
-        fmt = f"{{:.{precision}f}}"
-        xs = fmt.format(warped[0]).rstrip("0").rstrip(".") or "0"
-        ys = fmt.format(warped[1]).rstrip("0").rstrip(".") or "0"
-        return f"{xs} {ys}"
+        return np.einsum("i,j,ijk->k", bu, bv, grid)
 
-    out_tokens = []
+    if subdivide:
+        cmds = subdivide_ass_drawing(drawing_str, _warp_px, max_curve_err=max_curve_err, max_depth=max_depth, p_scale=p_scale)
+
+    warped_cmds = []
     for c in cmds:
-        out_tokens.append(c["cmd"])
-        for pt in c["pts"]:
-            out_tokens.append(_warp_pt(pt))
+        new_pts = [(_warp_px(np.asarray(pt, dtype=float) / scale) * scale).tolist() for pt in c["pts"]]
+        warped_cmds.append({"cmd": c["cmd"], "pts": new_pts})
+    return _format_drawing_commands(warped_cmds, precision=precision)
 
-    return " ".join(out_tokens)
+
+def fit_tps_warp(src_pts, dst_pts, *, visibility=None, smoothing=0.0):
+    """Fit 2D Thin-Plate Spline warp mapping src_pts (N,2) -> dst_pts (N,2).
+
+    Uses scipy.interpolate.RBFInterpolator if available, else pure-NumPy TPS linear solver.
+    """
+    np = _numpy()
+    src = np.asarray(src_pts, dtype=float)
+    dst = np.asarray(dst_pts, dtype=float)
+    if src.ndim != 2 or dst.ndim != 2 or src.shape != dst.shape or src.shape[1] != 2:
+        raise ValueError("src_pts and dst_pts must have identical shape (N, 2)")
+    if len(src) < 4:
+        raise ValueError(f"TPS warp requires at least 4 control points (got {len(src)})")
+
+    fallback_used = False
+    if visibility is not None:
+        vis = np.asarray(visibility, dtype=float)
+        if len(vis) != len(src):
+            raise ValueError("visibility length must match src_pts length")
+        mask = vis >= 0.5
+        if int(mask.sum()) >= 4:
+            src_fit, dst_fit = src[mask], dst[mask]
+        else:
+            src_fit, dst_fit = src, dst
+            fallback_used = True
+    else:
+        src_fit, dst_fit = src, dst
+
+    # Deduplicate near-coincident source points (< 1e-4 px) by averaging destination coords
+    # to prevent Singular matrix crashes in RBFInterpolator when smoothing == 0.
+    uniq_src, uniq_dst = [], []
+    for sp, dp in zip(src_fit, dst_fit):
+        merged_idx = None
+        for ui, usp in enumerate(uniq_src):
+            if float(np.hypot(sp[0] - usp[0], sp[1] - usp[1])) < 1e-4:
+                merged_idx = ui
+                break
+        if merged_idx is None:
+            uniq_src.append([float(sp[0]), float(sp[1])])
+            uniq_dst.append([[float(dp[0]), float(dp[1])]])
+        else:
+            uniq_dst[merged_idx].append([float(dp[0]), float(dp[1])])
+    src_fit = np.asarray(uniq_src, dtype=float)
+    dst_fit = np.asarray([np.mean(vals, axis=0) for vals in uniq_dst], dtype=float)
+    if len(src_fit) < 4:
+        raise ValueError(f"TPS warp requires at least 4 distinct control points (got {len(src_fit)})")
+
+    lam = max(0.0, float(smoothing))
+    try:
+        from scipy.interpolate import RBFInterpolator  # type: ignore
+        rbf = RBFInterpolator(src_fit, dst_fit, kernel="thin_plate_spline", smoothing=lam)
+
+        def _warp_scipy(pts):
+            arr = np.asarray(pts, dtype=float)
+            single = arr.ndim == 1
+            q = arr[None, :] if single else arr
+            res = rbf(q)
+            return res[0] if single else res
+
+        _warp_scipy.backend = "scipy_rbf"
+        _warp_scipy.visible_points = int(len(src_fit))
+        _warp_scipy.visibility_fallback = fallback_used
+        return _warp_scipy
+    except (ImportError, np.linalg.LinAlgError):
+        pass
+
+    n = len(src_fit)
+    diff = src_fit[:, None, :] - src_fit[None, :, :]
+    r2 = np.sum(diff ** 2, axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        k_mat = np.where(r2 > 1e-12, 0.5 * r2 * np.log(r2), 0.0)
+    if lam > 0:
+        k_mat = k_mat + lam * np.eye(n)
+    p_mat = np.column_stack([np.ones(n), src_fit[:, 0], src_fit[:, 1]])
+    top = np.hstack([k_mat, p_mat])
+    bot = np.hstack([p_mat.T, np.zeros((3, 3), dtype=float)])
+    sys_mat = np.vstack([top, bot])
+    rhs = np.vstack([dst_fit, np.zeros((3, 2), dtype=float)])
+    sol, _, _, _ = np.linalg.lstsq(sys_mat, rhs, rcond=None)
+    w_coef = sol[:n]
+    a_coef = sol[n:]
+
+    def _warp_numpy(pts):
+        arr = np.asarray(pts, dtype=float)
+        single = arr.ndim == 1
+        q = arr[None, :] if single else arr
+        qd = q[:, None, :] - src_fit[None, :, :]
+        qr2 = np.sum(qd ** 2, axis=-1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            uk = np.where(qr2 > 1e-12, 0.5 * qr2 * np.log(qr2), 0.0)
+        qp = np.column_stack([np.ones(len(q)), q[:, 0], q[:, 1]])
+        res = uk @ w_coef + qp @ a_coef
+        return res[0] if single else res
+
+    _warp_numpy.backend = "numpy_tps"
+    _warp_numpy.visible_points = int(len(src_fit))
+    _warp_numpy.visibility_fallback = fallback_used
+    return _warp_numpy
+
+
+def warp_drawing_tps(
+    drawing_str,
+    src_points,
+    dst_points,
+    *,
+    visibility=None,
+    max_curve_err=0.5,
+    max_depth=5,
+    p_scale=1,
+    precision=2,
+    smoothing=0.0,
+    subdivide=True,
+):
+    """Subdivide and warp an ASS \\p1 drawing through a Thin-Plate Spline correspondence."""
+    np = _numpy()
+    scale = float(1 << (max(1, int(p_scale)) - 1))
+    warp_fn = fit_tps_warp(src_points, dst_points, visibility=visibility, smoothing=smoothing)
+    cmds = subdivide_ass_drawing(drawing_str, warp_fn, max_curve_err=max_curve_err, max_depth=max_depth, p_scale=p_scale) if subdivide else _expand_drawing_commands(drawing_str)
+    warped_cmds = []
+    for c in cmds:
+        new_pts = [(np.asarray(warp_fn(np.asarray(pt, dtype=float) / scale), dtype=float) * scale).tolist() for pt in c["pts"]]
+        warped_cmds.append({"cmd": c["cmd"], "pts": new_pts})
+    return {
+        "warped_drawing": _format_drawing_commands(warped_cmds, precision=precision),
+        "cmd_count": len(warped_cmds),
+        "backend": getattr(warp_fn, "backend", "unknown"),
+        "visible_points": getattr(warp_fn, "visible_points", len(src_points)),
+        "visibility_fallback": getattr(warp_fn, "visibility_fallback", False),
+    }
+
+
+def _resolve_mesh_frames(spec):
+    """Resolve src_points and frames from inline spec or external mesh_track_json."""
+    if spec.get("mesh_track_json"):
+        mt = json.loads(Path(spec["mesh_track_json"]).read_text(encoding="utf-8"))
+        src_pts = spec.get("src_points") or mt["src_points"]
+        frames = spec.get("frames") or mt["frames"]
+        return src_pts, frames
+    return spec["src_points"], spec["frames"]
+
+
+def generate_tps_warp_sequence(spec):
+    """Compile a multi-frame non-rigid TPS warp (cloth/skin) into cadence-locked ASS \\p1 events."""
+    if "drawing" in spec and spec["drawing"]:
+        base_drawing = spec["drawing"]
+    elif "text" in spec and "font" in spec:
+        t2s = text_to_ass_shape(
+            spec["text"],
+            spec["font"],
+            fontsize=float(spec.get("fontsize", 64.0)),
+            spacing=float(spec.get("spacing", 0.0)),
+            p_scale=int(spec.get("p_scale", 1)),
+            precision=int(spec.get("precision", 2)),
+            kern=bool(spec.get("kern", True)),
+            normalize_origin=bool(spec.get("normalize_origin", False)),
+            anchor="an7",
+        )
+        base_drawing = t2s["drawing"]
+    else:
+        raise ValueError("tps-warp spec requires 'drawing' or ('text' and 'font')")
+
+    src_pts, raw_frames = _resolve_mesh_frames(spec)
+    if not raw_frames:
+        raise ValueError("tps-warp requires at least 1 frame entry")
+    cadence = max(1, int(spec.get("cadence", 1)))
+    p_scale = int(spec.get("p_scale", 1))
+    precision = int(spec.get("precision", 2))
+    max_curve_err = float(spec.get("max_curve_err", 0.5))
+    max_depth = int(spec.get("max_depth", 5))
+    smoothing = float(spec.get("smoothing", 0.0))
+    max_cmds = int(spec.get("max_cmds_per_frame", 600))
+    style = spec.get("style", "Default")
+    layer = int(spec.get("layer", 0))
+    actor = spec.get("actor", "tps-warp")
+    prefix_tags = spec.get("prefix_tags", "")
+
+    selected = list(raw_frames[::cadence])
+    events = []
+    warnings = []
+    max_seen = 0
+    for idx, fr in enumerate(selected):
+        t0 = int(fr["time_ms"])
+        if idx + 1 < len(selected):
+            t1 = int(selected[idx + 1]["time_ms"])
+        else:
+            t1 = int(fr.get("end_ms", t0 + 42 * cadence))
+        if t1 <= t0:
+            t1 = t0 + 42
+        res = warp_drawing_tps(
+            base_drawing,
+            src_pts,
+            fr["dst_points"],
+            visibility=fr.get("visibility"),
+            max_curve_err=max_curve_err,
+            max_depth=max_depth,
+            p_scale=p_scale,
+            precision=precision,
+            smoothing=smoothing,
+        )
+        cmd_count = res["cmd_count"]
+        max_seen = max(max_seen, cmd_count)
+        if cmd_count > max_cmds:
+            warnings.append({"time_ms": t0, "issue": "cmd_budget_exceeded", "cmd_count": cmd_count, "limit": max_cmds})
+        if res["visibility_fallback"]:
+            warnings.append({"time_ms": t0, "issue": "low_visible_points_fallback"})
+        line = (
+            f"Dialogue: {layer},{format_ass_time(t0)},{format_ass_time(t1)},{style},{actor},0,0,0,,"
+            f"{{\\an7\\pos(0,0)\\p{p_scale}{prefix_tags}}}{res['warped_drawing']}{{\\p0}}"
+        )
+        events.append({
+            "time_ms": t0,
+            "end_ms": t1,
+            "cmd_count": cmd_count,
+            "backend": res["backend"],
+            "ass_line": line,
+        })
+
+    return {
+        "schema": "ass-studio.tps-warp.v1",
+        "cadence_applied": cadence,
+        "event_count": len(events),
+        "max_cmd_count": max_seen,
+        "max_cmds_per_frame": max_cmds,
+        "budget_exceeded": max_seen > max_cmds,
+        "warnings": warnings,
+        "events": events,
+        "lines": [e["ass_line"] for e in events],
+    }
+
+
+def generate_per_char_warp(spec):
+    """Decompose local TPS/4x4 Jacobian per grapheme into native ASS \\pos/\\frz/\\fscx/\\fscy/\\fax lines."""
+    np = _numpy()
+    src_pts, raw_frames = _resolve_mesh_frames(spec)
+    if not raw_frames:
+        raise ValueError("per-char-warp requires at least 1 frame entry")
+
+    if spec.get("chars"):
+        char_items = [{"char": str(c["char"]), "x": float(c["x"]), "y": float(c["y"])} for c in spec["chars"]]
+    elif spec.get("text"):
+        try:
+            import depctrl_craft
+            clusters = depctrl_craft.split_graphemes(str(spec["text"]))
+        except ImportError:
+            clusters = list(str(spec["text"]))
+        x0 = float(spec.get("x0", 0.0))
+        y0 = float(spec.get("y0", 0.0))
+        adv = float(spec.get("char_advance_px", 36.0))
+        widths = spec.get("char_widths")
+        char_items = []
+        cx = x0
+        for idx, ch in enumerate(clusters):
+            w = float(widths[idx]) if (widths and idx < len(widths)) else adv
+            char_items.append({"char": ch, "x": cx + 0.5 * w, "y": y0})
+            cx += w
+    else:
+        raise ValueError("per-char-warp requires 'chars' or 'text'")
+
+    cadence = max(1, int(spec.get("cadence", 1)))
+    smoothing = float(spec.get("smoothing", 0.0))
+    eps = max(0.25, float(spec.get("jacobian_eps_px", 1.0)))
+    style = spec.get("style", "Default")
+    layer = int(spec.get("layer", 0))
+    actor = spec.get("actor", "per-char-warp")
+    prefix_tags = spec.get("prefix_tags", "")
+
+    selected = list(raw_frames[::cadence])
+    events = []
+    for idx, fr in enumerate(selected):
+        t0 = int(fr["time_ms"])
+        if idx + 1 < len(selected):
+            t1 = int(selected[idx + 1]["time_ms"])
+        else:
+            t1 = int(fr.get("end_ms", t0 + 42 * cadence))
+        if t1 <= t0:
+            t1 = t0 + 42
+        warp_fn = fit_tps_warp(src_pts, fr["dst_points"], visibility=fr.get("visibility"), smoothing=smoothing)
+        for ch_obj in char_items:
+            ch = ch_obj["char"]
+            if not ch or ch in (" ", "\\N", "\\n", "\\h"):
+                continue
+            xc, yc = ch_obj["x"], ch_obj["y"]
+            pos = np.asarray(warp_fn([xc, yc]), dtype=float)
+            dx_p = np.asarray(warp_fn([xc + eps, yc]), dtype=float)
+            dx_m = np.asarray(warp_fn([xc - eps, yc]), dtype=float)
+            dy_p = np.asarray(warp_fn([xc, yc + eps]), dtype=float)
+            dy_m = np.asarray(warp_fn([xc, yc - eps]), dtype=float)
+            j0 = (dx_p - dx_m) / (2.0 * eps)
+            j1 = (dy_p - dy_m) / (2.0 * eps)
+            theta = math.atan2(float(j0[1]), float(j0[0]))
+            frz = -math.degrees(theta)
+            if abs(frz) < 0.005:
+                frz = 0.0
+            ct, st = math.cos(theta), math.sin(theta)
+            r00 = ct * float(j0[0]) + st * float(j0[1])
+            r01 = ct * float(j1[0]) + st * float(j1[1])
+            r11 = -st * float(j1[0]) + ct * float(j1[1])
+            fscx = max(1.0, 100.0 * abs(r00))
+            fscy = max(1.0, 100.0 * abs(r11))
+            fax = max(-2.0, min(2.0, r01 / max(1e-6, r00)))
+            if abs(fax) < 0.0005:
+                fax = 0.0
+            tags = (
+                f"\\an5\\pos({pos[0]:.2f},{pos[1]:.2f})"
+                f"\\frz{frz:.2f}\\fscx{fscx:.1f}\\fscy{fscy:.1f}"
+            )
+            if abs(fax) >= 0.005:
+                tags += f"\\fax{fax:.3f}"
+            line = f"Dialogue: {layer},{format_ass_time(t0)},{format_ass_time(t1)},{style},{actor},0,0,0,,{{{tags}{prefix_tags}}}{ch}"
+            events.append({
+                "time_ms": t0,
+                "end_ms": t1,
+                "char": ch,
+                "pos": [round(float(pos[0]), 2), round(float(pos[1]), 2)],
+                "frz": round(frz, 2),
+                "fscx": round(fscx, 1),
+                "fscy": round(fscy, 1),
+                "fax": round(fax, 3),
+                "ass_line": line,
+            })
+
+    return {
+        "schema": "ass-studio.per-char-warp.v1",
+        "cadence_applied": cadence,
+        "event_count": len(events),
+        "events": events,
+        "lines": [e["ass_line"] for e in events],
+    }
+
+
+def generate_fold_shading(spec):
+    """Estimate underlying cloth/skin fold illumination and emit ASS strip or shadow-layer lines."""
+    np = _numpy()
+    Image = _imaging()
+    frame_path = Path(spec["frame_png"]).resolve()
+    if not frame_path.is_file():
+        raise ValueError(f"frame_png does not exist: {frame_path}")
+
+    with Image.open(frame_path) as im:
+        rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
+    h_img, w_img = rgb.shape[:2]
+    roi = spec.get("roi") or [0, 0, w_img, h_img]
+    rx, ry, rw, rh = [int(round(float(v))) for v in roi]
+    rx0 = max(0, min(w_img - 1, rx))
+    ry0 = max(0, min(h_img - 1, ry))
+    rx1 = max(rx0 + 1, min(w_img, rx + rw))
+    ry1 = max(ry0 + 1, min(h_img, ry + rh))
+
+    patch = rgb[ry0:ry1, rx0:rx1].copy()
+    inpaint_method = "none"
+    if spec.get("text_mask_png"):
+        mp = Path(spec["text_mask_png"]).resolve()
+        with Image.open(mp) as mim:
+            mask_full = np.asarray(mim.convert("L"))
+        mask_roi = (mask_full[ry0:ry1, rx0:rx1] > 127).astype("uint8") * 255
+        if mask_roi.any():
+            try:
+                import cv2  # type: ignore
+                patch = cv2.inpaint(patch.astype("uint8"), mask_roi, 3, cv2.INPAINT_TELEA).astype(np.float32)
+                inpaint_method = "cv2_telea"
+            except ImportError:
+                inpaint_method = "raw_no_cv2"
+
+    # Rec.709 relative luma field
+    luma = 0.2126 * patch[:, :, 0] + 0.7152 * patch[:, :, 1] + 0.0722 * patch[:, :, 2]
+    ref_luma = float(spec.get("ref_luma") or max(1.0, float(np.percentile(luma, 75))))
+    min_gain = float(spec.get("min_gain", 0.55))
+    max_gain = float(spec.get("max_gain", 1.15))
+    rel = np.clip(luma / max(1.0, ref_luma), min_gain, max_gain)
+
+    mode = str(spec.get("mode", "strip")).lower()
+    style = spec.get("style", "Default")
+    layer = int(spec.get("layer", 0))
+    t0 = int(spec.get("start_ms", 0))
+    t1 = int(spec.get("end_ms", 1000))
+    blur = float(spec.get("blur", 1.2))
+    text = spec.get("text", "")
+    prefix_tags = spec.get("prefix_tags", "")
+
+    if mode == "strip":
+        axis = str(spec.get("axis", "x")).lower()
+        bands = max(1, int(spec.get("bands", 8)))
+        base_rgb = [float(c) for c in spec.get("base_color_rgb", [240, 240, 240])]
+        base_lab = _srgb8_to_oklab(base_rgb)
+        coalesce_de = float(spec.get("coalesce_delta_e", 0.015))
+
+        raw_strips = []
+        span = (rx1 - rx0) if axis == "x" else (ry1 - ry0)
+        for b_idx in range(bands):
+            s0 = int(round(b_idx * span / bands))
+            s1 = int(round((b_idx + 1) * span / bands))
+            if s1 <= s0:
+                continue
+            sub = rel[:, s0:s1] if axis == "x" else rel[s0:s1, :]
+            gain = float(np.mean(sub))
+            mod_lab = (max(0.0, min(1.0, base_lab[0] * gain)), base_lab[1], base_lab[2])
+            mod_rgb = _oklab_to_srgb8(mod_lab)
+            box = [rx0 + s0, ry0, rx0 + s1, ry1] if axis == "x" else [rx0, ry0 + s0, rx1, ry0 + s1]
+            raw_strips.append({"box": box, "gain": gain, "lab": mod_lab, "rgb": mod_rgb})
+
+        merged = []
+        for st in raw_strips:
+            if merged and coalesce_de > 0:
+                prev = merged[-1]
+                de = math.sqrt(sum((a - b) ** 2 for a, b in zip(prev["lab"], st["lab"])))
+                if de < coalesce_de:
+                    if axis == "x":
+                        prev["box"][2] = st["box"][2]
+                    else:
+                        prev["box"][3] = st["box"][3]
+                    continue
+            merged.append(st)
+
+        lines = []
+        strips_out = []
+        for st in merged:
+            bx0, by0, bx1, by1 = st["box"]
+            bgr = format_ass_bgr(st["rgb"])
+            line = (
+                f"Dialogue: {layer},{format_ass_time(t0)},{format_ass_time(t1)},{style},fold-strip,0,0,0,,"
+                f"{{\\1c{bgr}\\blur{blur:.2f}\\clip({bx0},{by0},{bx1},{by1}){prefix_tags}}}{text}"
+            )
+            lines.append(line)
+            strips_out.append({"box": st["box"], "gain": round(st["gain"], 4), "bgr": bgr})
+        return {
+            "schema": "ass-studio.fold-shading.v1",
+            "mode": "strip",
+            "inpaint_method": inpaint_method,
+            "strip_count": len(lines),
+            "strips": strips_out,
+            "lines": lines,
+        }
+
+    if mode == "shadow-layer":
+        thresh = float(spec.get("shadow_threshold", 0.88))
+        shadow_mask = (rel < thresh).astype("uint8") * 255
+        shadow_drawings = []
+        if shadow_mask.any():
+            try:
+                import cv2  # type: ignore
+                contours, _ = cv2.findContours(shadow_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for cnt in contours:
+                    if cv2.contourArea(cnt) < 4.0:
+                        continue
+                    eps_dp = 1.5
+                    approx = cv2.approxPolyDP(cnt, eps_dp, True)
+                    pts = approx.reshape(-1, 2)
+                    if len(pts) < 3:
+                        continue
+                    cmds_str = f"m {int(pts[0][0] + rx0)} {int(pts[0][1] + ry0)} l " + " ".join(
+                        f"{int(p[0] + rx0)} {int(p[1] + ry0)}" for p in pts[1:]
+                    ) + " c"
+                    shadow_drawings.append(cmds_str)
+            except ImportError:
+                ys, xs = np.where(shadow_mask > 0)
+                sx0, sy0, sx1, sy1 = int(xs.min()) + rx0, int(ys.min()) + ry0, int(xs.max()) + rx0 + 1, int(ys.max()) + ry0 + 1
+                shadow_drawings.append(f"m {sx0} {sy0} l {sx1} {sy0} {sx1} {sy1} {sx0} {sy1} c")
+
+        combined_shadow = " ".join(shadow_drawings)
+        clipped_drawing = combined_shadow
+        boolean_used = False
+        bool_warnings = []
+        if combined_shadow and spec.get("warped_drawing"):
+            try:
+                import shape_ops
+                res_bool = shape_ops.boolean_op(
+                    spec["warped_drawing"],
+                    combined_shadow,
+                    "intersection",
+                    fallback_raster=True,
+                )
+                if res_bool.get("drawing"):
+                    clipped_drawing = res_bool["drawing"]
+                    boolean_used = True
+                else:
+                    bool_warnings.append("boolean_intersection_empty_output")
+            except (ImportError, ValueError, RuntimeError) as exc:
+                bool_warnings.append(f"boolean_intersection_failed: {exc}")
+
+        shadow_alpha = int(spec.get("shadow_alpha", 128))
+        shadow_rgb = spec.get("shadow_rgb", [0, 0, 0])
+        shadow_bgr = format_ass_bgr(shadow_rgb)
+        alpha_tag = format_ass_alpha(shadow_alpha)
+        lines = []
+        if clipped_drawing:
+            lines.append(
+                f"Dialogue: {layer},{format_ass_time(t0)},{format_ass_time(t1)},{style},fold-shadow,0,0,0,,"
+                f"{{\\an7\\pos(0,0)\\1c{shadow_bgr}\\1a{alpha_tag}\\bord0\\shad0\\blur{blur:.2f}\\p1{prefix_tags}}}{clipped_drawing}{{\\p0}}"
+            )
+        return {
+            "schema": "ass-studio.fold-shading.v1",
+            "mode": "shadow-layer",
+            "inpaint_method": inpaint_method,
+            "shadow_contours": len(shadow_drawings),
+            "boolean_intersected": boolean_used,
+            "warnings": bool_warnings,
+            "drawing": clipped_drawing,
+            "lines": lines,
+        }
+
+    raise ValueError(f"Unsupported fold-shading mode: {mode!r} (expected 'strip' or 'shadow-layer')")
 
 
 def main(argv=None):
@@ -1774,9 +2379,9 @@ def main(argv=None):
     p_fit.add_argument('--force', action='store_true', help='Overwrite existing output')
 
     p_comp = sub.add_parser('compile', help='Compile declarative motion spec to ASS events')
-    p_comp.add_argument('spec_json', help='Declarative motion spec JSON')
+    p_comp.add_argument('spec_json', nargs='?', help='Declarative motion spec JSON')
     p_comp.add_argument('--output-ass', help='Optional file to write generated ASS Dialogue lines')
-    p_comp.add_argument('--output-report', required=True, help='Output compilation report JSON')
+    p_comp.add_argument('--output-report', help='Output compilation report JSON')
     p_comp.add_argument('--force', action='store_true', help='Overwrite existing outputs')
 
     p_shape = sub.add_parser('transform-shape', help='Project ASS \\p1..\\p4 vector drawing or \\clip path through a 3x3 matrix')
@@ -1808,7 +2413,7 @@ def main(argv=None):
     p_t2s.add_argument('--output', help='Optional output JSON path')
 
     p_grad = sub.add_parser('clip-gradient', help='Generate rectangular strip-clip gradient ASS lines')
-    p_grad.add_argument('spec_json', help='Gradient specification JSON')
+    p_grad.add_argument('spec_json', nargs='?', help='Gradient specification JSON')
     p_grad.add_argument('--space', choices=['srgb', 'oklab', 'oklch'], default=None, help='Interpolation color space (default: srgb)')
     p_grad.add_argument('--coalesce', action='store_true', default=None, help='Merge adjacent identical-BGR strips to cut line count')
     p_grad.add_argument('--output-ass', help='Optional output ASS lines file')
@@ -1822,19 +2427,39 @@ def main(argv=None):
     p_extra.add_argument('--output', help='Optional output JSON path')
 
     p_wobble = sub.add_parser('wobble', help='Generate organic shake, harmonic vibration, or gelatin jiggle')
-    p_wobble.add_argument('spec_json', help='Wobble specification JSON')
+    p_wobble.add_argument('spec_json', nargs='?', help='Wobble specification JSON')
 
     p_wave = sub.add_parser('wave', help='Generate traveling wave motion with tangential rotation for characters')
-    p_wave.add_argument('spec_json', help='Wave specification JSON')
+    p_wave.add_argument('spec_json', nargs='?', help='Wave specification JSON')
 
     p_path = sub.add_parser('path-motion', help='Animate object or text sequence along an arbitrary ASS vector spline path')
-    p_path.add_argument('spec_json', help='Path motion specification JSON')
+    p_path.add_argument('spec_json', nargs='?', help='Path motion specification JSON')
 
     p_env = sub.add_parser('envelope-warp', help='Deform ASS \\p1 vector drawing using a 4x4 bicubic Bezier mesh')
-    p_env.add_argument('--drawing', required=True, help='ASS vector drawing string')
-    p_env.add_argument('--grid-json', required=True, help='JSON file containing a 4x4x2 array of control points')
+    p_env.add_argument('--drawing', help='ASS vector drawing string')
+    p_env.add_argument('--grid-json', help='JSON file containing a 4x4x2 array of control points')
     p_env.add_argument('--p-scale', type=int, default=1)
     p_env.add_argument('--precision', type=int, default=2)
+    p_env.add_argument('--max-curve-err', type=float, default=0.5, help='Max curve deviation px before adaptive subdivision (default: 0.5)')
+    p_env.add_argument('--no-subdivide', action='store_true', help='Disable adaptive segment subdivision before 4x4 warp')
+
+    p_tps = sub.add_parser('tps-warp', help='Warp ASS \\p1 vector drawing across frames via Thin-Plate Spline mesh track')
+    p_tps.add_argument('spec_json', nargs='?', help='TPS warp specification JSON')
+    p_tps.add_argument('--output-ass', help='Optional output ASS lines file')
+    p_tps.add_argument('--output', help='Optional output JSON report path')
+    p_tps.add_argument('--force', action='store_true')
+
+    p_pcw = sub.add_parser('per-char-warp', help='Decompose local TPS Jacobian into per-character native ASS tags (\\pos/\\frz/\\fscx/\\fscy/\\fax)')
+    p_pcw.add_argument('spec_json', nargs='?', help='Per-char warp specification JSON')
+    p_pcw.add_argument('--output-ass', help='Optional output ASS lines file')
+    p_pcw.add_argument('--output', help='Optional output JSON report path')
+    p_pcw.add_argument('--force', action='store_true')
+
+    p_fold = sub.add_parser('fold-shading', help='Generate OKLab fold-luminance strips or shadowed \\p1 overlay for cloth/skin shading')
+    p_fold.add_argument('spec_json', nargs='?', help='Fold shading specification JSON')
+    p_fold.add_argument('--output-ass', help='Optional output ASS lines file')
+    p_fold.add_argument('--output', help='Optional output JSON report path')
+    p_fold.add_argument('--force', action='store_true')
 
     # DepCtrl traditional fansub craft subcommands (delegated to scripts/depctrl_craft.py)
     for cmd_name, cmd_help in (
@@ -1851,7 +2476,7 @@ def main(argv=None):
         ('align-distribute', 'Align or distribute ASS elements by bounding box (phos.AlignAndDistribute)'),
     ):
         p_dc = sub.add_parser(cmd_name, help=cmd_help)
-        p_dc.add_argument('spec_json', help=f'{cmd_name} specification JSON')
+        p_dc.add_argument('spec_json', nargs='?', help=f'{cmd_name} specification JSON')
         p_dc.add_argument('--output-ass', help='Optional output ASS lines file')
         p_dc.add_argument('--output', help='Optional output JSON report path')
         p_dc.add_argument('--force', action='store_true')
@@ -1868,6 +2493,10 @@ def main(argv=None):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
             @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+            @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -1880,12 +2509,166 @@ def main(argv=None):
                 else:
                     print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+                return 0
+
+            @staticmethod
+            def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
+                err = {'code': str(code), 'message': str(message)}
+                if field_path is not None:
+                    err['field_path'] = field_path
+                if hint is not None:
+                    err['hint'] = hint
+                if schema_cmd is not None:
+                    err['schema_cmd'] = schema_cmd
+                print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
+                return int(exit_code)
+
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
+    _schema_cmds = {
+        'compile', 'clip-gradient', 'wobble', 'wave', 'path-motion', 'envelope-warp',
+        'tps-warp', 'per-char-warp', 'fold-shading',
+        'magic-gradient', 'gradient-by-char', 'reveal-phantom', 'double-border',
+        'extrude-3d', 'fbf-bake', 'fbf-transform', 'cascade', 'motion-blur',
+        'resample-perspective', 'align-distribute',
+    }
+    for _cname in _schema_cmds:
+        if _cname in sub.choices:
+            agent_io.add_schema_arg(sub.choices[_cname])
+
+    COMMAND_SCHEMAS = {
+        'compile': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py compile',
+            'required_args': ['spec_json', '--output-report'],
+            'input_schema': {
+                'type': 'object',
+                'required': ['phases'],
+                'properties': {
+                    'ass_time_equals_pts_ms_plus': {'type': 'integer', 'default': 0},
+                    'surface_track': {'type': 'string'},
+                    'frames_manifest': {'type': 'string'},
+                    'phases': {'type': 'array', 'items': {'type': 'object'}},
+                },
+            },
+            'minimal_example': {
+                'style': 'Sign', 'layer': 0, 'text': 'SIGN',
+                'phases': [{'name': 'in', 'start_ms': 0, 'end_ms': 500, 'mode': 't', 'props': {'pos_x': [100, 200], 'pos_y': [100, 100]}}],
+            },
+        },
+        'clip-gradient': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py clip-gradient',
+            'required_args': ['spec_json'],
+            'input_schema': {
+                'type': 'object',
+                'required': ['bounds', 'colors_rgb'],
+                'properties': {
+                    'bounds': {'type': 'array', 'minItems': 4, 'maxItems': 4},
+                    'colors_rgb': {'type': 'array', 'minItems': 2},
+                    'axis': {'type': 'string', 'enum': ['vertical', 'horizontal']},
+                    'color_space': {'type': 'string', 'enum': ['srgb', 'oklab', 'oklch']},
+                    'step_px': {'type': 'integer', 'default': 2},
+                },
+            },
+            'minimal_example': {
+                'bounds': [100, 100, 300, 160],
+                'colors_rgb': [[255, 220, 120], [180, 60, 40]],
+                'axis': 'vertical', 'color_space': 'oklab', 'text': 'TEST',
+            },
+        },
+        'wobble': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py wobble',
+            'required_args': ['spec_json'],
+            'minimal_example': {'mode': 'damped_harmonic', 'frames': 24, 'fps': 23.976, 'pos': [960, 540], 'amplitude_x': 8, 'amplitude_y': 6},
+        },
+        'wave': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py wave',
+            'required_args': ['spec_json'],
+            'minimal_example': {'text': 'WAVE', 'pos': [400, 500], 'amplitude_y': 16, 'wavelength_px': 240, 'freq_hz': 2.0},
+        },
+        'path-motion': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py path-motion',
+            'required_args': ['spec_json'],
+            'minimal_example': {'path': 'm 100 100 b 200 50 300 150 400 100', 'keyframes': [{'time_ms': 0, 'progress': 0.0}, {'time_ms': 1000, 'progress': 1.0}]},
+        },
+        'envelope-warp': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py envelope-warp',
+            'required_args': ['--drawing', '--grid-json'],
+            'minimal_example': {'drawing': 'm 0 0 l 100 0 100 50 0 50 c', 'grid_4x4': '4x4x2 array of [x, y] control points'},
+        },
+        'tps-warp': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py tps-warp',
+            'required_args': ['spec_json'],
+            'input_schema': {
+                'type': 'object',
+                'required': ['frames'],
+                'properties': {
+                    'drawing': {'type': 'string'},
+                    'text': {'type': 'string'},
+                    'font': {'type': 'string'},
+                    'src_points': {'type': 'array', 'minItems': 4},
+                    'mesh_track_json': {'type': 'string'},
+                    'cadence': {'type': 'integer', 'default': 1},
+                    'max_curve_err': {'type': 'number', 'default': 0.5},
+                    'max_cmds_per_frame': {'type': 'integer', 'default': 600},
+                    'frames': {'type': 'array', 'items': {'type': 'object'}},
+                },
+            },
+            'minimal_example': {
+                'drawing': 'm 10 10 l 90 10 90 40 10 40 c',
+                'src_points': [[0, 0], [100, 0], [100, 50], [0, 50]],
+                'cadence': 2,
+                'frames': [{'time_ms': 0, 'end_ms': 83, 'dst_points': [[0, 0], [100, 6], [100, 56], [0, 50]]}],
+            },
+        },
+        'per-char-warp': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py per-char-warp',
+            'required_args': ['spec_json'],
+            'minimal_example': {
+                'text': 'ÁO',
+                'x0': 20.0, 'y0': 25.0, 'char_advance_px': 30.0,
+                'src_points': [[0, 0], [100, 0], [100, 50], [0, 50]],
+                'frames': [{'time_ms': 0, 'end_ms': 83, 'dst_points': [[0, 0], [100, 5], [100, 55], [0, 50]]}],
+            },
+        },
+        'fold-shading': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py fold-shading',
+            'required_args': ['spec_json'],
+            'minimal_example': {
+                'frame_png': 'frame_0001.png',
+                'roi': [100, 80, 240, 80],
+                'mode': 'strip',
+                'axis': 'x',
+                'bands': 8,
+                'base_color_rgb': [240, 240, 240],
+                'text': 'SIGN',
+            },
+        },
+    }
 
     args = parser.parse_args(argv)
     try:
+        if getattr(args, 'schema', False):
+            schema_payload = COMMAND_SCHEMAS.get(args.command) or {
+                'schema': 'ass-studio.cli-schema.v1',
+                'command': f'motion_studio.py {args.command}',
+                'required_args': ['spec_json'],
+                'minimal_example': {'note': f'Provide spec JSON matching scripts/depctrl_craft.py for {args.command}.'},
+            }
+            return agent_io.emit_schema(schema_payload, compact=args.compact)
+
         if args.command == 'probe':
             out_path = _preflight(args.output, [args.manifest, args.track], force=args.force)
             report = probe_frames(
@@ -1902,6 +2685,14 @@ def main(argv=None):
             out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
             agent_io.emit_json({'output': str(out_path), 'selected_model': report['selected_model'], 'rmse': report['rmse_normalized']}, compact=args.compact, report_path=out_path)
         elif args.command == 'compile':
+            if not args.spec_json or not args.output_report:
+                return agent_io.emit_error(
+                    'missing_required_arguments',
+                    'compile requires <spec_json> and --output-report <path>',
+                    field_path='$',
+                    hint='Pass <spec_json> and --output-report, or inspect schema with --schema.',
+                    schema_cmd='python3 scripts/motion_studio.py compile --schema',
+                )
             out_rep = _preflight(args.output_report, [args.spec_json], force=args.force)
             out_ass = _preflight(args.output_ass, [args.spec_json], force=args.force) if args.output_ass else None
             report = compile_declarative_spec(args.spec_json)
@@ -1940,6 +2731,8 @@ def main(argv=None):
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'clip-gradient':
+            if not args.spec_json:
+                return agent_io.emit_error('missing_spec_json', 'clip-gradient requires <spec_json>', field_path='$.spec_json', schema_cmd='python3 scripts/motion_studio.py clip-gradient --schema')
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = generate_clip_gradient(spec, color_space=args.space, coalesce=args.coalesce)
             if args.output_ass:
@@ -1955,21 +2748,50 @@ def main(argv=None):
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'wobble':
+            if not args.spec_json:
+                return agent_io.emit_error('missing_spec_json', 'wobble requires <spec_json>', field_path='$.spec_json', schema_cmd='python3 scripts/motion_studio.py wobble --schema')
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = generate_wobble_animation(spec)
             agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'wave':
+            if not args.spec_json:
+                return agent_io.emit_error('missing_spec_json', 'wave requires <spec_json>', field_path='$.spec_json', schema_cmd='python3 scripts/motion_studio.py wave --schema')
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = generate_wave_characters(spec)
             agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'path-motion':
+            if not args.spec_json:
+                return agent_io.emit_error('missing_spec_json', 'path-motion requires <spec_json>', field_path='$.spec_json', schema_cmd='python3 scripts/motion_studio.py path-motion --schema')
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = animate_along_path(spec)
             agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'envelope-warp':
+            if not args.drawing or not args.grid_json:
+                return agent_io.emit_error('missing_required_arguments', 'envelope-warp requires --drawing and --grid-json', field_path='$', schema_cmd='python3 scripts/motion_studio.py envelope-warp --schema')
             grid = json.loads(Path(args.grid_json).read_text(encoding='utf-8'))
-            res = deform_drawing_envelope(args.drawing, grid, p_scale=args.p_scale, precision=args.precision)
+            res = deform_drawing_envelope(
+                args.drawing, grid, p_scale=args.p_scale, precision=args.precision,
+                max_curve_err=args.max_curve_err, subdivide=not args.no_subdivide,
+            )
             agent_io.emit_json({'warped_drawing': res}, compact=args.compact)
+        elif args.command in ('tps-warp', 'per-char-warp', 'fold-shading'):
+            if not args.spec_json:
+                return agent_io.emit_error('missing_spec_json', f'{args.command} requires <spec_json>', field_path='$.spec_json', schema_cmd=f'python3 scripts/motion_studio.py {args.command} --schema')
+            spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
+            if args.command == 'tps-warp':
+                res = generate_tps_warp_sequence(spec)
+            elif args.command == 'per-char-warp':
+                res = generate_per_char_warp(spec)
+            else:
+                res = generate_fold_shading(spec)
+            if getattr(args, 'output_ass', None):
+                out_ass = _preflight(args.output_ass, [args.spec_json], force=args.force)
+                out_ass.write_text('\n'.join(res.get('lines', [])) + '\n', encoding='utf-8')
+            if getattr(args, 'output', None):
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
         else:
             import depctrl_craft
             dispatch = {
@@ -1987,6 +2809,8 @@ def main(argv=None):
             }
             if args.command not in dispatch:
                 raise ValueError(f'Unknown command: {args.command}')
+            if not args.spec_json:
+                return agent_io.emit_error('missing_spec_json', f'{args.command} requires <spec_json>', field_path='$.spec_json', schema_cmd=f'python3 scripts/motion_studio.py {args.command} --schema')
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = dispatch[args.command](spec)
             if getattr(args, 'output_ass', None):
@@ -1999,8 +2823,8 @@ def main(argv=None):
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
-        print(json.dumps({'error': str(exc)}), file=sys.stderr)
-        return 2
+        schema_cmd = f'python3 scripts/motion_studio.py {args.command} --schema' if args.command in _schema_cmds else None
+        return agent_io.emit_error('motion_studio_error', str(exc), schema_cmd=schema_cmd)
     return 0
 
 

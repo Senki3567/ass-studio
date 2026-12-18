@@ -332,52 +332,172 @@ def compare(before, after, allowed_fields=None, style_fingerprint=False):
     return result
 
 
+class PatchValidationError(ValueError):
+    """Structured patch validation failure preserving ValueError compatibility."""
+
+    def __init__(self, message, *, code='patch_validation_error', field_path=None, hint=None):
+        super().__init__(message)
+        self.code = code
+        self.field_path = field_path
+        self.hint = hint
+
+
+_PATCH_PLAN_SCHEMA = {
+    'schema': 'ass-studio.cli-schema.v1',
+    'command': 'ass_tools.py patch',
+    'description': 'Apply verified field-scoped edits to an ASS file without touching other bytes, BOM, or newlines.',
+    'input_schema': {
+        'type': 'object',
+        'required': ['baseline_sha256', 'allowed_fields', 'edits'],
+        'properties': {
+            'baseline_sha256': {'type': 'string', 'description': 'SHA256 from `ass_tools.py inspect <file.ass>`'},
+            'allowed_fields': {
+                'type': 'array',
+                'items': {'type': 'string'},
+                'description': 'Allowed ASS event fields, e.g. ["Effect"] or ["Text", "Start", "End"]',
+            },
+            'edits': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'required': ['line', 'kind', 'expect', 'set'],
+                    'properties': {
+                        'line': {'type': 'integer', 'minimum': 1},
+                        'kind': {'type': 'string', 'enum': ['Dialogue', 'Comment']},
+                        'expect': {'type': 'object', 'description': 'Must include Start, End, Style, Name, Text'},
+                        'set': {'type': 'object', 'description': 'Fields to update (subset of allowed_fields)'},
+                    },
+                },
+            },
+        },
+    },
+    'minimal_example': {
+        'baseline_sha256': '<64-hex-sha256-from-inspect>',
+        'allowed_fields': ['Effect'],
+        'edits': [
+            {
+                'line': 24,
+                'kind': 'Dialogue',
+                'expect': {'Start': '0:00:02.00', 'End': '0:00:04.00', 'Style': 'Main', 'Name': 'A', 'Text': 'Hello'},
+                'set': {'Effect': 'verified'},
+            }
+        ],
+    },
+}
+
+
 def patch(source, plan_path, output, encoding=None, force=False):
     source, output = Path(source), Path(output)
     if source.resolve() == output.resolve():
-        raise ValueError('Use a distinct candidate output; install it after checking the baseline')
+        raise PatchValidationError(
+            'Use a distinct candidate output; install it after checking the baseline',
+            code='overwrite_source_forbidden',
+            field_path='$.output',
+            hint='Pass a separate candidate path to --output (never overwrite the baseline master directly).',
+        )
     if output.exists() and not force:
-        raise ValueError('Candidate exists; choose another output or use --force intentionally')
+        raise PatchValidationError(
+            'Candidate exists; choose another output or use --force intentionally',
+            code='output_exists',
+            field_path='$.output',
+            hint='Use a new output filename or pass --force if intentionally replacing a candidate.',
+        )
     doc = Document.read(source, encoding)
     plan = json.loads(Path(plan_path).read_text(encoding='utf-8-sig'))
     if not isinstance(plan, dict) or not isinstance(plan.get('allowed_fields'), list) or not isinstance(plan.get('edits'), list):
-        raise ValueError('Plan must be an object with allowed_fields and edits lists')
+        raise PatchValidationError(
+            'Plan must be an object with allowed_fields and edits lists',
+            code='invalid_plan_shape',
+            field_path='$',
+            hint='Run `python3 scripts/ass_tools.py patch --schema` to inspect the required plan JSON structure.',
+        )
     if plan.get('baseline_sha256') != doc.sha256:
-        raise ValueError('Baseline SHA256 differs: reread the current ASS and update the plan')
+        raise PatchValidationError(
+            'Baseline SHA256 differs: reread the current ASS and update the plan',
+            code='stale_baseline_sha256',
+            field_path='$.baseline_sha256',
+            hint=f'Run `ass_tools.py inspect` and set baseline_sha256 to "{doc.sha256}".',
+        )
     allowed = {canonical(f) for f in plan.get('allowed_fields', [])}
     if not allowed:
-        raise ValueError('Plan must declare allowed_fields')
+        raise PatchValidationError(
+            'Plan must declare allowed_fields',
+            code='empty_allowed_fields',
+            field_path='$.allowed_fields',
+            hint='Provide non-empty list, e.g. ["Effect"] or ["Text"].',
+        )
     lines, touched = doc.lines.copy(), set()
-    for edit in plan.get('edits', []):
+    for idx, edit in enumerate(plan.get('edits', [])):
+        epath = f'$.edits[{idx}]'
         if not isinstance(edit, dict):
-            raise ValueError('Each edit must be a JSON object')
+            raise PatchValidationError('Each edit must be a JSON object', code='invalid_edit_type', field_path=epath)
         number = edit.get('line')
         if type(number) is not int or number not in doc.events or number in touched:
-            raise ValueError(f'Invalid, unparsed or repeated event line {number!r}')
+            raise PatchValidationError(
+                f'Invalid, unparsed or repeated event line {number!r}',
+                code='invalid_edit_line',
+                field_path=f'{epath}.line',
+                hint='Use 1-based physical event line numbers from the ASS file without duplicates.',
+            )
         touched.add(number)
         ev = doc.events[number]; old = ev.data()
         if edit.get('kind') != ev.kind:
-            raise ValueError(f'Kind differs at line {number}')
+            raise PatchValidationError(
+                f'Kind differs at line {number}',
+                code='kind_mismatch',
+                field_path=f'{epath}.kind',
+                hint=f'Expected "{ev.kind}" at line {number}.',
+            )
         expected = normalized_mapping(edit.get('expect', {}), 'expect')
         required = {'Start', 'End', 'Style', 'Name', 'Text'} & set(ev.fields)
         if not required <= expected.keys():
-            raise ValueError(f'expect must include {sorted(required)} at line {number}')
+            raise PatchValidationError(
+                f'expect must include {sorted(required)} at line {number}',
+                code='missing_expect_fields',
+                field_path=f'{epath}.expect',
+                hint=f'Include all required identity keys: {sorted(required)}.',
+            )
         for field, val in expected.items():
             if field not in old or old[field] != val:
-                raise ValueError(f'Expected {field} differs at line {number}')
+                raise PatchValidationError(
+                    f'Expected {field} differs at line {number}',
+                    code='expect_value_mismatch',
+                    field_path=f'{epath}.expect.{field}',
+                    hint='Reread the baseline event values before building the patch plan.',
+                )
         updates = normalized_mapping(edit.get('set', {}), 'set')
         if not updates or not set(updates) <= allowed or not set(updates) <= set(ev.fields):
-            raise ValueError(f'Unknown, empty or unapproved fields at line {number}')
+            raise PatchValidationError(
+                f'Unknown, empty or unapproved fields at line {number}',
+                code='unapproved_or_unknown_set_field',
+                field_path=f'{epath}.set',
+                hint=f'Only set non-empty fields inside allowed_fields={sorted(allowed)}.',
+            )
         new = old.copy()
         for field, val in updates.items():
             if not isinstance(val, str) or '\r' in val or '\n' in val or '\x00' in val:
-                raise ValueError(f'Values must be single-line strings at line {number}')
+                raise PatchValidationError(
+                    f'Values must be single-line strings at line {number}',
+                    code='invalid_field_value',
+                    field_path=f'{epath}.set.{field}',
+                    hint='Replace newlines with ASS \\N inside Text.',
+                )
             if field != 'Text' and ',' in val:
-                raise ValueError(f'Comma is invalid in {field} at line {number}')
+                raise PatchValidationError(
+                    f'Comma is invalid in {field} at line {number}',
+                    code='comma_in_non_text_field',
+                    field_path=f'{epath}.set.{field}',
+                    hint=f'Remove commas from non-Text field "{field}".',
+                )
             new[field] = val
         if {'Start', 'End'} & set(updates):
             if timestamp_ms(new['End']) < timestamp_ms(new['Start']):
-                raise ValueError(f'End before Start at line {number}')
+                raise PatchValidationError(
+                    f'End before Start at line {number}',
+                    code='end_before_start',
+                    field_path=f'{epath}.set',
+                    hint='Ensure End >= Start.',
+                )
         lines[number - 1] = ev.render([new[f] for f in ev.fields])
     data = doc.serialize(lines)
     result = compare(doc, Document(data, doc.encoding), list(allowed))
@@ -1193,8 +1313,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     inv = sub.add_parser('inspect'); inv.add_argument('ass'); inv.add_argument('--encoding')
-    edit = sub.add_parser('patch'); edit.add_argument('ass'); edit.add_argument('plan')
-    edit.add_argument('--output', required=True); edit.add_argument('--encoding'); edit.add_argument('--force', action='store_true')
+    edit = sub.add_parser('patch'); edit.add_argument('ass', nargs='?'); edit.add_argument('plan', nargs='?')
+    edit.add_argument('--output'); edit.add_argument('--encoding'); edit.add_argument('--force', action='store_true')
     diff = sub.add_parser('compare'); diff.add_argument('before'); diff.add_argument('after')
     diff.add_argument('--allowed-fields', nargs='+'); diff.add_argument('--encoding')
     diff.add_argument('--style-fingerprint', action='store_true', help='Compare unique styling trick tags and flag dropped user-intent tags')
@@ -1259,6 +1379,10 @@ def main(argv=None):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
             @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+            @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -1271,15 +1395,43 @@ def main(argv=None):
                 else:
                     print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+                return 0
+
+            @staticmethod
+            def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
+                err = {'code': str(code), 'message': str(message)}
+                if field_path is not None:
+                    err['field_path'] = field_path
+                if hint is not None:
+                    err['hint'] = hint
+                if schema_cmd is not None:
+                    err['schema_cmd'] = schema_cmd
+                print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
+                return int(exit_code)
+
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
+    agent_io.add_schema_arg(edit)
 
     args = p.parse_args(argv)
     try:
         if args.command == 'inspect':
             result = Document.read(args.ass, args.encoding).inventory()
         elif args.command == 'patch':
+            if getattr(args, 'schema', False):
+                return agent_io.emit_schema(_PATCH_PLAN_SCHEMA, compact=args.compact)
+            if not args.ass or not args.plan or not args.output:
+                return agent_io.emit_error(
+                    'missing_required_arguments',
+                    'patch requires <ass>, <plan>, and --output <candidate.ass>',
+                    field_path='$',
+                    hint='Pass `<ass> <plan> --output <candidate.ass>` or run with --schema.',
+                    schema_cmd='python3 scripts/ass_tools.py patch --schema',
+                )
             result = patch(args.ass, args.plan, args.output, args.encoding, args.force)
         elif args.command == 'compare':
             result = compare(
@@ -1338,9 +1490,16 @@ def main(argv=None):
         if args.command == 'series-audit' and args.fail_on_style_conflict and result.get('style_divergences_across_episodes'):
             return 2
         return 0
+    except PatchValidationError as exc:
+        return agent_io.emit_error(
+            exc.code,
+            str(exc),
+            field_path=exc.field_path,
+            hint=exc.hint,
+            schema_cmd='python3 scripts/ass_tools.py patch --schema',
+        )
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
-        print(f'ERROR: {exc}', file=sys.stderr)
-        return 2
+        return agent_io.emit_error('cli_error', str(exc))
 
 
 if __name__ == '__main__':

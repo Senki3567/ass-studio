@@ -602,11 +602,13 @@ class TestStudioPipelineAndSync(unittest.TestCase):
             self.assertTrue((lean_dst / "SKILL.md").is_file())
             self.assertTrue((lean_dst / "scripts" / "studio_pipeline.py").is_file())
             self.assertFalse((lean_dst / "tests").exists(), "Lean sync should exclude tests/")
+            self.assertFalse((lean_dst / "evals").exists(), "Lean sync should exclude evals/")
             self.assertFalse((lean_dst / "references" / "archive").exists(), "Lean sync should exclude references/archive/")
             self.assertFalse((lean_dst / "references" / "evals").exists(), "Lean sync should exclude references/evals/")
 
             subprocess.run(["bash", str(script), "--full", str(full_dst)], capture_output=True, text=True, check=True)
             self.assertTrue((full_dst / "tests" / "test_skill_hygiene.py").is_file())
+            self.assertTrue((full_dst / "evals" / "run_evals.py").is_file())
             self.assertTrue((full_dst / "references" / "archive").is_dir())
             self.assertTrue((full_dst / "references" / "evals").is_dir())
 
@@ -624,6 +626,9 @@ class TestStudioPipelineAndSync(unittest.TestCase):
             ("shape_ops.py", ["--help"]),
             ("ass_optimize.py", ["--help"]),
             ("shot_detect.py", ["--help"]),
+            ("colab_bridge.py", ["--help"]),
+            ("ass_studio_mcp.py", ["--help"]),
+            ("ass_studio_mcp.py", ["--list-tools", "--compact"]),
         ]
         with tempfile.TemporaryDirectory(prefix="standalone agent_io ") as td:
             isolated = Path(td) / "scripts"

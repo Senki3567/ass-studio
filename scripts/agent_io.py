@@ -62,6 +62,16 @@ def add_compact_arg(parser) -> None:
     )
 
 
+def add_schema_arg(parser) -> None:
+    """Attach --schema flag to an argparse ArgumentParser or subparser."""
+    parser.add_argument(
+        "--schema",
+        action="store_true",
+        default=False,
+        help="Print machine-readable JSON Schema + minimal example for this command and exit 0",
+    )
+
+
 def compact_payload(
     data: Any,
     max_items: int = 12,
@@ -139,3 +149,40 @@ def emit_json(
     )
     print(text, file=stream or sys.stdout)
     return text
+
+
+def emit_schema(
+    schema_dict: dict[str, Any],
+    *,
+    compact: bool = False,
+    stream=None,
+) -> int:
+    """Print JSON Schema payload for self-describing CLI discovery and return exit code 0."""
+    emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+    return 0
+
+
+def emit_error(
+    code: str,
+    message: str,
+    *,
+    field_path: str | None = None,
+    hint: str | None = None,
+    schema_cmd: str | None = None,
+    exit_code: int = 2,
+    stream=None,
+) -> int:
+    """Emit structured self-healing 1-line JSON error on stderr and return exit_code."""
+    err: dict[str, Any] = {
+        "code": str(code),
+        "message": str(message),
+    }
+    if field_path is not None:
+        err["field_path"] = field_path
+    if hint is not None:
+        err["hint"] = hint
+    if schema_cmd is not None:
+        err["schema_cmd"] = schema_cmd
+    payload = {"ok": False, "error": err}
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
+    return int(exit_code)
