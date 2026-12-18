@@ -179,16 +179,145 @@ def render_times(manifest, ass_offset_ms=0):
     return {'frames':frames,'unique_ass_times_ms':list(dict.fromkeys(row['ass_render_time_ms'] for row in frames))}
 
 
+def _parse_motion_trail_points(trail_path):
+    """Load [(x, y), ...] motion trail points from track JSON or ASS \\pos lines."""
+    p = Path(trail_path).resolve()
+    raw = p.read_text(encoding='utf-8', errors='replace')
+    pts = []
+    if p.suffix.casefold() == '.json':
+        data = json.loads(raw)
+        roi_center = None
+        if isinstance(data, dict):
+            roi = data.get('roi_used') or data.get('roi')
+            if isinstance(roi, (list, tuple)) and len(roi) == 4:
+                roi_center = (float(roi[0]) + float(roi[2]) * 0.5, float(roi[1]) + float(roi[3]) * 0.5)
+            rows = data.get('frames') or data.get('points') or data.get('track') or []
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
+        for item in rows:
+            if isinstance(item, dict):
+                if 'x' in item and 'y' in item:
+                    pts.append((float(item['x']), float(item['y'])))
+                elif 'pos' in item and isinstance(item['pos'], (list, tuple)) and len(item['pos']) >= 2:
+                    pts.append((float(item['pos'][0]), float(item['pos'][1])))
+                elif 'center' in item and isinstance(item['center'], (list, tuple)) and len(item['center']) >= 2:
+                    pts.append((float(item['center'][0]), float(item['center'][1])))
+                elif 'matrix_reference_to_frame' in item and item['matrix_reference_to_frame'] is not None:
+                    m = item['matrix_reference_to_frame']
+                    cx, cy = roi_center if roi_center is not None else (0.0, 0.0)
+                    w_h = m[2][0] * cx + m[2][1] * cy + m[2][2]
+                    if abs(w_h) > 1e-9:
+                        px = (m[0][0] * cx + m[0][1] * cy + m[0][2]) / w_h
+                        py = (m[1][0] * cx + m[1][1] * cy + m[1][2]) / w_h
+                        pts.append((float(px), float(py)))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                pts.append((float(item[0]), float(item[1])))
+    else:
+        for m in re.finditer(r'\\pos\(\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*\)', raw):
+            pts.append((float(m.group(1)), float(m.group(2))))
+    return pts
+
+
+def _draw_ruler_grid_on_image(rgb_img, step_px=100, crop_origin=(0, 0), scale=(1.0, 1.0),
+                              overlay_bboxes=None, grid_alpha=0.35):
+    """Return a copy of rgb_img with subtle Axis-Grid ruler ticks, gridlines, and bbox guides."""
+    Image, ImageDraw, ImageFont = imaging()
+    step_px = max(16, int(step_px))
+    base = rgb_img.convert('RGBA')
+    w, h = base.size
+    overlay = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+    ox, oy = crop_origin
+    sx, sy = scale
+    a_line = max(16, min(255, int(round(255 * float(grid_alpha)))))
+    a_lbl = max(90, min(255, int(round(255 * min(1.0, float(grid_alpha) + 0.45)))))
+    grid_col = (0, 235, 185, a_line)
+    lbl_col = (240, 255, 250, a_lbl)
+
+    x_start = int(math.ceil(ox / step_px) * step_px)
+    x_end = int(math.floor((ox + w / sx) / step_px) * step_px)
+    for nx in range(x_start, x_end + 1, step_px):
+        tx = int(round((nx - ox) * sx))
+        if 0 <= tx < w:
+            od.line((tx, 0, tx, h - 1), fill=grid_col, width=1)
+            od.text((min(w - 28, tx + 2), 2), str(nx), fill=lbl_col, font=font)
+
+    y_start = int(math.ceil(oy / step_px) * step_px)
+    y_end = int(math.floor((oy + h / sy) / step_px) * step_px)
+    for ny in range(y_start, y_end + 1, step_px):
+        ty = int(round((ny - oy) * sy))
+        if 0 <= ty < h:
+            od.line((0, ty, w - 1, ty), fill=grid_col, width=1)
+            od.text((2, min(h - 12, ty + 2)), str(ny), fill=lbl_col, font=font)
+
+    for idx, box in enumerate(overlay_bboxes or ()):
+        bx0, by0, bx1, by1 = box
+        rx0 = (bx0 - ox) * sx
+        ry0 = (by0 - oy) * sy
+        rx1 = (bx1 - ox) * sx
+        ry1 = (by1 - oy) * sy
+        od.rectangle((rx0, ry0, rx1, ry1), outline=(255, 196, 0, 210), width=2)
+        # Baseline guide along bottom of bbox
+        od.line((0, ry1, w - 1, ry1), fill=(255, 120, 80, 140), width=1)
+        od.text((max(2, rx0 + 3), max(2, ry0 + 2)), f'B{idx} ({bx0},{by0},{bx1-bx0}x{by1-by0})',
+                fill=(255, 230, 120, 230), font=font)
+
+    return Image.alpha_composite(base, overlay).convert('RGB')
+
+
+def _draw_motion_trail_on_image(rgb_img, trail_pts, crop_origin=(0, 0), scale=(1.0, 1.0)):
+    """Overlay time-colored motion trajectory polyline + arrowheads (Motion-as-Prompt)."""
+    Image, ImageDraw, _ = imaging()
+    if len(trail_pts) < 2:
+        return rgb_img
+    out = rgb_img.convert('RGBA')
+    ov = Image.new('RGBA', out.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    ox, oy = crop_origin
+    sx, sy = scale
+    mapped = [((x - ox) * sx, (y - oy) * sy) for x, y in trail_pts]
+    n = len(mapped) - 1
+    for i in range(n):
+        t = i / max(1, n - 1)
+        r = int(round(40 + 215 * t))
+        g = int(round(230 - 150 * t))
+        b = int(round(190 - 150 * t))
+        p0, p1 = mapped[i], mapped[i + 1]
+        od.line((p0[0], p0[1], p1[0], p1[1]), fill=(r, g, b, 215), width=2)
+    # Draw arrowhead at end of trajectory
+    p_prev, p_last = mapped[-2], mapped[-1]
+    dx, dy = p_last[0] - p_prev[0], p_last[1] - p_prev[1]
+    mag = math.hypot(dx, dy)
+    if mag > 1e-3:
+        ux, uy = dx / mag, dy / mag
+        head_len = min(14.0, max(6.0, mag * 0.6))
+        px, py = -uy, ux
+        a1 = (p_last[0] - ux * head_len + px * head_len * 0.45, p_last[1] - uy * head_len + py * head_len * 0.45)
+        a2 = (p_last[0] - ux * head_len - px * head_len * 0.45, p_last[1] - uy * head_len - py * head_len * 0.45)
+        od.polygon([p_last, a1, a2], fill=(255, 80, 60, 235))
+    return Image.alpha_composite(out, ov).convert('RGB')
+
+
 def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=None,
-               ass_offset_ms=0, points_csv=None, force=False):
+               ass_offset_ms=0, points_csv=None, force=False, ruler_grid=None, motion_trail=None):
     Image, ImageDraw, ImageFont = imaging()
     if not 1 <= columns <= 12 or not 32 <= width <= 4096:
         raise ValueError('Choose 1..12 columns and a cell width of 32..4096 pixels')
+    if ruler_grid is not None and int(ruler_grid) < 16:
+        raise ValueError('--ruler-grid step must be >= 16 pixels')
     source, folder = Path(manifest).resolve(), Path(output).resolve()
     records = json.loads(source.read_text(encoding='utf-8'))['frames']
     if not records:
         raise ValueError('Frame manifest is empty')
     overlays, input_paths = {}, [source]
+    trail_pts = []
+    if motion_trail:
+        trail_path = Path(motion_trail).resolve()
+        input_paths.append(trail_path)
+        trail_pts = _parse_motion_trail_points(trail_path)
     if render_report:
         render_path = Path(render_report).resolve()
         input_paths.append(render_path)
@@ -238,7 +367,10 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
     if len({row['frame'] for row in prepared}) != len(prepared):
         raise ValueError('Duplicate frame indices in manifest')
     crop = checked_roi(roi, native_size)
+    want_scaffold = (ruler_grid is not None) or bool(trail_pts)
     outputs = [folder/'sheet.png', folder/'evidence.json']
+    if want_scaffold:
+        outputs.append(folder/'sheet_scaffold.png')
     outputs += [folder/f"composite_{i:04d}_{row['frame']:06d}.png" for i,row in enumerate(prepared) if row['overlay']]
     preflight(outputs, input_paths, force)
     crop_width, crop_height = crop[2]-crop[0], crop[3]-crop[1]
@@ -251,12 +383,17 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
         raise ValueError('Evidence sheet too large; use a tighter ROI or fewer frames per sheet')
     sheet = Image.new('RGB', (columns*tile_width, rows*tile_height), '#171b22')
     draw = ImageDraw.Draw(sheet)
+    scaffold_sheet = Image.new('RGB', (columns*tile_width, rows*tile_height), '#171b22') if want_scaffold else None
+    scaffold_draw = ImageDraw.Draw(scaffold_sheet) if scaffold_sheet is not None else None
     font = ImageFont.load_default()
     mapping = []
     folder.mkdir(parents=True, exist_ok=True)
     for i, row in enumerate(prepared):
         left, top = i % columns * tile_width, i // columns * tile_height
-        draw.text((left+4, top+4), f"f{row['frame']} | PTS {row['stamp']} ms | ASS {row['ass_stamp']} ms", fill='white', font=font)
+        hdr_txt = f"f{row['frame']} | PTS {row['stamp']} ms | ASS {row['ass_stamp']} ms"
+        draw.text((left+4, top+4), hdr_txt, fill='white', font=font)
+        if scaffold_draw is not None:
+            scaffold_draw.text((left+4, top+4), hdr_txt, fill='white', font=font)
         with Image.open(row['raw']) as image:
             raw = image.convert('RGBA')
         views = [('raw', raw)]
@@ -271,6 +408,15 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
         for panel, (label, image) in enumerate(views):
             y = top+28+panel*(height+20)
             thumb = image.crop(crop).resize((width, height), getattr(Image, 'Resampling', Image).LANCZOS).convert('RGB')
+            sx, sy = width / crop_width, height / crop_height
+            if scaffold_sheet is not None:
+                sc_thumb = thumb.copy()
+                if ruler_grid is not None:
+                    sc_thumb = _draw_ruler_grid_on_image(sc_thumb, step_px=ruler_grid, crop_origin=(crop[0], crop[1]), scale=(sx, sy))
+                if trail_pts and (panel == len(views) - 1) and i == 0:
+                    sc_thumb = _draw_motion_trail_on_image(sc_thumb, trail_pts, crop_origin=(crop[0], crop[1]), scale=(sx, sy))
+                scaffold_sheet.paste(sc_thumb, (left, y))
+                scaffold_draw.text((left+4, y+height+2), label, fill='white', font=font)
             marker = ImageDraw.Draw(thumb)
             for name, x, py in landmarks.get(row['frame'], []):
                 if not (crop[0] <= x < crop[2] and crop[1] <= py < crop[3]): continue
@@ -287,10 +433,18 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
                             'native_crop_box':list(crop),'scale_native_to_sheet':[width/crop_width,height/crop_height],
                             'raw_file':str(row['raw']),'overlay_file':str(row['overlay']) if row['overlay'] else None})
     sheet.save(folder/'sheet.png')
+    scaffold_path = None
+    if scaffold_sheet is not None:
+        scaffold_path = folder/'sheet_scaffold.png'
+        scaffold_sheet.save(scaffold_path)
     report = {'schema':'ass-studio.evidence.v1','manifest':str(source),
               'manifest_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),
               'native_size':list(native_size),'ass_offset_ms':ass_offset_ms,
-              'sheet':str(folder/'sheet.png'),'panels':mapping,
+              'ruler_grid_px':int(ruler_grid) if ruler_grid is not None else None,
+              'motion_trail_points':len(trail_pts),
+              'sheet':str(folder/'sheet.png'),
+              'scaffold_sheet':str(scaffold_path) if scaffold_path is not None else None,
+              'panels':mapping,
               'coordinate_convention':'zero-based pixel centers; panel boxes are pixel-edge bounds',
               'coordinate_inverse':'native_x = crop_left + (sheet_x - panel_left + 0.5) / scale_x - 0.5; same for y',
               'limits':'PNG-space alpha composite. Not a proof of player YCbCr pipeline or visual accuracy. Thumbnail coordinates require the saved crop/scale mapping.'}
@@ -425,24 +579,240 @@ def _save_native_crop_panel(img_a, img_b, left_rgba, right_rgba, heat_u8, crop, 
     }
 
 
-def compare_images(before, after, output, roi=None, force=False, hf_grain=False, native_crop=None):
+def _srgb_to_linear_scalar(c):
+    c = max(0.0, min(1.0, float(c)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def rgb_to_oklab(r, g, b):
+    """Convert 8-bit sRGB (0..255) to Björn Ottosson OKLab (L, a, b) — Public Domain."""
+    rl = _srgb_to_linear_scalar(r / 255.0)
+    gl = _srgb_to_linear_scalar(g / 255.0)
+    bl = _srgb_to_linear_scalar(b / 255.0)
+    l = 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl
+    m = 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl
+    s = 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl
+    l_ = math.copysign(abs(l) ** (1.0 / 3.0), l)
+    m_ = math.copysign(abs(m) ** (1.0 / 3.0), m)
+    s_ = math.copysign(abs(s) ** (1.0 / 3.0), s)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    A = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    B = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return (L, A, B)
+
+
+def wcag_contrast_ratio(rgb1, rgb2):
+    """WCAG 2.2 relative luminance contrast ratio (1.0..21.0)."""
+    def rel_lum(rgb):
+        r, g, b = (_srgb_to_linear_scalar(c / 255.0) for c in rgb)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    l1, l2 = rel_lum(rgb1), rel_lum(rgb2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def oklab_pair_metrics(fg_rgb, bg_rgb):
+    """Return OKLab delta_L, delta_E, and WCAG 2.2 contrast ratio for two 8-bit RGB triples."""
+    L1, a1, b1 = rgb_to_oklab(*fg_rgb)
+    L2, a2, b2 = rgb_to_oklab(*bg_rgb)
+    dL = abs(L1 - L2)
+    dE = math.sqrt((L1 - L2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2)
+    return {
+        'delta_L': round(dL, 4),
+        'delta_E_ok': round(dE, 4),
+        'wcag_ratio': round(wcag_contrast_ratio(fg_rgb, bg_rgb), 3),
+        'fg_oklab': [round(L1, 4), round(a1, 4), round(b1, 4)],
+        'bg_oklab': [round(L2, 4), round(a2, 4), round(b2, 4)],
+    }
+
+
+def readability_check(overlay_png, background_png, roi=None, min_delta_l=0.35, ring_px=6):
+    """Two-layer perceptual OKLab readability check (core vs border, and outer sign vs background ring)."""
+    Image, _, _ = imaging()
+    np = _numpy()
+    ov_path = Path(overlay_png).resolve()
+    bg_path = Path(background_png).resolve()
+    with Image.open(ov_path) as ov_im, Image.open(bg_path) as bg_im:
+        if ov_im.size != bg_im.size:
+            raise ValueError('Overlay and background dimensions differ')
+        w, h = ov_im.size
+        ov = np.asarray(ov_im.convert('RGBA'), dtype=np.float32)
+        bg = np.asarray(bg_im.convert('RGB'), dtype=np.float32)
+
+    alpha = ov[:, :, 3] / 255.0
+    if roi is not None:
+        left, top, right, bottom = checked_roi(parse_roi_spec(roi), (w, h))
+    else:
+        ys, xs = np.nonzero(alpha > 0.05)
+        if ys.size == 0:
+            return {
+                'schema': 'ass-studio.readability.v1',
+                'overlay': str(ov_path),
+                'background': str(bg_path),
+                'visible_pixels': 0,
+                'passed': False,
+                'warnings': ['Overlay contains no visible pixels (alpha > 0.05).'],
+            }
+        pad = max(8, int(ring_px) + 4)
+        left = max(0, int(xs.min()) - pad)
+        top = max(0, int(ys.min()) - pad)
+        right = min(w, int(xs.max()) + 1 + pad)
+        bottom = min(h, int(ys.max()) + 1 + pad)
+
+    sub_ov = ov[top:bottom, left:right]
+    sub_bg = bg[top:bottom, left:right]
+    sub_a = sub_ov[:, :, 3] / 255.0
+    fg_mask = sub_a >= 0.50
+    if not fg_mask.any():
+        fg_mask = sub_a > 0.05
+    if not fg_mask.any():
+        return {
+            'schema': 'ass-studio.readability.v1',
+            'overlay': str(ov_path),
+            'background': str(bg_path),
+            'roi_box': [left, top, right, bottom],
+            'visible_pixels': 0,
+            'passed': False,
+            'warnings': ['No visible foreground pixels inside ROI.'],
+        }
+
+    # Build adjacent background ring around foreground without requiring OpenCV.
+    def _dilate_box(mask, radius):
+        out = mask.copy()
+        rh, rw = mask.shape
+        for dy in range(-radius, radius + 1):
+            y0_src = max(0, -dy)
+            y1_src = min(rh, rh - dy)
+            y0_dst = max(0, dy)
+            y1_dst = min(rh, rh + dy)
+            if y0_src < y1_src and y0_dst < y1_dst:
+                shifted = np.zeros_like(mask)
+                shifted[y0_dst:y1_dst, :] = mask[y0_src:y1_src, :]
+                out |= shifted
+        out2 = out.copy()
+        for dx in range(-radius, radius + 1):
+            x0_src = max(0, -dx)
+            x1_src = min(rw, rw - dx)
+            x0_dst = max(0, dx)
+            x1_dst = min(rw, rw + dx)
+            if x0_src < x1_src and x0_dst < x1_dst:
+                shifted = np.zeros_like(out)
+                shifted[:, x0_dst:x1_dst] = out[:, x0_src:x1_src]
+                out2 |= shifted
+        return out2
+
+    def _erode_box(mask, radius):
+        return ~_dilate_box(~mask, radius)
+
+    r_px = max(2, min(16, int(ring_px)))
+    dilated = _dilate_box(fg_mask, r_px)
+    bg_ring = dilated & (~fg_mask)
+    if not bg_ring.any():
+        bg_ring = ~fg_mask
+
+    core_mask = _erode_box(fg_mask, 2)
+    border_mask = fg_mask & (~core_mask)
+
+    fg_rgb_all = sub_ov[:, :, :3][fg_mask]
+    bg_rgb_ring = sub_bg[bg_ring] if bg_ring.any() else sub_bg.reshape(-1, 3)
+
+    fg_med = tuple(float(np.median(fg_rgb_all[:, c])) for c in range(3))
+    bg_med = tuple(float(np.median(bg_rgb_ring[:, c])) for c in range(3))
+    bg_p10 = tuple(float(np.percentile(bg_rgb_ring[:, c], 10)) for c in range(3))
+    bg_p90 = tuple(float(np.percentile(bg_rgb_ring[:, c], 90)) for c in range(3))
+
+    outer_med = oklab_pair_metrics(fg_med, bg_med)
+    outer_dark = oklab_pair_metrics(fg_med, bg_p10)
+    outer_bright = oklab_pair_metrics(fg_med, bg_p90)
+    worst_bg_dL = min(outer_med['delta_L'], outer_dark['delta_L'], outer_bright['delta_L'])
+
+    core_vs_border = None
+    if core_mask.any() and border_mask.any():
+        core_med = tuple(float(np.median(sub_ov[:, :, :3][core_mask][:, c])) for c in range(3))
+        bord_med = tuple(float(np.median(sub_ov[:, :, :3][border_mask][:, c])) for c in range(3))
+        core_vs_border = oklab_pair_metrics(core_med, bord_med)
+        border_vs_bg = oklab_pair_metrics(bord_med, bg_med)
+    else:
+        border_vs_bg = outer_med
+
+    effective_dL = max(
+        outer_med['delta_L'],
+        min(core_vs_border['delta_L'], border_vs_bg['delta_L']) if core_vs_border else 0.0,
+    )
+    warnings = []
+    if effective_dL < float(min_delta_l):
+        warnings.append(
+            f'Low perceptual contrast: effective OKLab delta_L={effective_dL:.3f} < {float(min_delta_l):.3f}.'
+        )
+    if worst_bg_dL < float(min_delta_l) * 0.7:
+        warnings.append(
+            f'Busy background risk: worst-case ring OKLab delta_L={worst_bg_dL:.3f} (check border/glow separation).'
+        )
+
+    return {
+        'schema': 'ass-studio.readability.v1',
+        'overlay': str(ov_path),
+        'background': str(bg_path),
+        'roi_box': [left, top, right, bottom],
+        'visible_pixels': int(fg_mask.sum()),
+        'ring_pixels': int(bg_ring.sum()),
+        'min_delta_l_threshold': float(min_delta_l),
+        'effective_delta_l': round(float(effective_dL), 4),
+        'worst_ring_delta_l': round(float(worst_bg_dL), 4),
+        'sign_vs_bg_median': outer_med,
+        'core_vs_border': core_vs_border,
+        'border_vs_bg_median': border_vs_bg,
+        'passed': bool(effective_dL >= float(min_delta_l)),
+        'warnings': warnings,
+    }
+
+
+def _auto_detect_roi(img_a, img_b, pad=24):
+    """ViCrop-style auto ROI detection from nonzero alpha or inter-image difference."""
+    np = _numpy()
+    w, h = img_a.size
+    a = np.asarray(img_a.convert('RGBA'), dtype=np.float32) / 255.0
+    b = np.asarray(img_b.convert('RGBA'), dtype=np.float32) / 255.0
+    pa = a[:, :, :3] * a[:, :, 3:4]
+    pb = b[:, :, :3] * b[:, :, 3:4]
+    diff_mask = np.abs(pa - pb).max(axis=2) > (0.5 / 255.0)
+    alpha_mask = (a[:, :, 3] > 0.02) | (b[:, :, 3] > 0.02)
+    mask = diff_mask if diff_mask.any() else (alpha_mask if alpha_mask.any() and not alpha_mask.all() else None)
+    if mask is None or not mask.any():
+        return (0, 0, w, h)
+    ys, xs = np.nonzero(mask)
+    left = max(0, int(xs.min()) - pad)
+    top = max(0, int(ys.min()) - pad)
+    right = min(w, int(xs.max()) + 1 + pad)
+    bottom = min(h, int(ys.max()) + 1 + pad)
+    return (left, top, right, bottom)
+
+
+def compare_images(before, after, output, roi=None, force=False, hf_grain=False, native_crop=None,
+                   auto_roi=False, ruler_grid=None, overlay_bboxes=None):
     Image, _, _ = imaging()
     np = _numpy()
     source_a, source_b, folder = Path(before).resolve(), Path(after).resolve(), Path(output).resolve()
     native_crop_path = Path(native_crop).resolve() if native_crop else None
+    parsed_bboxes = [parse_roi_spec(b) for b in (overlay_bboxes or ())]
+    want_scaffold = (ruler_grid is not None) or bool(parsed_bboxes)
     outputs = [folder/'difference.png', folder/'blend.png', folder/'compare.json']
     if native_crop_path is not None:
         outputs.append(native_crop_path)
+    if want_scaffold:
+        outputs.append(folder/'scaffold.png')
     preflight(outputs, [source_a, source_b], force)
     roi_box = parse_roi_spec(roi)
     with Image.open(source_a) as a, Image.open(source_b) as b:
         if a.size != b.size:
             raise ValueError('Image dimensions differ; no implicit resizing is allowed')
+        if roi_box is None and auto_roi:
+            roi_box = _auto_detect_roi(a, b, pad=24)
         crop = checked_roi(roi_box, a.size)
         left, right = a.convert('RGBA').crop(crop), b.convert('RGBA').crop(crop)
         grain_report = _compute_hf_grain(a, b, crop, sigma=1.5) if hf_grain else None
-        full_a = a.copy() if native_crop_path is not None else None
-        full_b = b.copy() if native_crop_path is not None else None
+        full_a = a.copy() if (native_crop_path is not None or want_scaffold) else None
+        full_b = b.copy() if (native_crop_path is not None or want_scaffold) else None
     def premultiplied(image):
         data=np.asarray(image,dtype=float)/255
         data[:,:,:3]*=data[:,:,3:4]
@@ -455,7 +825,8 @@ def compare_images(before, after, output, roi=None, force=False, hf_grain=False,
     Image.fromarray(heat).save(folder/'difference.png')
     Image.blend(left,right,.5).save(folder/'blend.png')
     report={'schema':'ass-studio.compare.v1','before':str(source_a),'after':str(source_b),
-            'native_crop_box':list(crop),'changed_pixels':int(changed.sum()),'roi_pixels':int(changed.size),
+            'native_crop_box':list(crop),'auto_roi_used':bool(auto_roi and roi is None),
+            'changed_pixels':int(changed.sum()),'roi_pixels':int(changed.size),
             'max_premultiplied_rgba_error_255':float(delta.max()*255),
             'rmse_premultiplied_rgba_255':float(np.sqrt((delta**2).mean())*255),
             'limits':'Premultiplied RGBA difference, ignoring invisible RGB. Heatmap is amplified 8x; metrics measure this ROI only, not semantic correctness.'}
@@ -463,6 +834,19 @@ def compare_images(before, after, output, roi=None, force=False, hf_grain=False,
         report['hf_grain'] = grain_report
     if native_crop_path is not None:
         report['native_crop'] = _save_native_crop_panel(full_a, full_b, left, right, heat, crop, native_crop_path)
+    if want_scaffold:
+        scaf_step = int(ruler_grid) if ruler_grid is not None else 100
+        scaf_img = _draw_ruler_grid_on_image(
+            right.convert('RGB'), step_px=scaf_step, crop_origin=(crop[0], crop[1]),
+            scale=(1.0, 1.0), overlay_bboxes=parsed_bboxes,
+        )
+        scaf_path = folder / 'scaffold.png'
+        scaf_img.save(scaf_path)
+        report['scaffold'] = {
+            'path': str(scaf_path),
+            'ruler_grid_px': scaf_step,
+            'overlay_bboxes': [list(b) for b in parsed_bboxes],
+        }
     (folder/'compare.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     return report
 
@@ -825,7 +1209,7 @@ def _save_audit_strip(pairs, out_path):
 
 
 def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_out=None,
-                 matrix='auto', force=False):
+                 matrix='auto', force=False, tonemap='off', tonemap_npl=100):
     ass_path = Path(ass_file).resolve()
     video_path = Path(video).resolve()
     out_path = Path(out).resolve()
@@ -840,6 +1224,8 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         raise ValueError(f'Font directory does not exist: {font_dir}')
     if matrix not in ('bt709', 'bt601', 'auto'):
         raise ValueError('--matrix must be bt709, bt601, or auto')
+    if tonemap not in ('off', 'auto'):
+        raise ValueError('--tonemap must be off or auto')
 
     frames_to_audit = None
     if audit_frames is not None:
@@ -856,6 +1242,7 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
     video_frames = _sibling('video_frames')
     warnings = []
     audit_records = []
+    tonemap_vf = None
     tmp_dir = tempfile.TemporaryDirectory(prefix='ass_preview_')
     try:
         tmp = Path(tmp_dir.name)
@@ -911,8 +1298,9 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
 
         if in_range == 'full':
             warnings.append('Source video probes as full-range (pc); converting to limited TV range for BT.709 preview.')
-        if str(ct or '').lower() in ('smpte2084', 'arib-std-b67') or str(cp or '').lower() == 'bt2020':
-            warnings.append(f'Source video appears HDR ({cp}/{ct}); preview-burn renders SDR BT.709 without tone-mapping.')
+        color_info = video_frames.probe_color_info(meta)
+        tonemap_vf, tm_warnings = video_frames.build_hdr_tonemap_vf(color_info, tonemap=tonemap, npl=tonemap_npl)
+        warnings.extend(tm_warnings)
         if pix_fmt == 'pal8':
             warnings.append('Source pixel format is pal8; converting through rgb24 before BT.709 scaling.')
 
@@ -939,7 +1327,10 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         if abs(rotation) in (90, 270):
             warnings.append(f'Source stream carries rotation={rotation}; FFmpeg autorotate applies before ASS burn-in.')
 
-        if pix_fmt == 'pal8':
+        if tonemap_vf:
+            # HDR tone-map chain already terminates in format=rgb24 before ass=sub.ass.
+            to_rgb = tonemap_vf
+        elif pix_fmt == 'pal8':
             to_rgb = 'format=rgb24'
         else:
             to_rgb = f'scale=in_color_matrix={in_matrix}:in_range={in_range}:out_color_matrix=bt709:out_range=full,format=rgb24'
@@ -986,7 +1377,7 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
             os.symlink(out_path, burned_link)
             raw_dir = tmp / 'audit_raw'
             burn_dir = tmp / 'audit_burn'
-            raw_rep = video_frames.extract(vid_link, frames_to_audit, raw_dir, force=True)
+            raw_rep = video_frames.extract(vid_link, frames_to_audit, raw_dir, force=True, tonemap=tonemap, tonemap_npl=tonemap_npl)
             burn_rep = video_frames.extract(burned_link, frames_to_audit, burn_dir, force=True)
             pairs = [
                 (r['frame_index_0based'], Path(r['file']), Path(b['file']))
@@ -1015,6 +1406,8 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         'out': str(out_path),
         'font_dir': str(font_dir_path) if font_dir_path is not None else None,
         'requested_matrix': matrix,
+        'tonemap_requested': tonemap,
+        'tonemap_applied': bool(tonemap_vf),
         'detected_color': {
             'color_space': cs,
             'color_primaries': cp,
@@ -1069,13 +1462,25 @@ def main(argv=None):
     sheet.add_argument('--ass-offset-ms',type=int,default=0)
     sheet.add_argument('--columns',type=int,default=3);sheet.add_argument('--width',type=int,default=480)
     sheet.add_argument('--roi',type=int,nargs=4,metavar=('LEFT','TOP','RIGHT','BOTTOM'))
+    sheet.add_argument('--ruler-grid',type=int,nargs='?',const=100,default=None,help='Save companion sheet_scaffold.png with translucent Axis-Grid coordinate ruler (step in native px, default 100)')
+    sheet.add_argument('--motion-trail',default=None,help='Overlay Motion-as-Prompt trajectory on sheet_scaffold.png from track JSON or ASS file')
     sheet.add_argument('--output',required=True);sheet.add_argument('--force',action='store_true')
 
     compare=commands.add_parser('compare');compare.add_argument('before');compare.add_argument('after')
     compare.add_argument('--roi',type=str,metavar='X,Y,W,H',help='ROI as x,y,w,h (or legacy 4 ints LEFT TOP RIGHT BOTTOM)')
+    compare.add_argument('--auto-roi',action='store_true',help='ViCrop-style auto ROI detection around nonzero diff/alpha (+24px pad)')
+    compare.add_argument('--ruler-grid',type=int,nargs='?',const=100,default=None,help='Save companion scaffold.png with coordinate ruler grid (step px, default 100)')
+    compare.add_argument('--overlay-bbox',action='append',default=[],metavar='X,Y,W,H',help='Overlay labeled bbox & baseline guide on scaffold.png')
     compare.add_argument('--output',required=True);compare.add_argument('--force',action='store_true')
     compare.add_argument('--hf-grain',action='store_true',help='Compute HF grain (im - GaussianBlur sigma=1.5) std in ROI vs dilated background ring')
     compare.add_argument('--native-crop',metavar='OUT_PNG',help='Save 1:1 native-res crop panel alongside overview comparison')
+
+    readab=commands.add_parser('readability-check',help='Two-layer OKLab delta-L & WCAG perceptual readability check')
+    readab.add_argument('overlay',help='Rendered subtitle RGBA PNG')
+    readab.add_argument('background',help='Video background RGB PNG')
+    readab.add_argument('--roi',type=str,default=None,metavar='X,Y,W,H')
+    readab.add_argument('--min-delta-l',type=float,default=0.35)
+    readab.add_argument('--ring-px',type=int,default=6)
 
     seam=commands.add_parser('seam-check')
     seam.add_argument('ass')
@@ -1107,32 +1512,73 @@ def main(argv=None):
     burn.add_argument('--audit-frames',default=None,help='Comma-separated 0-based frame indices to audit')
     burn.add_argument('--crop-out',default=None,metavar='OUT_PNG')
     burn.add_argument('--matrix',choices=('bt709','bt601','auto'),default='auto')
+    burn.add_argument('--tonemap',choices=('off','auto'),default='off',help='HDR->BT.709 Hable tone-mapping before ASS burn')
+    burn.add_argument('--tonemap-npl',type=int,default=100)
     burn.add_argument('--force',action='store_true')
+
+    scripts_dir=str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0,scripts_dir)
+    try:
+        import agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+
+            @staticmethod
+            def is_compact(flag=False):
+                import os as _os
+                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+        agent_io = _AgentIOFallback
+    for _sp in commands.choices.values():
+        agent_io.add_compact_arg(_sp)
 
     args=parser.parse_args(norm_argv)
     try:
         if args.command=='times':
-            print(json.dumps(render_times(args.manifest,args.ass_offset_ms)))
+            agent_io.emit_json(render_times(args.manifest,args.ass_offset_ms),compact=args.compact)
         elif args.command=='sheet':
             report=make_sheet(args.manifest,args.output,args.roi,args.columns,args.width,
-                              args.render_report,args.ass_offset_ms,args.points_csv,args.force)
-            print(json.dumps({'sheet':report['sheet'],'panels':len(report['panels'])}))
+                              args.render_report,args.ass_offset_ms,args.points_csv,args.force,
+                              ruler_grid=args.ruler_grid,motion_trail=args.motion_trail)
+            summary={'sheet':report['sheet'],'panels':len(report['panels'])}
+            if report.get('scaffold_sheet'):
+                summary['scaffold_sheet']=report['scaffold_sheet']
+            agent_io.emit_json(summary,compact=args.compact)
         elif args.command=='compare':
-            print(json.dumps(compare_images(args.before,args.after,args.output,args.roi,args.force,
-                                            hf_grain=args.hf_grain,native_crop=args.native_crop)))
+            agent_io.emit_json(compare_images(args.before,args.after,args.output,args.roi,args.force,
+                                              hf_grain=args.hf_grain,native_crop=args.native_crop,
+                                              auto_roi=args.auto_roi,ruler_grid=args.ruler_grid,
+                                              overlay_bboxes=args.overlay_bbox),compact=args.compact)
+        elif args.command=='readability-check':
+            report=readability_check(args.overlay,args.background,args.roi,args.min_delta_l,args.ring_px)
+            agent_io.emit_json(report,compact=args.compact)
+            return 0 if report['passed'] else 3
         elif args.command=='seam-check':
             report=seam_check(args.ass,args.boundaries_ms,args.window_ms,args.size,args.font_dir,
                               args.roi,args.max_mae,args.report,args.force)
-            print(json.dumps(report))
+            agent_io.emit_json(report,compact=args.compact,report_path=args.report)
             return 0 if report['passed'] else 3
         elif args.command=='blur-calib':
             report=blur_calib(args.blurs,args.playres,args.size,args.scaled_border,args.bar_width,
                               args.target_sigma,args.storage_size,args.report,args.force)
-            print(json.dumps(report))
+            agent_io.emit_json(report,compact=args.compact,report_path=args.report)
         else:
             report=preview_burn(args.ass,args.video,args.out,args.font_dir,args.audit_frames,
-                                args.crop_out,args.matrix,args.force)
-            print(json.dumps(report))
+                                args.crop_out,args.matrix,args.force,
+                                tonemap=args.tonemap,tonemap_npl=args.tonemap_npl)
+            agent_io.emit_json(report,compact=args.compact)
         return 0
     except (ValueError,OSError,KeyError,TypeError,InvalidOperation,subprocess.CalledProcessError) as exc:
         print(f'ERROR: {exc}',file=sys.stderr);return 2

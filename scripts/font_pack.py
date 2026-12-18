@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Local font packaging for ass-studio: ASS-aware Vietnamese font subsetting & ASS2TTF shape compiler.
+
+- subset_fonts_for_ass: Scans ASS styles and inline \\fn/\\r/\\p runs, collects exact used
+  Unicode codepoints (preserving NFC & NFD Vietnamese combining marks + OpenType GPOS/GSUB/mark),
+  and subsets matching fonts via fontTools.subset (zero new mandatory dependencies).
+- compile_ass_shapes_to_ttf: Compiles reusable ASS \\p1 vector drawings into a compact
+  TrueType (.ttf) font (PhosCity ASS2TTF optimization) so libass rasterizes them via native
+  glyph caching instead of reparsing thousands of drawing commands per frame.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import json
+import math
+from pathlib import Path
+import re
+import sys
+import unicodedata
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from ass_tools import Document
+
+_BLOCK_RE = re.compile(r'\{([^}]*)\}')
+_FN_RE = re.compile(r'\\fn([^\\}]*)')
+_RESET_RE = re.compile(r'\\r([^\\}]*)')
+_P_RE = re.compile(r'\\p(\d+)')
+_DRAW_TOK_RE = re.compile(r'[mnlbspc]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
+
+
+def collect_ass_font_chars(doc):
+    """Return {font_family: set_of_chars} actually rendered in Dialogue events of doc."""
+    style_fonts = {}
+    for sname, sdict in doc.styles.items():
+        fn = (sdict.get('Fontname') or '').strip()
+        if fn:
+            style_fonts[sname.strip()] = fn
+
+    chars_by_font = defaultdict(set)
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        row = ev.data()
+        base_style = (row.get('Style') or '').strip()
+        base_font = style_fonts.get(base_style, '')
+        cur_font = base_font
+        drawing_mode = 0
+        text = row.get('Text', '')
+
+        pos = 0
+        for m in _BLOCK_RE.finditer(text):
+            plain = text[pos:m.start()]
+            if plain and drawing_mode == 0 and cur_font:
+                cleaned = re.sub(r'\\[Nn]', '', plain).replace('\\h', ' ')
+                for ch in cleaned:
+                    chars_by_font[cur_font].add(ch)
+                    for dec in unicodedata.normalize('NFD', ch):
+                        chars_by_font[cur_font].add(dec)
+            pos = m.end()
+            blk = m.group(1)
+            for rm in _RESET_RE.finditer(blk):
+                rname = rm.group(1).strip()
+                cur_font = style_fonts.get(rname, base_font) if rname else base_font
+            for fm in _FN_RE.finditer(blk):
+                fname = fm.group(1).strip()
+                cur_font = fname if fname else base_font
+            p_hits = _P_RE.findall(blk)
+            if p_hits:
+                drawing_mode = int(p_hits[-1])
+
+        tail = text[pos:]
+        if tail and drawing_mode == 0 and cur_font:
+            cleaned = re.sub(r'\\[Nn]', '', tail).replace('\\h', ' ')
+            for ch in cleaned:
+                chars_by_font[cur_font].add(ch)
+                for dec in unicodedata.normalize('NFD', ch):
+                    chars_by_font[cur_font].add(dec)
+
+    return {k: sorted(v) for k, v in sorted(chars_by_font.items()) if v}
+
+
+def _index_font_files(font_dirs):
+    """Map normalized family name -> list of font Paths using fontTools."""
+    try:
+        from fontTools.ttLib import TTFont
+    except ImportError as exc:
+        raise ValueError('font-subset requires fontTools in this Python interpreter') from exc
+
+    index = defaultdict(list)
+    seen = set()
+    for d in font_dirs:
+        p = Path(d).resolve()
+        if not p.is_dir():
+            raise ValueError(f'Font directory does not exist: {d}')
+        for fp in sorted(p.rglob('*')):
+            if not fp.is_file() or fp.suffix.casefold() not in ('.ttf', '.otf'):
+                continue
+            if str(fp) in seen:
+                continue
+            seen.add(str(fp))
+            try:
+                with TTFont(str(fp), lazy=True) as tt:
+                    names = set()
+                    if 'name' in tt:
+                        for rec in tt['name'].names:
+                            if rec.nameID in (1, 4, 16):
+                                try:
+                                    val = rec.toUnicode().strip()
+                                except Exception:
+                                    continue
+                                if val:
+                                    names.add(val.casefold())
+                    for nm in names:
+                        index[nm].append(fp)
+            except Exception:
+                continue
+    return index
+
+
+def _rename_font_family(tt, new_family):
+    if 'name' not in tt:
+        return
+    ps_safe = re.sub(r'[^A-Za-z0-9._-]+', '', new_family)[:63] or 'SubsetFont'
+    for rec in tt['name'].names:
+        if rec.nameID in (1, 16):
+            rec.string = new_family
+        elif rec.nameID == 4:
+            rec.string = new_family
+        elif rec.nameID == 6:
+            rec.string = ps_safe
+
+
+def _sanitize_filename_prefix(prefix):
+    if prefix is None:
+        return None
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(prefix)).strip('._-')
+    if not cleaned:
+        raise ValueError(f'Invalid rename_prefix {prefix!r}: must contain alphanumeric characters')
+    return cleaned
+
+
+def subset_fonts_for_ass(ass_path, font_dirs, out_dir, rename_prefix=None, encoding=None):
+    """Subset fonts referenced by an ASS file while preserving OpenType layout/mark features."""
+    try:
+        from fontTools import subset as ft_subset
+        from fontTools.ttLib import TTFont
+    except ImportError as exc:
+        raise ValueError('font-subset requires fontTools in this Python interpreter') from exc
+
+    safe_prefix = _sanitize_filename_prefix(rename_prefix)
+    doc = Document.read(ass_path, encoding)
+    chars_by_font = collect_ass_font_chars(doc)
+    index = _index_font_files(font_dirs)
+    dest_dir = Path(out_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    subsetted = []
+    missing = []
+    used_out_names = set()
+    for family, chars in chars_by_font.items():
+        candidates = index.get(family.casefold(), [])
+        if not candidates:
+            missing.append({'family': family, 'unique_chars': len(chars)})
+            continue
+        codepoints = sorted({ord(c) for c in chars} | {0x20})
+        for src_font in candidates:
+            base_name = f'{safe_prefix}_{src_font.name}' if safe_prefix else src_font.name
+            out_name = base_name
+            dup_idx = 2
+            while out_name.casefold() in used_out_names:
+                stem = Path(base_name).stem
+                suffix = Path(base_name).suffix
+                out_name = f'{stem}_{dup_idx}{suffix}'
+                dup_idx += 1
+            used_out_names.add(out_name.casefold())
+            out_path = (dest_dir / out_name).resolve()
+            if not out_path.is_relative_to(dest_dir):
+                raise ValueError(f'Refusing to write subset font outside output directory: {out_path}')
+            orig_bytes = src_font.stat().st_size
+            options = ft_subset.Options()
+            options.layout_features = ['*']
+            options.glyph_names = True
+            options.name_IDs = ['*']
+            options.hinting = True
+            options.desubroutinize = False
+            with TTFont(str(src_font)) as tt:
+                subsetter = ft_subset.Subsetter(options=options)
+                subsetter.populate(unicodes=codepoints)
+                subsetter.subset(tt)
+                if safe_prefix:
+                    _rename_font_family(tt, f'{safe_prefix} {family}')
+                tt.save(str(out_path))
+            new_bytes = out_path.stat().st_size
+            subsetted.append({
+                'family': family,
+                'source': str(src_font),
+                'output': str(out_path),
+                'unique_chars': len(chars),
+                'bytes_before': orig_bytes,
+                'bytes_after': new_bytes,
+                'reduction_pct': round(100.0 * (1.0 - new_bytes / orig_bytes), 2) if orig_bytes else 0.0,
+            })
+
+    return {
+        'schema': 'ass-studio.font-subset.v1',
+        'ass': str(Path(ass_path).resolve()),
+        'out_dir': str(dest_dir),
+        'families_used': len(chars_by_font),
+        'subsetted_count': len(subsetted),
+        'missing_families': missing,
+        'subsetted': subsetted,
+        'license_notice': 'Verify each source font EULA permits subsetting/redistribution before muxing or publishing.',
+    }
+
+
+def parse_ass_drawing_contours(drawing_str):
+    """Parse an ASS \\p1 drawing string into contours of ('L', (x,y)) / ('C', p1, p2, p3) commands."""
+    tokens = _DRAW_TOK_RE.findall(drawing_str or '')
+    contours = []
+    current = None
+    cmd = None
+    nums = []
+
+    def _flush_cmd():
+        nonlocal current, nums
+        if cmd is None or not nums:
+            return
+        if cmd in ('m', 'n'):
+            if len(nums) >= 2:
+                if current and len(current['ops']) >= 1:
+                    contours.append(current)
+                current = {'start': (nums[0], nums[1]), 'ops': []}
+                # Additional coordinate pairs after m act as implicit lineto
+                for k in range(2, len(nums) - 1, 2):
+                    current['ops'].append(('L', (nums[k], nums[k + 1])))
+        elif cmd == 'l' and current is not None:
+            for k in range(0, len(nums) - 1, 2):
+                current['ops'].append(('L', (nums[k], nums[k + 1])))
+        elif cmd == 'b' and current is not None:
+            for k in range(0, len(nums) - 5, 6):
+                current['ops'].append((
+                    'C',
+                    (nums[k], nums[k + 1]),
+                    (nums[k + 2], nums[k + 3]),
+                    (nums[k + 4], nums[k + 5]),
+                ))
+        nums = []
+
+    for tok in tokens:
+        low = tok.lower()
+        if low in ('m', 'n', 'l', 'b', 's', 'p', 'c'):
+            _flush_cmd()
+            cmd = low
+        else:
+            nums.append(float(tok))
+    _flush_cmd()
+    if current and len(current['ops']) >= 1:
+        contours.append(current)
+    return contours
+
+
+def _cubic_to_polyline(p0, p1, p2, p3, steps=8):
+    pts = []
+    for i in range(1, steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        x = (mt ** 3) * p0[0] + 3 * (mt ** 2) * t * p1[0] + 3 * mt * (t ** 2) * p2[0] + (t ** 3) * p3[0]
+        y = (mt ** 3) * p0[1] + 3 * (mt ** 2) * t * p1[1] + 3 * mt * (t ** 2) * p2[1] + (t ** 3) * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def _drawing_bounds(contours):
+    xs, ys = [], []
+    for c in contours:
+        xs.append(c['start'][0]); ys.append(c['start'][1])
+        for op in c['ops']:
+            if op[0] == 'L':
+                xs.append(op[1][0]); ys.append(op[1][1])
+            elif op[0] == 'C':
+                for pt in op[1:]:
+                    xs.append(pt[0]); ys.append(pt[1])
+    if not xs:
+        return (0.0, 0.0, 0.0, 0.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def compile_ass_shapes_to_ttf(shapes_input, out_ttf, family_name, upem=1000, curve_steps=10):
+    """Compile a dict or list of ASS \\p1 vector shapes into a TrueType font (.ttf)."""
+    try:
+        from fontTools.fontBuilder import FontBuilder
+        from fontTools.pens.ttGlyphPen import TTGlyphPen
+    except ImportError as exc:
+        raise ValueError('ass2ttf requires fontTools in this Python interpreter') from exc
+
+    if isinstance(shapes_input, dict):
+        items = [{'char': str(k), 'drawing': str(v)} for k, v in shapes_input.items()]
+    elif isinstance(shapes_input, list):
+        items = [{'char': str(it['char']), 'drawing': str(it['drawing'])} for it in shapes_input]
+    else:
+        raise ValueError('shapes_input must be a dict {char: drawing} or list of {char, drawing}')
+    if not items:
+        raise ValueError('At least one ASS shape is required for ass2ttf')
+
+    upem = int(upem)
+    ascent = int(round(upem * 0.85))
+    descent = -(upem - ascent)
+
+    glyph_order = ['.notdef', 'space']
+    cmap = {0x20: 'space'}
+    glyf_map = {}
+    metrics = {'.notdef': (upem // 2, 0), 'space': (upem // 4, 0)}
+
+    # Build empty .notdef and space glyphs
+    empty_pen = TTGlyphPen(None)
+    glyf_map['.notdef'] = empty_pen.glyph()
+    glyf_map['space'] = TTGlyphPen(None).glyph()
+
+    compiled_meta = []
+    for idx, entry in enumerate(items):
+        ch = entry['char']
+        if len(ch) != 1:
+            raise ValueError(f'Each shape key must be a single character, got {ch!r}')
+        contours = parse_ass_drawing_contours(entry['drawing'])
+        if not contours:
+            raise ValueError(f'Shape for {ch!r} contains no valid ASS drawing contours')
+        min_x, min_y, max_x, max_y = _drawing_bounds(contours)
+        w = max(1.0, max_x - min_x)
+        h = max(1.0, max_y - min_y)
+        scale = float(ascent) / max(w, h)
+
+        def _tx(pt):
+            # Flip Y from ASS screen-down to TrueType Y-up, normalized to [0, ascent]
+            x = int(round((pt[0] - min_x) * scale))
+            y = int(round((max_y - pt[1]) * scale))
+            return (x, y)
+
+        pen = TTGlyphPen(None)
+        for c in contours:
+            cur = c['start']
+            pen.moveTo(_tx(cur))
+            for op in c['ops']:
+                if op[0] == 'L':
+                    pen.lineTo(_tx(op[1]))
+                    cur = op[1]
+                elif op[0] == 'C':
+                    for pt in _cubic_to_polyline(cur, op[1], op[2], op[3], steps=curve_steps):
+                        pen.lineTo(_tx(pt))
+                    cur = op[3]
+            pen.closePath()
+
+        gname = f'shape_{idx:03d}_{ord(ch):04X}'
+        glyph_order.append(gname)
+        cmap[ord(ch)] = gname
+        glyf_map[gname] = pen.glyph()
+        adv = max(1, int(round(w * scale)))
+        metrics[gname] = (adv, 0)
+        compiled_meta.append({
+            'char': ch,
+            'codepoint': f'U+{ord(ch):04X}',
+            'glyph_name': gname,
+            'contours': len(contours),
+            'advance_width': adv,
+            'source_bbox': [min_x, min_y, max_x, max_y],
+        })
+
+    fb = FontBuilder(upem, isTTF=True)
+    fb.setupGlyphOrder(glyph_order)
+    fb.setupCharacterMap(cmap)
+    fb.setupGlyf(glyf_map)
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=ascent, descent=descent)
+    fb.setupNameTable({'familyName': family_name, 'styleName': 'Regular'})
+    fb.setupOS2(sTypoAscender=ascent, sTypoDescender=descent, usWinAscent=ascent, usWinDescent=abs(descent))
+    fb.setupPost()
+
+    dest = Path(out_ttf).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fb.save(str(dest))
+
+    return {
+        'schema': 'ass-studio.ass2ttf.v1',
+        'family_name': family_name,
+        'output': str(dest),
+        'bytes': dest.stat().st_size,
+        'upem': upem,
+        'glyph_count': len(compiled_meta),
+        'glyphs': compiled_meta,
+    }
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='command', required=True)
+
+    fsub = sub.add_parser('subset', help='Subset fonts referenced by an ASS script')
+    fsub.add_argument('ass')
+    fsub.add_argument('--font-dir', action='append', required=True)
+    fsub.add_argument('--out-dir', required=True)
+    fsub.add_argument('--rename-prefix', default=None)
+    fsub.add_argument('--encoding', default=None)
+
+    a2t = sub.add_parser('ass2ttf', help='Compile ASS \\p1 shapes into a TrueType font (.ttf)')
+    a2t.add_argument('--shapes-json', required=True)
+    a2t.add_argument('--family', required=True)
+    a2t.add_argument('--output', required=True)
+    a2t.add_argument('--upem', type=int, default=1000)
+
+    args = p.parse_args(argv)
+    try:
+        if args.command == 'subset':
+            res = subset_fonts_for_ass(
+                args.ass, font_dirs=args.font_dir, out_dir=args.out_dir,
+                rename_prefix=args.rename_prefix, encoding=args.encoding,
+            )
+        else:
+            raw = json.loads(Path(args.shapes_json).read_text(encoding='utf-8'))
+            res = compile_ass_shapes_to_ttf(raw, out_ttf=args.output, family_name=args.family, upem=args.upem)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

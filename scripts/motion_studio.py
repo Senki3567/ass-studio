@@ -932,22 +932,41 @@ def solve_ass_perspective_quad(quad_xy, ref_w=200.0, ref_h=100.0, org_xy=None, c
     }
 
 
-def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, precision=2, kern=False, normalize_origin=False, anchor="an7"):
+def text_to_ass_shape(
+    text,
+    font_path,
+    fontsize=64.0,
+    spacing=0.0,
+    p_scale=1,
+    precision=2,
+    kern=False,
+    normalize_origin=False,
+    anchor="an7",
+    shaper="auto",
+    language="vi",
+):
     """Convert a text string (including Vietnamese diacritics) into an exact ASS \\p1..\\p4 vector drawing
     using fontTools glyph outlines and TrueType quadratic-to-cubic Bezier degree elevation (Yutils / ILL equivalent).
 
     Optional flags (all backward-compatible when omitted):
-      - kern: apply horizontal TrueType `kern` table pair adjustments (default False).
+      - kern: apply horizontal TrueType `kern` table pair adjustments (default False; always enabled in HarfBuzz GPOS).
       - normalize_origin: shift drawing coords so (xmin, ymin) == (0, 0) and emit `bbox_origin` (in px) and `bbox_size_px`.
       - anchor: 'an7' (default) or 'an5'; updates emitted tag and anchor metadata.
+      - shaper: 'auto' (use optional lazy-imported uharfbuzz for OpenType GPOS/GSUB mark anchoring when installed,
+        else fall back cleanly to cmap/kern), 'harfbuzz' (require uharfbuzz), or 'cmap' (force legacy path).
+      - language: OpenType language tag for HarfBuzz shaping (default: 'vi').
     """
     if anchor not in ("an7", "an5"):
         raise ValueError(f"anchor must be 'an7' or 'an5', got {anchor!r}")
+    if shaper not in ("auto", "harfbuzz", "cmap"):
+        raise ValueError(f"shaper must be 'auto', 'harfbuzz', or 'cmap', got {shaper!r}")
     try:
         from fontTools.ttLib import TTFont, TTCollection
         from fontTools.pens.basePen import BasePen
     except ImportError as exc:
         raise ValueError("text-to-shape requires fontTools in this Python interpreter") from exc
+
+    import unicodedata
 
     fpath = Path(font_path).resolve()
     ttc = None
@@ -956,6 +975,23 @@ def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, pr
         tt = ttc.fonts[0]
     else:
         tt = TTFont(str(fpath))
+
+    shaper_used = "cmap"
+    shaper_warnings = []
+    hb_mod = None
+    if shaper in ("auto", "harfbuzz"):
+        try:
+            import uharfbuzz as hb_mod  # type: ignore[import-not-found]
+        except ImportError as exc:
+            if shaper == "harfbuzz":
+                if ttc is not None:
+                    ttc.close()
+                else:
+                    tt.close()
+                raise ValueError(
+                    "uharfbuzz is required for --shaper harfbuzz. Install with: pip install uharfbuzz"
+                ) from exc
+            shaper_warnings.append("uharfbuzz not installed; fell back to cmap/kern shaping (GPOS mark anchoring unavailable)")
 
     try:
         gset = tt.getGlyphSet()
@@ -967,12 +1003,6 @@ def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, pr
         p_mult = float(1 << (max(1, int(p_scale)) - 1))
         scale = (float(fontsize) / upm) * p_mult
         baseline_y = (ascender / upm) * float(fontsize) * p_mult
-
-        kern_map = {}
-        if kern and "kern" in tt:
-            for kt in tt["kern"].kernTables:
-                if hasattr(kt, "kernTable"):
-                    kern_map.update(kt.kernTable)
 
         class _AssPen(BasePen):
             def __init__(self, gs, ox, oy):
@@ -1013,25 +1043,65 @@ def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, pr
         cursor_x = 0.0
         raw_cmds = []
         missing_chars = []
-        hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
-        prev_gname = None
 
-        for ch in text:
-            cp = ord(ch)
-            if cp not in cmap:
-                missing_chars.append(ch)
-                prev_gname = None
-                continue
-            gname = cmap[cp]
-            if prev_gname is not None and (prev_gname, gname) in kern_map:
-                cursor_x += float(kern_map[(prev_gname, gname)]) * scale
-            pen = _AssPen(gset, cursor_x, baseline_y)
-            gset[gname].draw(pen)
-            if pen.raw_cmds:
-                raw_cmds.extend(pen.raw_cmds)
-            adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
-            cursor_x += adv_units * scale + float(spacing) * p_mult
-            prev_gname = gname
+        if hb_mod is not None:
+            norm_text = unicodedata.normalize("NFC", text)
+            blob = hb_mod.Blob.from_file_path(str(fpath))
+            face = hb_mod.Face(blob, 0)
+            hb_font = hb_mod.Font(face)
+            buf = hb_mod.Buffer()
+            buf.add_str(norm_text)
+            buf.guess_segment_properties()
+            if language:
+                buf.language = language
+            features = {"kern": True, "liga": True, "mark": True, "mkmk": True}
+            hb_mod.shape(hb_font, buf, features)
+            glyph_order = tt.getGlyphOrder()
+            infos = buf.glyph_infos
+            positions = buf.glyph_positions
+            shaper_used = "uharfbuzz"
+            for info, pos in zip(infos, positions):
+                gid = int(info.codepoint)
+                if gid == 0 or gid >= len(glyph_order):
+                    cl = int(info.cluster)
+                    if 0 <= cl < len(norm_text):
+                        missing_chars.append(norm_text[cl])
+                    continue
+                gname = glyph_order[gid]
+                ox = cursor_x + float(pos.x_offset) * scale
+                oy = baseline_y - float(pos.y_offset) * scale
+                pen = _AssPen(gset, ox, oy)
+                gset[gname].draw(pen)
+                if pen.raw_cmds:
+                    raw_cmds.extend(pen.raw_cmds)
+                adv = float(pos.x_advance) * scale
+                # Add extra tracking spacing only on non-zero-advance base glyphs (keeps combining marks anchored).
+                cursor_x += adv + (float(spacing) * p_mult if pos.x_advance > 0 else 0.0)
+        else:
+            kern_map = {}
+            if kern and "kern" in tt:
+                for kt in tt["kern"].kernTables:
+                    if hasattr(kt, "kernTable"):
+                        kern_map.update(kt.kernTable)
+
+            hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
+            prev_gname = None
+            for ch in text:
+                cp = ord(ch)
+                if cp not in cmap:
+                    missing_chars.append(ch)
+                    prev_gname = None
+                    continue
+                gname = cmap[cp]
+                if prev_gname is not None and (prev_gname, gname) in kern_map:
+                    cursor_x += float(kern_map[(prev_gname, gname)]) * scale
+                pen = _AssPen(gset, cursor_x, baseline_y)
+                gset[gname].draw(pen)
+                if pen.raw_cmds:
+                    raw_cmds.extend(pen.raw_cmds)
+                adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
+                cursor_x += adv_units * scale + float(spacing) * p_mult
+                prev_gname = gname
     finally:
         if ttc is not None:
             ttc.close()
@@ -1074,11 +1144,14 @@ def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, pr
         "fontsize": fontsize,
         "p_scale": p_scale,
         "anchor": anchor,
+        "shaper_used": shaper_used,
         "advance_width_px": round(cursor_x / p_mult, 3),
         "missing_glyphs": missing_chars,
         "drawing": drawing_str,
         "ass_snippet": f"{{\\{anchor}\\p{p_scale}}}{drawing_str}{{\\p0}}"
     }
+    if shaper_warnings:
+        result["warnings"] = shaper_warnings
     if normalize_origin:
         result["bbox_origin"] = [round(raw_xmin / p_mult, 4), round(raw_ymin / p_mult, 4)]
         result["bbox_size_px"] = [round((raw_xmax - raw_xmin) / p_mult, 4), round((raw_ymax - raw_ymin) / p_mult, 4)]
@@ -1140,9 +1213,9 @@ def _mix_rgb_space(c_a, c_b, u, space='srgb'):
     raise ValueError(f'Unsupported gradient color space: {space} (choose srgb, oklab, or oklch)')
 
 
-def generate_clip_gradient(spec, color_space=None):
+def generate_clip_gradient(spec, color_space=None, coalesce=None):
     """Generate rectangular strip-sliced ASS gradient lines (Gradient Everything / Colorize equivalent)
-    with optional automatic border/shadow layer separation to prevent libass border-striping artifacts.
+    with optional automatic border/shadow layer separation and optional adjacent same-BGR strip coalescing.
     """
     axis = spec.get("axis", "vertical").lower()
     space = (color_space or spec.get("color_space") or spec.get("space") or "srgb").lower()
@@ -1166,6 +1239,7 @@ def generate_clip_gradient(spec, color_space=None):
     text = spec.get("text", "")
     extra_tags = spec.get("extra_tags", "")
     separate_border = bool(spec.get("separate_border_layer", False))
+    do_coalesce = bool(spec.get("coalesce", False)) if coalesce is None else bool(coalesce)
 
     lines_out = []
     fill_layer = layer
@@ -1178,7 +1252,7 @@ def generate_clip_gradient(spec, color_space=None):
         fill_layer = layer + 1
 
     span = (y1 - y0) if axis == "vertical" else (x1 - x0)
-    strips = []
+    raw_strips = []
     cur = 0
     while cur < span:
         nxt = min(span, cur + step_px)
@@ -1193,29 +1267,51 @@ def generate_clip_gradient(spec, color_space=None):
         bgr_tag = format_ass_bgr(rgb)
 
         if axis == "vertical":
-            clip_box = (x0, y0 + cur, x1, y0 + nxt)
+            clip_box = [x0, y0 + cur, x1, y0 + nxt]
         else:
-            clip_box = (x0 + cur, y0, x0 + nxt, y1)
+            clip_box = [x0 + cur, y0, x0 + nxt, y1]
 
-        border_suppression = "\\bord0\\shad0" if separate_border else ""
+        raw_strips.append({"clip": clip_box, "rgb": [round(v, 1) for v in rgb], "ass_bgr": bgr_tag})
+        cur = nxt
+
+    if do_coalesce and raw_strips:
+        strips = [dict(raw_strips[0], clip=list(raw_strips[0]["clip"]))]
+        for st in raw_strips[1:]:
+            prev = strips[-1]
+            if st["ass_bgr"] == prev["ass_bgr"]:
+                if axis == "vertical":
+                    prev["clip"][3] = st["clip"][3]
+                else:
+                    prev["clip"][2] = st["clip"][2]
+            else:
+                strips.append(dict(st, clip=list(st["clip"])))
+    else:
+        strips = raw_strips
+
+    border_suppression = "\\bord0\\shad0" if separate_border else ""
+    for st in strips:
+        clip_box = st["clip"]
+        bgr_tag = st["ass_bgr"]
         tag_str = (
             f"{{\\an{an}\\pos({pos[0]},{pos[1]}){border_suppression}"
             f"\\1c{bgr_tag}\\clip({clip_box[0]},{clip_box[1]},{clip_box[2]},{clip_box[3]}){extra_tags}}}"
         )
         line = f"Dialogue: {fill_layer},{start_str},{end_str},{style},,0,0,0,ass-studio:grad-strip,{tag_str}{text}"
         lines_out.append(line)
-        strips.append({"clip": list(clip_box), "rgb": [round(v, 1) for v in rgb], "ass_bgr": bgr_tag})
-        cur = nxt
 
-    return {
+    result = {
         "schema": "ass-studio.clip-gradient.v1",
         "axis": axis,
         "color_space": space,
         "strip_count": len(strips),
         "total_events": len(lines_out),
         "separate_border_layer": separate_border,
+        "coalesced": do_coalesce,
+        "raw_strip_count": len(raw_strips),
+        "coalesced_strips_removed": len(raw_strips) - len(strips),
         "lines": lines_out
     }
+    return result
 
 
 
@@ -1707,11 +1803,14 @@ def main(argv=None):
     p_t2s.add_argument('--kern', action='store_true', help='Apply TrueType kern table pair adjustments (default: off)')
     p_t2s.add_argument('--normalize-origin', action='store_true', help='Shift drawing coords so (xmin, ymin) == (0, 0) and emit bbox_origin')
     p_t2s.add_argument('--anchor', choices=['an7', 'an5'], default='an7', help='Emitted alignment anchor tag (default: an7)')
+    p_t2s.add_argument('--shaper', choices=['auto', 'harfbuzz', 'cmap'], default='auto', help='Glyph shaping backend (default: auto)')
+    p_t2s.add_argument('--language', default='vi', help='OpenType language tag for HarfBuzz shaping (default: vi)')
     p_t2s.add_argument('--output', help='Optional output JSON path')
 
     p_grad = sub.add_parser('clip-gradient', help='Generate rectangular strip-clip gradient ASS lines')
     p_grad.add_argument('spec_json', help='Gradient specification JSON')
     p_grad.add_argument('--space', choices=['srgb', 'oklab', 'oklch'], default=None, help='Interpolation color space (default: srgb)')
+    p_grad.add_argument('--coalesce', action='store_true', default=None, help='Merge adjacent identical-BGR strips to cut line count')
     p_grad.add_argument('--output-ass', help='Optional output ASS lines file')
     p_grad.add_argument('--force', action='store_true')
 
@@ -1737,6 +1836,54 @@ def main(argv=None):
     p_env.add_argument('--p-scale', type=int, default=1)
     p_env.add_argument('--precision', type=int, default=2)
 
+    # DepCtrl traditional fansub craft subcommands (delegated to scripts/depctrl_craft.py)
+    for cmd_name, cmd_help in (
+        ('magic-gradient', '2-3 layer blur/magic-triangle arbitrary-angle gradient (PhosCity.Vector Gradient)'),
+        ('gradient-by-char', 'Single-line inline per-grapheme \\1c/\\3c OKLab gradient (lyger/line0)'),
+        ('reveal-phantom', 'Layout-preserving phantom-alpha typewriter reveal (petzku.Phantom)'),
+        ('double-border', 'Multi-layer double border and core-separated glow (unanimated Blur and Glow)'),
+        ('extrude-3d', 'N-layer 3D extruded shadow (unanimated NecrosCopy)'),
+        ('fbf-bake', 'Bake \\move, \\fad, and \\t into static per-frame cues (arch.Line2Fbf)'),
+        ('fbf-transform', 'Interpolate tags smoothly across an FBF sequence (lyger.FbfTransform)'),
+        ('cascade', 'Staggered character cascade transforms or damped bounce physics (l0/myaa)'),
+        ('motion-blur', 'Velocity-proportional \\blur or directional ghost layers (Masquerade/Zahuczky)'),
+        ('resample-perspective', 'Recalculate 3D perspective tags across PlayRes changes (arch.Resample)'),
+        ('align-distribute', 'Align or distribute ASS elements by bounding box (phos.AlignAndDistribute)'),
+    ):
+        p_dc = sub.add_parser(cmd_name, help=cmd_help)
+        p_dc.add_argument('spec_json', help=f'{cmd_name} specification JSON')
+        p_dc.add_argument('--output-ass', help='Optional output ASS lines file')
+        p_dc.add_argument('--output', help='Optional output JSON report path')
+        p_dc.add_argument('--force', action='store_true')
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+
+            @staticmethod
+            def is_compact(flag=False):
+                import os as _os
+                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+        agent_io = _AgentIOFallback
+    for _sp in sub.choices.values():
+        agent_io.add_compact_arg(_sp)
+
     args = parser.parse_args(argv)
     try:
         if args.command == 'probe':
@@ -1747,13 +1894,13 @@ def main(argv=None):
                 ass_offset_ms=args.ass_offset_ms
             )
             out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-            print(json.dumps({'output': str(out_path), 'cadence': report['estimated_cadence'], 'frames': len(report['frames'])}))
+            agent_io.emit_json({'output': str(out_path), 'cadence': report['estimated_cadence'], 'frames': len(report['frames'])}, compact=args.compact, report_path=out_path)
         elif args.command == 'fit-curve':
             out_path = _preflight(args.output, [args.input_json], force=args.force)
             series = json.loads(Path(args.input_json).read_text(encoding='utf-8'))
             report = fit_curve_series(series['times_ms'], series['values'], max_segments=args.max_segments)
             out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-            print(json.dumps({'output': str(out_path), 'selected_model': report['selected_model'], 'rmse': report['rmse_normalized']}))
+            agent_io.emit_json({'output': str(out_path), 'selected_model': report['selected_model'], 'rmse': report['rmse_normalized']}, compact=args.compact, report_path=out_path)
         elif args.command == 'compile':
             out_rep = _preflight(args.output_report, [args.spec_json], force=args.force)
             out_ass = _preflight(args.output_ass, [args.spec_json], force=args.force) if args.output_ass else None
@@ -1762,7 +1909,7 @@ def main(argv=None):
             if out_ass:
                 lines = [ev['ass_line'] for ev in report['events']]
                 out_ass.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-            print(json.dumps({'output_report': str(out_rep), 'event_count': report['event_count']}))
+            agent_io.emit_json({'output_report': str(out_rep), 'event_count': report['event_count']}, compact=args.compact, report_path=out_rep)
         elif args.command == 'transform-shape':
             m = [args.matrix[0:3], args.matrix[3:6], args.matrix[6:9]]
             transformed = transform_ass_drawing(args.drawing, m, p_scale=args.p_scale, precision=args.precision)
@@ -1771,7 +1918,7 @@ def main(argv=None):
                 out_p = Path(args.output).resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            print(json.dumps(payload, ensure_ascii=False))
+            agent_io.emit_json(payload, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'quad-to-ass3d':
             q = [args.quad[0:2], args.quad[2:4], args.quad[4:6], args.quad[6:8]]
             res = solve_ass_perspective_quad(q, ref_w=args.ref_size[0], ref_h=args.ref_size[1], org_xy=args.org, camera_dist=args.camera_dist)
@@ -1779,25 +1926,26 @@ def main(argv=None):
                 out_p = Path(args.output).resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'text-to-shape':
             res = text_to_ass_shape(
                 args.text, args.font, fontsize=args.fontsize, spacing=args.spacing,
                 p_scale=args.p_scale, precision=args.precision,
                 kern=args.kern, normalize_origin=args.normalize_origin, anchor=args.anchor,
+                shaper=args.shaper, language=args.language,
             )
             if getattr(args, 'output', None):
                 out_p = Path(args.output).resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'clip-gradient':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
-            res = generate_clip_gradient(spec, color_space=args.space)
+            res = generate_clip_gradient(spec, color_space=args.space, coalesce=args.coalesce)
             if args.output_ass:
                 out_p = _preflight(args.output_ass, [args.spec_json], force=args.force)
                 out_p.write_text('\n'.join(res['lines']) + '\n', encoding='utf-8')
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'extrapolate-track':
             data = json.loads(Path(args.series_json).read_text(encoding='utf-8'))
             res = extrapolate_tracking_series(data['frames'], data['values'], count_extra=args.count, direction=args.direction, max_degree=args.max_degree)
@@ -1805,23 +1953,51 @@ def main(argv=None):
                 out_p = Path(args.output).resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'wobble':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = generate_wobble_animation(spec)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'wave':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = generate_wave_characters(spec)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'path-motion':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
             res = animate_along_path(spec)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            agent_io.emit_json(res, compact=args.compact)
         elif args.command == 'envelope-warp':
             grid = json.loads(Path(args.grid_json).read_text(encoding='utf-8'))
             res = deform_drawing_envelope(args.drawing, grid, p_scale=args.p_scale, precision=args.precision)
-            print(json.dumps({'warped_drawing': res}, ensure_ascii=False, indent=2))
+            agent_io.emit_json({'warped_drawing': res}, compact=args.compact)
+        else:
+            import depctrl_craft
+            dispatch = {
+                'magic-gradient': depctrl_craft.generate_magic_gradient,
+                'gradient-by-char': depctrl_craft.generate_gradient_by_char,
+                'reveal-phantom': depctrl_craft.generate_phantom_reveal,
+                'double-border': depctrl_craft.generate_double_border,
+                'extrude-3d': depctrl_craft.generate_extrude_3d,
+                'fbf-bake': depctrl_craft.bake_line_to_fbf,
+                'fbf-transform': depctrl_craft.fbf_transform,
+                'cascade': depctrl_craft.generate_cascade_or_bounce,
+                'motion-blur': depctrl_craft.inject_velocity_motion_blur,
+                'resample-perspective': depctrl_craft.resample_perspective_tags,
+                'align-distribute': depctrl_craft.align_distribute_events,
+            }
+            if args.command not in dispatch:
+                raise ValueError(f'Unknown command: {args.command}')
+            spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
+            res = dispatch[args.command](spec)
+            if getattr(args, 'output_ass', None):
+                out_ass = _preflight(args.output_ass, [args.spec_json], force=args.force)
+                lines = res.get('lines') or ([res['line']] if 'line' in res else [])
+                out_ass.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            if getattr(args, 'output', None):
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            agent_io.emit_json(res, compact=args.compact, report_path=getattr(args, 'output', None))
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 2

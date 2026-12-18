@@ -469,6 +469,9 @@ def lint_event_text(text, duration_ms=None):
     drawing_mode = 0
     has_an5 = False
     has_rot = False
+    cur_fay = 0.0
+    cur_fay_t = False
+    fay_vi_hit = False
     active_p_runs = []
     fbf_tags = set()
 
@@ -476,6 +479,16 @@ def lint_event_text(text, duration_ms=None):
         if seg[0] == 'text':
             if drawing_mode > 0:
                 active_p_runs.append(seg[1])
+            elif (abs(cur_fay) > 1e-6 or cur_fay_t) and not fay_vi_hit:
+                run_clean = re.sub(r'\\[Nn]', '\n', seg[1]).replace('\\h', ' ')
+                if any(
+                    ord(ch) > 127 and (
+                        unicodedata.combining(ch) > 0
+                        or any(unicodedata.combining(c) > 0 for c in unicodedata.normalize('NFD', ch))
+                    )
+                    for ch in run_clean
+                ):
+                    fay_vi_hit = True
             continue
         _, b_idx, blk = seg
         if blk.endswith('\\'):
@@ -487,6 +500,34 @@ def lint_event_text(text, duration_ms=None):
             inner = t_match.group(0)[3:-1]
             if '\\t(' in inner:
                 issues.append({'issue': 'nested_transform_tag', 'block_index': b_idx})
+        # Check negative or inverted \move timestamps
+        for mv_m in MOVE_TAG_RE.finditer(blk):
+            t1_s, t2_s = mv_m.group(5), mv_m.group(6)
+            if t1_s is not None and t2_s is not None:
+                t1_v, t2_v = float(t1_s), float(t2_s)
+                if t1_v < 0 or t2_v < 0 or t2_v < t1_v:
+                    issues.append({
+                        'issue': 'invalid_move_timestamps',
+                        'severity': 'warning',
+                        'block_index': b_idx,
+                        't1': t1_v,
+                        't2': t2_v,
+                    })
+        # Track active \fay state left-to-right (resets on \r or \rStyleName; tracks animated \t(...\fay...))
+        for fm in re.finditer(
+            r'\\t\((?:[^()]*|\([^()]*\))*\)|\\r[^\\}]*|\\fay([-+]?(?:\d+\.?\d*|\.\d+))',
+            blk,
+        ):
+            tok_f = fm.group(0)
+            if tok_f.startswith('\\t('):
+                for tf in re.findall(r'\\fay([-+]?(?:\d+\.?\d*|\.\d+))', tok_f):
+                    if abs(float(tf)) > 1e-6:
+                        cur_fay_t = True
+            elif tok_f.startswith('\\r'):
+                cur_fay = 0.0
+                cur_fay_t = False
+            elif fm.group(1) is not None:
+                cur_fay = float(fm.group(1))
         # Check hallucinated tags (e.g. \opacity, \scale, \rotate, \glow)
         for htag in HALLUCINATED_TAGS:
             if re.search(rf'\\{htag}(?![a-zA-Z])', blk):
@@ -513,10 +554,28 @@ def lint_event_text(text, duration_ms=None):
         if p_hits:
             new_mode = int(p_hits[-1])
             if new_mode != drawing_mode:
+                if drawing_mode > 0 and active_p_runs:
+                    toks = ' '.join(active_p_runs).strip().split()
+                    if toks and toks[0].lower() != 'm':
+                        issues.append({
+                            'issue': 'drawing_missing_leading_m',
+                            'severity': 'error',
+                            'first_token': toks[0],
+                            'detail': 'ASS \\p drawing commands must begin with "m x y" or libass ignores the shape',
+                        })
                 _flush_drawing_origin_check(issues, drawing_mode, active_p_runs, prev_has_an5_or_rot)
                 active_p_runs = []
                 drawing_mode = new_mode
 
+    if drawing_mode > 0 and active_p_runs:
+        toks = ' '.join(active_p_runs).strip().split()
+        if toks and toks[0].lower() != 'm':
+            issues.append({
+                'issue': 'drawing_missing_leading_m',
+                'severity': 'error',
+                'first_token': toks[0],
+                'detail': 'ASS \\p drawing commands must begin with "m x y" or libass ignores the shape',
+            })
     _flush_drawing_origin_check(issues, drawing_mode, active_p_runs, has_an5 or has_rot)
 
     if fbf_tags:
@@ -540,6 +599,12 @@ def lint_event_text(text, duration_ms=None):
         bad_tokens = [tok for tok in tokens if not DRAWING_TOKEN_RE.match(tok)]
         if bad_tokens:
             issues.append({'issue': 'non_drawing_text_while_p_mode_active', 'sample_tokens': bad_tokens[:5]})
+    if fay_vi_hit:
+        issues.append({
+            'issue': 'fay_vietnamese_diacritic_cluster',
+            'severity': 'warning',
+            'detail': '\\fay on accented Vietnamese text can detach combining marks on libass < 0.17.5; verify render or bake to vector shape',
+        })
 
     return {
         'issues': issues,
@@ -654,12 +719,50 @@ def lint_document_tags(doc, max_vel_ratio=2.0):
                 })
 
     findings = [findings_by_line[k] for k in sorted(findings_by_line)]
+
+    # Document-level security (CVE-2026-92705) & cross-renderer portability checks
+    document_issues = []
+    if b'\x00' in (doc.raw or b''):
+        document_issues.append({
+            'issue': 'security_nul_byte',
+            'severity': 'error',
+            'detail': 'NUL byte (\\x00) detected in ASS file (CVE-2026-92705 polyglot / parser truncation risk)',
+        })
+    for idx, raw_line in enumerate(doc.lines, start=1):
+        stripped = raw_line.strip()
+        if re.match(r'^Automation\s+Scripts\s*:', stripped, re.IGNORECASE):
+            document_issues.append({
+                'issue': 'security_automation_header',
+                'severity': 'error',
+                'line': idx,
+                'detail': 'Untrusted "Automation Scripts:" header detected (CVE-2026-92705 Aegisub autoload vector)',
+            })
+    for sname, sdict in sorted(doc.styles.items()):
+        bs = str(sdict.get('BorderStyle', '')).strip()
+        if bs == '4':
+            document_issues.append({
+                'issue': 'portability_borderstyle_4',
+                'severity': 'warning',
+                'style': sname,
+                'detail': f'Style "{sname}" uses BorderStyle=4 (libass-specific opaque box; breaks VSFilter/XYSubFilter)',
+            })
+        enc = str(sdict.get('Encoding', '')).strip()
+        if enc == '-1':
+            document_issues.append({
+                'issue': 'portability_encoding_negative',
+                'severity': 'warning',
+                'style': sname,
+                'detail': f'Style "{sname}" uses Encoding=-1 (Aegisub 3.5+ only; legacy players expect 1 or 0)',
+            })
+
     return {
         'schema': 'ass-studio.tag-lint.v1',
         'sha256': doc.sha256,
         'dialogue_events_checked': sum(1 for e in doc.events.values() if e.kind == 'Dialogue'),
         'total_override_blocks': total_blocks,
         'events_with_issues_count': len(findings),
+        'document_issues_count': len(document_issues),
+        'document_issues': document_issues,
         'findings': findings
     }
 
@@ -992,17 +1095,33 @@ def audit_series(paths, encoding=None):
 
 
 
-def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, output_path=None):
+def frame_to_ass_cs_midframe(frame_idx, fps=24000/1001):
+    """Aegisub/muxtools-compatible mid-frame timestamp rounding to centiseconds."""
+    frame_idx = int(frame_idx)
+    if frame_idx <= 0:
+        return 0
+    if abs(fps - (24000.0 / 1001.0)) < 1e-4:
+        t_prev_ms = ((frame_idx - 1) * 1001.0 * 1000.0) / 24000.0
+        t_cur_ms = (frame_idx * 1001.0 * 1000.0) / 24000.0
+    else:
+        t_prev_ms = ((frame_idx - 1) * 1000.0) / fps
+        t_cur_ms = (frame_idx * 1000.0) / fps
+    mid_ms = 0.5 * (t_prev_ms + t_cur_ms)
+    return int(round(mid_ms / 10.0))
+
+
+def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, output_path=None, rounding='floor'):
     """
-    Sync frame-by-frame (FBF) lines with exact integer millisecond floor division:
-    pts_ms = round(n_target * 1001 * 1000 / 24000)
-    st_cs = pts_ms // 10
-    Guarantees 100% frame hit in libass without duration expansion or dead-zone gaps.
+    Sync frame-by-frame (FBF) lines with exact integer millisecond floor division
+    (default) or Aegisub/muxtools mid-frame centisecond rounding (--rounding midframe).
     """
+    if rounding not in ('floor', 'midframe'):
+        raise ValueError("rounding must be 'floor' or 'midframe'")
     synced_lines = []
     synced_count = 0
-    
+
     def fmt_cs(cs):
+        cs = max(0, int(cs))
         total_sec = cs // 100
         rem_cs = cs % 100
         h = total_sec // 3600
@@ -1022,7 +1141,7 @@ def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, out
         if target_style and style != target_style:
             synced_lines.append(full)
             continue
-        
+
         try:
             h1, m1, s1 = parts[1].split(":")
             st_sec = int(h1)*3600 + int(m1)*60 + float(s1)
@@ -1031,20 +1150,24 @@ def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, out
         except (ValueError, IndexError):
             synced_lines.append(full)
             continue
-            
-        dur_sec = et_sec - st_sec
-        dur_cs = round(dur_sec * 100)
-        
-        n_orig = round(st_sec * fps)
-        n_target = n_orig + offset_frames
-        if abs(fps - (24000.0 / 1001.0)) < 1e-4:
-            pts_ms = round((n_target * 1001 * 1000) / 24000)
+
+        if rounding == 'midframe':
+            n_st = round(st_sec * fps) + offset_frames
+            n_et = round(et_sec * fps) + offset_frames
+            st_cs = frame_to_ass_cs_midframe(n_st, fps)
+            et_cs = max(st_cs + 1, frame_to_ass_cs_midframe(n_et, fps)) if n_et > n_st else st_cs
         else:
-            pts_ms = round((n_target * 1000.0) / fps)
-        
-        st_cs = pts_ms // 10
-        et_cs = st_cs + dur_cs
-        
+            dur_sec = et_sec - st_sec
+            dur_cs = round(dur_sec * 100)
+            n_orig = round(st_sec * fps)
+            n_target = n_orig + offset_frames
+            if abs(fps - (24000.0 / 1001.0)) < 1e-4:
+                pts_ms = round((n_target * 1001 * 1000) / 24000)
+            else:
+                pts_ms = round((n_target * 1000.0) / fps)
+            st_cs = pts_ms // 10
+            et_cs = st_cs + dur_cs
+
         parts[1] = fmt_cs(st_cs)
         parts[2] = fmt_cs(et_cs)
         new_body = ",".join(parts)
@@ -1059,6 +1182,7 @@ def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, out
     return {
         'schema': 'ass-studio.sync-fbf.v1',
         'offset_frames': offset_frames,
+        'rounding': rounding,
         'target_style': target_style,
         'synced_events': synced_count,
         'output': str(output_path) if output_path else None
@@ -1075,10 +1199,10 @@ def main(argv=None):
     diff.add_argument('--allowed-fields', nargs='+'); diff.add_argument('--encoding')
     diff.add_argument('--style-fingerprint', action='store_true', help='Compare unique styling trick tags and flag dropped user-intent tags')
 
-    lint_p = sub.add_parser('lint-tags', help='Audit ASS override tag syntax, unclosed braces, trailing \\}, and duplicate block tags')
+    lint_p = sub.add_parser('lint-tags', help='Audit ASS override tag syntax, security (CVE-2026-92705), portability, and Vietnamese \\fay clusters')
     lint_p.add_argument('ass'); lint_p.add_argument('--encoding')
     lint_p.add_argument('--max-vel-ratio', type=float, default=2.0, help='Advisory velocity-ratio threshold for contiguous Actor \\move chains (default: 2.0)')
-    lint_p.add_argument('--strict', action='store_true', help='Return non-zero exit code if any tag lint issue is found')
+    lint_p.add_argument('--strict', action='store_true', help='Return non-zero exit code if any tag or document lint issue is found')
 
     tqc_p = sub.add_parser('timing-qc', help='Audit dialogue CPS, flash cues, micro-gaps, and scene-cut bleeds with 1:N cluster immunity')
     tqc_p.add_argument('ass'); tqc_p.add_argument('--styles', help='Comma-separated dialogue styles')
@@ -1096,16 +1220,60 @@ def main(argv=None):
     fa_p.add_argument('--encoding')
 
     sa_p = sub.add_parser('series-audit', help='Compare multiple episode ASS files for Style, PlayRes, YCbCr Matrix, and Actor consistency')
-    sa_p.add_argument('ass_files', nargs='+'); sa_p.add_argument('--strict-styles', action='store_true')
+    sa_p.add_argument('ass_files', nargs='+')
+    sa_p.add_argument('--strict-styles', '--fail-on-style-conflict', dest='fail_on_style_conflict', action='store_true',
+                      help='Return non-zero exit code if any style definition diverges across episodes (SubKt/muxtools guard)')
     sa_p.add_argument('--encoding')
 
-    fbf_p = sub.add_parser('sync-fbf', help='Sync FBF lines with integer millisecond floor division')
+    fbf_p = sub.add_parser('sync-fbf', help='Sync FBF lines with integer millisecond floor or Aegisub mid-frame rounding')
     fbf_p.add_argument('ass')
     fbf_p.add_argument('--offset-frames', type=int, required=True, help='Number of video frames to shift')
     fbf_p.add_argument('--fps', type=float, default=24000/1001, help='Video frame rate (default: 23.976)')
+    fbf_p.add_argument('--rounding', choices=('floor', 'midframe'), default='floor', help='Timestamp rounding mode (default: floor)')
     fbf_p.add_argument('--style', help='Target style (default: all styles)')
     fbf_p.add_argument('--output', required=True, help='Output candidate ASS file')
     fbf_p.add_argument('--encoding')
+
+    fsub_p = sub.add_parser('font-subset', help='Subset fonts to exact glyphs used in an ASS script (preserving OpenType GPOS/GSUB/mark)')
+    fsub_p.add_argument('ass')
+    fsub_p.add_argument('--font-dir', action='append', required=True, help='Directory containing source TTF/OTF fonts')
+    fsub_p.add_argument('--out-dir', required=True, help='Directory for subsetted fonts')
+    fsub_p.add_argument('--rename-prefix', default=None, help='Optional prefix to rename internal font family (anti-collision)')
+    fsub_p.add_argument('--encoding')
+
+    a2t_p = sub.add_parser('ass2ttf', help='Compile ASS \\p1 vector drawings into a reusable TrueType font (PhosCity ASS2TTF technique)')
+    a2t_p.add_argument('--shapes-json', required=True, help='JSON mapping char -> ASS \\p1 drawing string (or list of {char, drawing})')
+    a2t_p.add_argument('--family', required=True, help='Output TrueType font family name')
+    a2t_p.add_argument('--output', required=True, help='Output .ttf path')
+    a2t_p.add_argument('--upem', type=int, default=1000)
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+
+            @staticmethod
+            def is_compact(flag=False):
+                import os as _os
+                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+        agent_io = _AgentIOFallback
+    for _sp in sub.choices.values():
+        agent_io.add_compact_arg(_sp)
 
     args = p.parse_args(argv)
     try:
@@ -1145,12 +1313,29 @@ def main(argv=None):
                 offset_frames=args.offset_frames,
                 fps=args.fps,
                 target_style=args.style,
-                output_path=args.output
+                output_path=args.output,
+                rounding=args.rounding,
             )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.command == 'font-subset':
+            import font_pack
+            result = font_pack.subset_fonts_for_ass(
+                args.ass, font_dirs=args.font_dir, out_dir=args.out_dir,
+                rename_prefix=args.rename_prefix, encoding=args.encoding,
+            )
+        elif args.command == 'ass2ttf':
+            import font_pack
+            raw_shapes = json.loads(Path(args.shapes_json).read_text(encoding='utf-8'))
+            result = font_pack.compile_ass_shapes_to_ttf(
+                raw_shapes, out_ttf=args.output, family_name=args.family, upem=args.upem,
+            )
+        agent_io.emit_json(result, compact=args.compact)
         if result.get('scope_pass') is False:
             return 2
-        if args.command == 'lint-tags' and args.strict and result.get('events_with_issues_count', 0) > 0:
+        if args.command == 'lint-tags' and args.strict and (
+            result.get('events_with_issues_count', 0) > 0 or result.get('document_issues_count', 0) > 0
+        ):
+            return 2
+        if args.command == 'series-audit' and args.fail_on_style_conflict and result.get('style_divergences_across_episodes'):
             return 2
         return 0
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:

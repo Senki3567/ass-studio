@@ -4,17 +4,34 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CUSTOM_DST=""
 ALL_TARGETS=0
+TARGETS_CSV=""
+DRY_RUN=0
+WITH_AGENTS=0
+FULL_SYNC=0
+
+ALL_NAMED_TARGETS=(claude codex opencode antigravity-ide antigravity-cli)
 
 usage() {
   cat <<'EOF'
 Usage: bash scripts/sync_skill.sh [OPTIONS] [CUSTOM_DST]
 
-Đồng bộ repo ass-studio sang các thư mục harness đã tồn tại trên máy.
-Mặc định kiểm tra ~/.gemini/config, ~/.agents, ~/.claude (fallback ~/.gemini/config/skills/ass-studio).
+Đồng bộ repo ass-studio sang các harness/IDE hỗ trợ:
+  claude           -> ~/.claude/skills/ass-studio (và ~/.claude/agents/ với --with-agents)
+  codex            -> ~/.agents/skills/ass-studio (kèm ~/.codex/skills/ass-studio nếu ~/.codex tồn tại)
+  opencode         -> ~/.config/opencode/skills/ass-studio (và ~/.config/opencode/agents/ với --with-agents)
+  antigravity-ide  -> ~/.gemini/config/skills/ass-studio
+  antigravity-cli  -> ~/.gemini/antigravity-cli/skills/ass-studio
+
+Mặc định tự phát hiện các thư mục harness đã tồn tại trên máy và đồng bộ bản gọn
+(loại tests/, references/archive/, references/evals/, .git/, __pycache__/, .venv/).
 
 Options:
-  --all-targets                Tạo và sync cả 3 đích mặc định kể cả khi thư mục cha chưa tồn tại
-  -h, --help                   Hiển thị hướng dẫn này
+  --targets <csv>   Chọn đích cụ thể, cách nhau bằng dấu phẩy (ví dụ: claude,codex,opencode)
+  --all-targets     Đồng bộ cả 5 đích kể cả khi thư mục cha chưa tồn tại
+  --with-agents     Cài thêm 3 subagent đọc-only (chỉ copy 3 file, không xóa agent khác của bạn)
+  --full            Đồng bộ đầy đủ bao gồm tests/, references/archive/, references/evals/
+  --dry-run         Chỉ kiểm tra pre-flight và in kế hoạch đồng bộ, không ghi lên đĩa
+  -h, --help        Hiển thị hướng dẫn này
 EOF
 }
 
@@ -27,8 +44,25 @@ require_arg() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --targets)
+      require_arg "$@"
+      TARGETS_CSV="$2"
+      shift 2
+      ;;
     --all-targets)
       ALL_TARGETS=1
+      shift
+      ;;
+    --with-agents)
+      WITH_AGENTS=1
+      shift
+      ;;
+    --full)
+      FULL_SYNC=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
       shift
       ;;
     -h|--help)
@@ -41,46 +75,258 @@ while [[ $# -gt 0 ]]; do
       exit 2
       ;;
     *)
+      if [[ -n "$CUSTOM_DST" ]]; then
+        echo "ERROR: Chỉ chấp nhận một CUSTOM_DST: $1" >&2
+        exit 2
+      fi
       CUSTOM_DST="$1"
       shift
       ;;
   esac
 done
 
-DEFAULT_TARGETS=(
-  "${HOME}/.gemini/config/skills/ass-studio"
-  "${HOME}/.agents/skills/ass-studio"
-  "${HOME}/.claude/skills/ass-studio"
-)
+# Pre-flight integrity gate (runs in both real and --dry-run modes)
+SKILL_MD="$SRC/SKILL.md"
+if [[ ! -f "$SKILL_MD" ]]; then
+  echo "ERROR: Không tìm thấy $SKILL_MD" >&2
+  exit 2
+fi
+SKILL_BYTES="$(wc -c < "$SKILL_MD" | tr -d '[:space:]')"
+if (( SKILL_BYTES > 10240 )); then
+  echo "ERROR: SKILL.md vượt ngân sách 10240 bytes (hiện tại: ${SKILL_BYTES} bytes)" >&2
+  exit 2
+fi
+python3 -m py_compile "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py"
+echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=10240B), studio_pipeline.py + agent_io.py compiled"
+
+validate_target_name() {
+  local name="$1"
+  case "$name" in
+    claude|codex|opencode|antigravity-ide|antigravity-cli) return 0 ;;
+    *)
+      echo "ERROR: Đích không hợp lệ: '$name' (hỗ trợ: ${ALL_NAMED_TARGETS[*]})" >&2
+      exit 2
+      ;;
+  esac
+}
+
+resolve_target_paths() {
+  local name="$1"
+  case "$name" in
+    claude)
+      echo "${HOME}/.claude/skills/ass-studio"
+      ;;
+    codex)
+      echo "${HOME}/.agents/skills/ass-studio"
+      if [[ -d "${HOME}/.codex" ]]; then
+        echo "${HOME}/.codex/skills/ass-studio"
+      fi
+      ;;
+    opencode)
+      echo "${HOME}/.config/opencode/skills/ass-studio"
+      ;;
+    antigravity-ide)
+      echo "${HOME}/.gemini/config/skills/ass-studio"
+      ;;
+    antigravity-cli)
+      echo "${HOME}/.gemini/antigravity-cli/skills/ass-studio"
+      ;;
+  esac
+}
+
+target_parent_exists() {
+  local name="$1"
+  case "$name" in
+    claude) [[ -d "${HOME}/.claude" ]] ;;
+    codex) [[ -d "${HOME}/.agents" || -d "${HOME}/.codex" ]] ;;
+    opencode) [[ -d "${HOME}/.config/opencode" ]] ;;
+    antigravity-ide) [[ -d "${HOME}/.gemini/config" ]] ;;
+    antigravity-cli) [[ -d "${HOME}/.gemini/antigravity-cli" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+check_safe_destination() {
+  local dst="$1"
+  python3 - "$SRC" "$dst" <<'PY'
+import os, sys
+src = os.path.realpath(sys.argv[1])
+dst = os.path.realpath(os.path.abspath(sys.argv[2]))
+if dst == src or dst.startswith(src + os.sep) or src.startswith(dst + os.sep):
+    sys.stderr.write(f"ERROR: Đường dẫn đích không an toàn (trùng hoặc lồng với repo nguồn): {dst}\n")
+    sys.exit(2)
+PY
+}
+
+if [[ -n "$CUSTOM_DST" && ( -n "$TARGETS_CSV" || "$ALL_TARGETS" -eq 1 ) ]]; then
+  echo "ERROR: Không thể dùng CUSTOM_DST cùng lúc với --targets hoặc --all-targets" >&2
+  exit 2
+fi
+
+SELECTED_NAMES=()
+DEST_PATHS=()
+
+add_unique_name() {
+  local candidate="$1"
+  local existing
+  for existing in "${SELECTED_NAMES[@]:-}"; do
+    [[ "$existing" == "$candidate" ]] && return 0
+  done
+  SELECTED_NAMES+=("$candidate")
+}
+
+add_unique_dest() {
+  local candidate="$1"
+  local existing
+  for existing in "${DEST_PATHS[@]:-}"; do
+    [[ "$existing" == "$candidate" ]] && return 0
+  done
+  DEST_PATHS+=("$candidate")
+}
 
 if [[ -n "$CUSTOM_DST" ]]; then
-  TARGETS=("$CUSTOM_DST")
+  add_unique_dest "$CUSTOM_DST"
+elif [[ -n "$TARGETS_CSV" ]]; then
+  IFS=',' read -r -a RAW_NAMES <<< "$TARGETS_CSV"
+  for raw in "${RAW_NAMES[@]}"; do
+    trimmed="$(echo "$raw" | tr -d '[:space:]')"
+    [[ -z "$trimmed" ]] && continue
+    validate_target_name "$trimmed"
+    add_unique_name "$trimmed"
+  done
+  if [[ ${#SELECTED_NAMES[@]} -eq 0 ]]; then
+    echo "ERROR: --targets rỗng" >&2
+    exit 2
+  fi
 elif [[ "$ALL_TARGETS" -eq 1 ]]; then
-  TARGETS=("${DEFAULT_TARGETS[@]}")
+  SELECTED_NAMES=("${ALL_NAMED_TARGETS[@]}")
 else
-  TARGETS=()
-  for t in "${DEFAULT_TARGETS[@]}"; do
-    parent_root="$(dirname "$(dirname "$t")")"
-    if [[ -d "$parent_root" ]]; then
-      TARGETS+=("$t")
+  for name in "${ALL_NAMED_TARGETS[@]}"; do
+    if target_parent_exists "$name"; then
+      add_unique_name "$name"
     fi
   done
-  if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    TARGETS=("${HOME}/.gemini/config/skills/ass-studio")
+  if [[ ${#SELECTED_NAMES[@]} -eq 0 ]]; then
+    SELECTED_NAMES=(antigravity-ide)
   fi
 fi
 
-for DST in "${TARGETS[@]}"; do
-  mkdir -p "$DST"
-  rsync -a --delete \
-    --exclude '.git' \
-    --exclude '__pycache__' \
-    --exclude '.venv' \
-    --exclude '*.bak.*' \
-    "$SRC/" "$DST/"
-  echo "Synced $SRC -> $DST"
+if [[ ${#SELECTED_NAMES[@]} -gt 0 ]]; then
+  for name in "${SELECTED_NAMES[@]}"; do
+    while IFS= read -r path_line; do
+      [[ -n "$path_line" ]] && add_unique_dest "$path_line"
+    done < <(resolve_target_paths "$name")
+  done
+fi
+
+for DST in "${DEST_PATHS[@]}"; do
+  check_safe_destination "$DST"
 done
 
-PRIMARY_DST="${TARGETS[0]}"
+RSYNC_EXCLUDES=(
+  --exclude '/.git'
+  --exclude '__pycache__'
+  --exclude '*.pyc'
+  --exclude '/.venv'
+  --exclude '*.bak.*'
+  --exclude '/.aistudio'
+  --exclude '/public'
+)
+
+if [[ "$FULL_SYNC" -eq 0 ]]; then
+  RSYNC_EXCLUDES+=(
+    --exclude '/tests'
+    --exclude '/references/archive'
+    --exclude '/references/evals'
+  )
+fi
+
+sync_one_dir() {
+  local dst="$1"
+  local mode_label="lean"
+  if [[ "$FULL_SYNC" -eq 1 ]]; then
+    mode_label="full"
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[DRY-RUN] Sync skill (${mode_label}): $SRC -> $dst"
+    return 0
+  fi
+  mkdir -p "$dst"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$SRC/" "$dst/"
+  else
+    rm -rf "$dst"
+    mkdir -p "$dst"
+    cp -R "$SRC/." "$dst/"
+    rm -rf "$dst/.git" "$dst/.venv" "$dst/.aistudio" "$dst/public"
+    find "$dst" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    find "$dst" -type f \( -name '*.pyc' -o -name '*.bak.*' \) -delete 2>/dev/null || true
+    if [[ "$FULL_SYNC" -eq 0 ]]; then
+      rm -rf "$dst/tests" "$dst/references/archive" "$dst/references/evals"
+    fi
+  fi
+  echo "Synced $SRC -> $dst"
+}
+
+sync_agents_for() {
+  local kind="$1"
+  local src_dir=""
+  local dst_dir=""
+  case "$kind" in
+    claude)
+      src_dir="$SRC/agents/claude"
+      dst_dir="${HOME}/.claude/agents"
+      ;;
+    opencode)
+      src_dir="$SRC/agents/opencode"
+      dst_dir="${HOME}/.config/opencode/agents"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+
+  if [[ ! -d "$src_dir" ]]; then
+    echo "WARN: Không tìm thấy $src_dir" >&2
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[DRY-RUN] Sync read-only agents ($kind): $src_dir/*.md -> $dst_dir/"
+    return 0
+  fi
+
+  mkdir -p "$dst_dir"
+  for f in "$src_dir"/*.md; do
+    [[ -f "$f" ]] || continue
+    cp -f "$f" "$dst_dir/$(basename "$f")"
+  done
+  echo "Synced read-only agents ($kind) -> $dst_dir/"
+}
+
+for DST in "${DEST_PATHS[@]}"; do
+  sync_one_dir "$DST"
+done
+
+if [[ "$WITH_AGENTS" -eq 1 ]]; then
+  if [[ -n "$CUSTOM_DST" ]]; then
+    echo "NOTE: --with-agents chỉ áp dụng cho đích claude/opencode (bỏ qua khi dùng CUSTOM_DST)."
+  else
+    for name in "${SELECTED_NAMES[@]}"; do
+      if [[ "$name" == "claude" || "$name" == "opencode" ]]; then
+        sync_agents_for "$name"
+      fi
+    done
+  fi
+fi
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "DRY-RUN COMPLETE: ${#DEST_PATHS[@]} skill destination(s) checked."
+  exit 0
+fi
+
+PRIMARY_DST="${DEST_PATHS[0]}"
+python3 -m py_compile "$PRIMARY_DST/scripts/studio_pipeline.py" "$PRIMARY_DST/scripts/agent_io.py"
+echo "POST-SYNC OK: $PRIMARY_DST"
 python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB chưa khởi tạo trên máy này"
 python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py chưa sẵn sàng trên máy này"

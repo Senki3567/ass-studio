@@ -85,21 +85,94 @@ def quad_to_cubic(p0, p1, p2):
     return c1, c2, p2
 
 
+def _arc_to_cubics(x1, y1, rx, ry, phi_deg, large_arc, sweep, x2, y2):
+    """Convert an SVG elliptical arc (A/a) segment into 1..4 cubic Bezier tuples (c1, c2, end)
+    using the W3C SVG 1.1 Appendix F.6 parameterization."""
+    if math.hypot(x2 - x1, y2 - y1) < 1e-9:
+        return []
+    rx, ry = abs(rx), abs(ry)
+    if rx < 1e-9 or ry < 1e-9:
+        return [((x1, y1), (x2, y2), (x2, y2))]
+    phi = math.radians(phi_deg % 360.0)
+    cos_p, sin_p = math.cos(phi), math.sin(phi)
+    dx2 = (x1 - x2) * 0.5
+    dy2 = (y1 - y2) * 0.5
+    x1p = cos_p * dx2 + sin_p * dy2
+    y1p = -sin_p * dx2 + cos_p * dy2
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        s = math.sqrt(lam)
+        rx *= s
+        ry *= s
+    num = max(0.0, rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p)
+    den = max(1e-12, rx * rx * y1p * y1p + ry * ry * x1p * x1p)
+    coef = math.sqrt(num / den) * (-1.0 if bool(large_arc) == bool(sweep) else 1.0)
+    cxp = coef * (rx * y1p / ry)
+    cyp = coef * (-ry * x1p / rx)
+    cx = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5
+    cy = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5
+
+    def _vec_angle(ux, uy, vx, vy):
+        dot = ux * vx + uy * vy
+        mag = max(1e-12, math.hypot(ux, uy) * math.hypot(vx, vy))
+        ang = math.acos(max(-1.0, min(1.0, dot / mag)))
+        return -ang if (ux * vy - uy * vx) < 0 else ang
+
+    t1 = _vec_angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+    dt = _vec_angle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+    if not sweep and dt > 0:
+        dt -= 2.0 * math.pi
+    elif sweep and dt < 0:
+        dt += 2.0 * math.pi
+
+    n_segs = max(1, int(math.ceil(abs(dt) / (math.pi * 0.5))))
+    delta = dt / n_segs
+    alpha = (4.0 / 3.0) * math.tan(delta * 0.25)
+
+    def _map_pt(ang):
+        ca, sa = math.cos(ang), math.sin(ang)
+        return (cx + cos_p * rx * ca - sin_p * ry * sa, cy + sin_p * rx * ca + cos_p * ry * sa)
+
+    def _map_deriv(ang):
+        ca, sa = math.cos(ang), math.sin(ang)
+        return (-cos_p * rx * sa - sin_p * ry * ca, -sin_p * rx * sa + cos_p * ry * ca)
+
+    cubics = []
+    for k in range(n_segs):
+        a0 = t1 + k * delta
+        a1 = a0 + delta
+        p0 = _map_pt(a0)
+        p3 = _map_pt(a1)
+        d0 = _map_deriv(a0)
+        d1 = _map_deriv(a1)
+        c1 = (p0[0] + alpha * d0[0], p0[1] + alpha * d0[1])
+        c2 = (p3[0] - alpha * d1[0], p3[1] - alpha * d1[1])
+        cubics.append((c1, c2, p3))
+    return cubics
+
+
 def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offset_y=0.0, decimals=1):
-    """Full SVG path tokenizer and parser supporting M, L, H, V, C, S, Q, T, Z."""
+    """Full SVG path tokenizer and parser supporting M, L, H, V, C, S, Q, T, A, Z."""
     tokens = re.findall(r"([a-df-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)", d_str, re.IGNORECASE)
     ass_tokens = []
 
     def fmt(val):
+        if abs(val) < (0.5 * (10.0 ** -max(0, int(decimals)))):
+            val = 0.0
         if decimals == 0:
             return str(int(round(val)))
-        return f"{val:.{decimals}f}".rstrip("0").rstrip(".") or "0"
+        s = f"{val:.{decimals}f}".rstrip("0").rstrip(".")
+        return "0" if s in ("", "-0", "-") else s
 
     def tx(x):
         return fmt(x * scale_x + offset_x)
 
     def ty(y):
         return fmt(y * scale_y + offset_y)
+
+    def _need(count, cmd_name):
+        if i + count > len(tokens):
+            raise ValueError(f"Truncated SVG path command {cmd_name!r}: expected {count} parameter(s) at token {i}")
 
     i = 0
     curr_x, curr_y = 0.0, 0.0
@@ -117,6 +190,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             cmd = last_cmd
 
         if cmd in ("M", "m"):
+            _need(2, cmd)
             x = float(tokens[i])
             y = float(tokens[i + 1])
             i += 2
@@ -128,6 +202,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = "l" if cmd == "m" else "L"
 
         elif cmd in ("L", "l"):
+            _need(2, cmd)
             x = float(tokens[i])
             y = float(tokens[i + 1])
             i += 2
@@ -138,6 +213,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("H", "h"):
+            _need(1, cmd)
             x = float(tokens[i])
             i += 1
             curr_x = curr_x + x if cmd == "h" else x
@@ -146,6 +222,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("V", "v"):
+            _need(1, cmd)
             y = float(tokens[i])
             i += 1
             curr_y = curr_y + y if cmd == "v" else y
@@ -154,6 +231,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("C", "c"):
+            _need(6, cmd)
             x1 = float(tokens[i])
             y1 = float(tokens[i + 1])
             x2 = float(tokens[i + 2])
@@ -176,6 +254,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("S", "s"):
+            _need(4, cmd)
             x2 = float(tokens[i])
             y2 = float(tokens[i + 1])
             x = float(tokens[i + 2])
@@ -198,6 +277,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("Q", "q"):
+            _need(4, cmd)
             x1 = float(tokens[i])
             y1 = float(tokens[i + 1])
             x = float(tokens[i + 2])
@@ -214,6 +294,7 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cmd = cmd
 
         elif cmd in ("T", "t"):
+            _need(2, cmd)
             x = float(tokens[i])
             y = float(tokens[i + 1])
             i += 2
@@ -230,6 +311,24 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
             last_cubic_ctrl = None
             last_cmd = cmd
 
+        elif cmd in ("A", "a"):
+            _need(7, cmd)
+            rx = float(tokens[i])
+            ry = float(tokens[i + 1])
+            rot = float(tokens[i + 2])
+            large_arc = int(float(tokens[i + 3]))
+            sweep = int(float(tokens[i + 4]))
+            x = float(tokens[i + 5])
+            y = float(tokens[i + 6])
+            i += 7
+            ex = curr_x + x if cmd == "a" else x
+            ey = curr_y + y if cmd == "a" else y
+            for c1, c2, p3 in _arc_to_cubics(curr_x, curr_y, rx, ry, rot, large_arc, sweep, ex, ey):
+                ass_tokens.extend(["b", tx(c1[0]), ty(c1[1]), tx(c2[0]), ty(c2[1]), tx(p3[0]), ty(p3[1])])
+            curr_x, curr_y = ex, ey
+            last_cubic_ctrl, last_quad_ctrl = None, None
+            last_cmd = cmd
+
         elif cmd in ("Z", "z"):
             ass_tokens.append("c")
             curr_x, curr_y = start_x, start_y
@@ -241,31 +340,230 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
     return " ".join(ass_tokens)
 
 
-def svg_to_ass_subcommand(args):
-    """Process SVG or VectorCraft exported vector file into ASS drawing or clip."""
-    svg_path = Path(args.svg_file)
-    if svg_path.exists():
-        content = svg_path.read_text(encoding="utf-8")
-        paths = re.findall(r'<path[^>]+d="([^"]+)"', content, re.IGNORECASE)
-        if not paths:
-            paths = re.findall(r'd="([^"]+)"', content, re.IGNORECASE)
-        if not paths:
-            print("Error: No path elements found in SVG file.", file=sys.stderr)
-            return 1
-        d_str = " ".join(paths)
-    else:
-        d_str = args.svg_file
+def _extract_svg_paths_with_translate(content: str) -> list[tuple[str, float, float]]:
+    """Extract (d_attr, tx, ty) tuples from <path ...> tags, honoring transform='translate(x[, y])'."""
+    results = []
+    for tag_m in re.finditer(r"<path\b([^>]*)/?>", content, re.IGNORECASE):
+        attrs = tag_m.group(1)
+        d_m = re.search(r"""\bd\s*=\s*(["'])([^"']+)\1""", attrs, re.IGNORECASE)
+        if not d_m:
+            continue
+        tx_val, ty_val = 0.0, 0.0
+        tr_m = re.search(r"""\btransform\s*=\s*(["'])([^"']+)\1""", attrs, re.IGNORECASE)
+        if tr_m:
+            for t_m in re.finditer(
+                r"translate\(\s*([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)(?:[\s,]+([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?))?\s*\)",
+                tr_m.group(2),
+                re.IGNORECASE,
+            ):
+                tx_val += float(t_m.group(1))
+                if t_m.group(2) is not None:
+                    ty_val += float(t_m.group(2))
+        results.append((d_m.group(2), tx_val, ty_val))
+    if not results:
+        for d_m in re.finditer(r"""\bd\s*=\s*(["'])([^"']+)\1""", content, re.IGNORECASE):
+            results.append((d_m.group(2), 0.0, 0.0))
+    return results
 
-    ass_drawing = parse_svg_path_advanced(
-        d_str,
-        scale_x=args.scale_x,
-        scale_y=args.scale_y,
-        offset_x=args.offset_x,
-        offset_y=args.offset_y,
-        decimals=args.decimals
-    ).strip()
+
+def normalize_svg_with_picosvg(svg_content: str) -> tuple[str, str | None]:
+    """Optionally normalize SVG (expand strokes to fills, flatten transforms/defs) via `picosvg`."""
+    try:
+        from picosvg.svg import SVG  # type: ignore[import-not-found]
+    except ImportError:
+        return svg_content, "picosvg not installed; skipped --normalize-svg (install with: pip install picosvg)"
+    try:
+        pico = SVG.fromstring(svg_content).topicosvg()
+        return pico.tostring(), None
+    except Exception as exc:
+        return svg_content, f"picosvg normalization failed ({exc}); using original SVG"
+
+
+def parse_svg_with_svgelements(
+    svg_content: str,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    decimals: int = 1,
+) -> str:
+    """Parse full SVG 1.1/2.0 document (shapes, groups, transforms, viewBox, arcs) via optional `svgelements`."""
+    import io
+    import svgelements  # type: ignore[import-not-found]
+
+    def fmt(val):
+        if decimals == 0:
+            iv = int(round(val))
+            return "0" if iv == 0 else str(iv)
+        s = f"{val:.{decimals}f}".rstrip("0").rstrip(".")
+        return "0" if s in ("", "-", "-0") else s
+
+    def tx(x):
+        return fmt(float(x) * scale_x + offset_x)
+
+    def ty(y):
+        return fmt(float(y) * scale_y + offset_y)
+
+    svg = svgelements.SVG.parse(io.StringIO(svg_content))
+    ass_tokens = []
+    for elem in svg.elements():
+        if not isinstance(elem, svgelements.Shape):
+            continue
+        path = svgelements.Path(elem)
+        path.reify()
+        for seg in path.segments():
+            if isinstance(seg, svgelements.Move):
+                ass_tokens.extend(["m", tx(seg.end.x), ty(seg.end.y)])
+            elif isinstance(seg, svgelements.Line):
+                ass_tokens.extend(["l", tx(seg.end.x), ty(seg.end.y)])
+            elif isinstance(seg, svgelements.CubicBezier):
+                ass_tokens.extend([
+                    "b",
+                    tx(seg.control1.x), ty(seg.control1.y),
+                    tx(seg.control2.x), ty(seg.control2.y),
+                    tx(seg.end.x), ty(seg.end.y),
+                ])
+            elif isinstance(seg, svgelements.QuadraticBezier):
+                c1, c2, p2 = quad_to_cubic(
+                    (seg.start.x, seg.start.y),
+                    (seg.control.x, seg.control.y),
+                    (seg.end.x, seg.end.y),
+                )
+                ass_tokens.extend(["b", tx(c1[0]), ty(c1[1]), tx(c2[0]), ty(c2[1]), tx(p2[0]), ty(p2[1])])
+            elif isinstance(seg, svgelements.Arc):
+                for sub_c in seg.as_cubic_curves():
+                    ass_tokens.extend([
+                        "b",
+                        tx(sub_c.control1.x), ty(sub_c.control1.y),
+                        tx(sub_c.control2.x), ty(sub_c.control2.y),
+                        tx(sub_c.end.x), ty(sub_c.end.y),
+                    ])
+            elif isinstance(seg, svgelements.Close):
+                ass_tokens.append("c")
+    return " ".join(ass_tokens)
+
+
+def convert_svg_to_ass(
+    svg_source: str,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    decimals: int = 1,
+    parser_mode: str = "auto",
+    normalize_svg: bool = False,
+) -> dict:
+    """Convert an SVG file path, SVG XML string, or raw `d` path string into an ASS drawing."""
+    if parser_mode not in ("auto", "svgelements", "regex"):
+        raise ValueError(f"Unsupported parser_mode: {parser_mode!r}")
+
+    is_file = False
+    svg_path = None
+    if isinstance(svg_source, Path):
+        svg_path = svg_source
+        is_file = svg_path.exists() and svg_path.is_file()
+    elif isinstance(svg_source, str) and "\n" not in svg_source and "<svg" not in svg_source.lower() and len(svg_source) < 4096:
+        try:
+            cand = Path(svg_source)
+            if cand.exists() and cand.is_file():
+                svg_path = cand
+                is_file = True
+        except OSError:
+            is_file = False
+
+    if is_file and svg_path is not None:
+        content = svg_path.read_text(encoding="utf-8")
+        is_svg_xml = "<svg" in content.lower()
+    else:
+        content = str(svg_source)
+        is_svg_xml = "<svg" in content.lower()
+
+    warnings = []
+    if normalize_svg and is_svg_xml:
+        content, warn = normalize_svg_with_picosvg(content)
+        if warn:
+            warnings.append(warn)
+
+    used_parser = "regex"
+    ass_drawing = ""
+    if is_svg_xml and parser_mode in ("auto", "svgelements"):
+        try:
+            ass_drawing = parse_svg_with_svgelements(
+                content,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                offset_x=offset_x,
+                offset_y=offset_y,
+                decimals=decimals,
+            ).strip()
+            used_parser = "svgelements"
+        except ImportError as exc:
+            if parser_mode == "svgelements":
+                raise ImportError(
+                    "svgelements is required for --parser svgelements. Install with: pip install svgelements"
+                ) from exc
+            warnings.append("svgelements not installed; fell back to built-in regex SVG path parser")
+
+    if not ass_drawing:
+        if is_svg_xml or is_file:
+            path_entries = _extract_svg_paths_with_translate(content)
+            if not path_entries:
+                raise ValueError("No path elements found in SVG file.")
+            parts = []
+            for d_part, tx_val, ty_val in path_entries:
+                seg = parse_svg_path_advanced(
+                    d_part,
+                    scale_x=scale_x,
+                    scale_y=scale_y,
+                    offset_x=offset_x + tx_val * scale_x,
+                    offset_y=offset_y + ty_val * scale_y,
+                    decimals=decimals,
+                ).strip()
+                if seg:
+                    parts.append(seg)
+            ass_drawing = " ".join(parts).strip()
+        else:
+            ass_drawing = parse_svg_path_advanced(
+                content,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                offset_x=offset_x,
+                offset_y=offset_y,
+                decimals=decimals,
+            ).strip()
+        used_parser = "regex"
+
+    if not ass_drawing:
+        raise ValueError("SVG path produced no ASS drawing commands.")
 
     body = ass_drawing if ass_drawing.startswith("m ") else f"m {ass_drawing}"
+    return {
+        "drawing": body,
+        "parser_used": used_parser,
+        "warnings": warnings,
+    }
+
+
+def svg_to_ass_subcommand(args):
+    """Process SVG or VectorCraft exported vector file into ASS drawing or clip."""
+    try:
+        res = convert_svg_to_ass(
+            args.svg_file,
+            scale_x=args.scale_x,
+            scale_y=args.scale_y,
+            offset_x=args.offset_x,
+            offset_y=args.offset_y,
+            decimals=args.decimals,
+            parser_mode=getattr(args, "parser", "auto"),
+            normalize_svg=getattr(args, "normalize_svg", False),
+        )
+    except (ValueError, ImportError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    for w in res["warnings"]:
+        print(f"Warning: {w}", file=sys.stderr)
+    body = res["drawing"]
 
     if args.format == "clip":
         print(f"\\clip({body})")
@@ -580,6 +878,8 @@ def main():
     p_svg.add_argument("--offset-x", type=float, default=0.0)
     p_svg.add_argument("--offset-y", type=float, default=0.0)
     p_svg.add_argument("--decimals", type=int, default=1)
+    p_svg.add_argument("--parser", choices=["auto", "svgelements", "regex"], default="auto", help="SVG parser backend (default: auto)")
+    p_svg.add_argument("--normalize-svg", action="store_true", help="Expand strokes to fills and flatten transforms via optional picosvg")
     p_svg.add_argument("--format", choices=["raw", "drawing", "clip", "iclip", "dialogue"], default="raw")
     p_svg.add_argument("--style", default="Sign_Shape")
     p_svg.add_argument("--start", default="0:00:00.00")

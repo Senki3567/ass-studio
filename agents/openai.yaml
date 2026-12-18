@@ -1,4 +1,4 @@
 interface:
   display_name: "ASS Studio"
-  short_description: "Typeset sign, karaoke và biên tập phụ đề ASS"
-  default_prompt: "Dùng $ass-studio để làm phụ đề ASS, đối chiếu video gốc và kiểm chứng đúng phạm vi thay đổi."
+  short_description: "Typeset sign, karaoke, motion tracking và QC phụ đề ASS đa harness"
+  default_prompt: "Dùng $ass-studio để xử lý phụ đề ASS: ưu tiên studio_pipeline.py --compact, đối chiếu video/ảnh thật và kiểm chứng đúng phạm vi thay đổi."

@@ -506,12 +506,88 @@ def mask_to_ass(
     }
 
 
-def mask_file_to_ass(path: str | Path, **kwargs) -> dict:
+def _vtracer_file_to_ass(
+    path: str | Path,
+    scale: int = 1,
+    precision: int = 2,
+    colormode: str = "binary",
+    hierarchical: str = "cutout",
+    filter_speckle: int = 4,
+    corner_threshold: int = 60,
+    path_precision: int = 2,
+) -> dict:
+    """Trace a raster mask image into smooth cubic Bezier ASS paths via optional `vtracer`."""
+    try:
+        import vtracer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "vtracer is required for --backend vtracer. Install with: pip install vtracer"
+        ) from exc
+    import tempfile
+    from craft_bridge import _extract_svg_paths_with_translate, parse_svg_path_advanced
+
+    scale_int = int(scale)
+    factor = _scale_factor(scale_int)
+    with tempfile.TemporaryDirectory(prefix="ass-vtracer-") as tmp:
+        svg_out = Path(tmp) / "traced.svg"
+        vtracer.convert_image_to_svg_py(
+            str(path),
+            str(svg_out),
+            colormode=colormode,
+            hierarchical=hierarchical,
+            mode="spline",
+            filter_speckle=int(filter_speckle),
+            corner_threshold=int(corner_threshold),
+            path_precision=int(path_precision),
+        )
+        svg_text = svg_out.read_text(encoding="utf-8")
+    path_entries = _extract_svg_paths_with_translate(svg_text)
+    ass_parts = []
+    for d, tx_val, ty_val in path_entries:
+        part = parse_svg_path_advanced(
+            d,
+            scale_x=factor,
+            scale_y=factor,
+            offset_x=tx_val * factor,
+            offset_y=ty_val * factor,
+            decimals=int(precision),
+        ).strip()
+        if part:
+            ass_parts.append(part)
+    drawing = " ".join(ass_parts)
+    return {
+        "schema": "ass-studio.mask-to-ass.v1",
+        "backend": "vtracer",
+        "hierarchical": hierarchical,
+        "drawing": drawing,
+        "scale": scale_int,
+        "contour_count": len(ass_parts),
+        "outer_count": len(ass_parts),
+        "hole_count": 0,
+        "empty": drawing == "",
+    }
+
+
+def mask_file_to_ass(path: str | Path, backend: str = "opencv", **kwargs) -> dict:
+    if backend not in ("opencv", "vtracer", "auto"):
+        raise ValueError(f"Unsupported mask-to-ass backend: {backend!r} (choose opencv, vtracer, or auto)")
+    if backend in ("vtracer", "auto"):
+        try:
+            return _vtracer_file_to_ass(
+                path,
+                scale=kwargs.get("scale", 1),
+                precision=kwargs.get("precision", 2),
+            )
+        except ImportError:
+            if backend == "vtracer":
+                raise
     cv2 = _cv2()
     img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if img is None:
         raise ValueError(f"Could not read mask image: {path}")
-    return mask_to_ass(img, **kwargs)
+    res = mask_to_ass(img, **kwargs)
+    res["backend"] = "opencv"
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -908,6 +984,110 @@ def _boolean_raster(
     return out_rings
 
 
+def _drawing_to_pathops(drawing_str: str, p_scale: int = 1):
+    """Convert an ASS drawing directly into a skia-pathops Path preserving cubic Beziers."""
+    import pathops  # type: ignore[import-not-found]
+
+    factor = _scale_factor(p_scale)
+    expanded, _ = _expand_implicit_drawing(drawing_str)
+    cmds = parse_ass_drawing_commands(expanded)
+    path = pathops.Path()
+    pen = path.getPen()
+    started = False
+    for item in cmds:
+        cmd = item["cmd"]
+        pts = [(p[0] / factor, p[1] / factor) for p in item["pts"]]
+        if cmd in ("m", "n"):
+            if started:
+                pen.closePath()
+            if pts:
+                pen.moveTo(pts[0])
+                started = True
+        elif cmd == "l" and pts:
+            if not started:
+                pen.moveTo(pts[0])
+                started = True
+            else:
+                pen.lineTo(pts[0])
+        elif cmd == "b" and len(pts) >= 3:
+            if not started:
+                pen.moveTo(pts[0])
+                started = True
+            pen.curveTo(pts[0], pts[1], pts[2])
+        elif cmd == "c":
+            if started:
+                pen.closePath()
+                started = False
+    if started:
+        pen.closePath()
+    return path
+
+
+def _pathops_to_ass(path, p_scale: int = 1, precision: int = 2) -> tuple[str, int]:
+    """Serialize a skia-pathops Path back to an ASS drawing string preserving `b` curves."""
+    import pathops  # type: ignore[import-not-found]
+
+    factor = _scale_factor(p_scale)
+    parts: list[str] = []
+    contour_count = 0
+    cur_pt = (0.0, 0.0)
+    start_pt = (0.0, 0.0)
+    for verb, pts in path:
+        if verb == pathops.PathVerb.MOVE:
+            contour_count += 1
+            x, y = pts[0]
+            cur_pt = (float(x), float(y))
+            start_pt = cur_pt
+            parts.extend(["m", fmt_num(x * factor, precision), fmt_num(y * factor, precision)])
+        elif verb == pathops.PathVerb.LINE:
+            x, y = pts[0]
+            cur_pt = (float(x), float(y))
+            parts.extend(["l", fmt_num(x * factor, precision), fmt_num(y * factor, precision)])
+        elif verb == pathops.PathVerb.QUAD:
+            # Exact quadratic (cur_pt, p1, p2) -> cubic (c1, c2, p2) degree elevation
+            p0 = cur_pt
+            p1 = (float(pts[0][0]), float(pts[0][1]))
+            p2 = (float(pts[1][0]), float(pts[1][1]))
+            c1 = (p0[0] + (2.0 / 3.0) * (p1[0] - p0[0]), p0[1] + (2.0 / 3.0) * (p1[1] - p0[1]))
+            c2 = (p2[0] + (2.0 / 3.0) * (p1[0] - p2[0]), p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
+            cur_pt = p2
+            parts.extend([
+                "b",
+                fmt_num(c1[0] * factor, precision), fmt_num(c1[1] * factor, precision),
+                fmt_num(c2[0] * factor, precision), fmt_num(c2[1] * factor, precision),
+                fmt_num(p2[0] * factor, precision), fmt_num(p2[1] * factor, precision),
+            ])
+        elif verb == pathops.PathVerb.CUBIC:
+            (x1, y1), (x2, y2), (x3, y3) = pts[0], pts[1], pts[2]
+            cur_pt = (float(x3), float(y3))
+            parts.extend([
+                "b",
+                fmt_num(x1 * factor, precision), fmt_num(y1 * factor, precision),
+                fmt_num(x2 * factor, precision), fmt_num(y2 * factor, precision),
+                fmt_num(x3 * factor, precision), fmt_num(y3 * factor, precision),
+            ])
+        elif verb == pathops.PathVerb.CLOSE:
+            cur_pt = start_pt
+            parts.append("c")
+    return " ".join(parts), contour_count
+
+
+def _boolean_pathops(drawing_a: str, drawing_b: str, op: str, p_scale: int, precision: int) -> tuple[str, int]:
+    import pathops  # type: ignore[import-not-found]
+
+    op_map = {
+        "union": pathops.PathOp.UNION,
+        "difference": pathops.PathOp.DIFFERENCE,
+        "intersection": pathops.PathOp.INTERSECTION,
+        "xor": pathops.PathOp.XOR,
+    }
+    pa = _drawing_to_pathops(drawing_a, p_scale=p_scale)
+    pb = _drawing_to_pathops(drawing_b, p_scale=p_scale)
+    res = pathops.op(pa, pb, op_map[op], fix_winding=True)
+    res.simplify()
+    return _pathops_to_ass(res, p_scale=p_scale, precision=precision)
+
+
 def boolean_op(
     drawing_a: str,
     drawing_b: str,
@@ -919,45 +1099,74 @@ def boolean_op(
     raster_scale: float = 2.0,
     raster_epsilon: float = 0.5,
     raster_pad: int = 4,
+    backend: str = "auto",
 ) -> dict:
     """Compute a 2D boolean operation on two ASS drawings.
 
-    Uses `shapely` if installed (with forced `orient(poly, sign=1.0)` winding).
-    Raises `ImportError` with `pip install shapely` guidance otherwise unless
-    `fallback_raster=True`, which uses OpenCV mask boolean + `RETR_CCOMP`.
+    Backend selection (`backend='auto'`):
+      1. `skia-pathops` (`pathops`) if installed — preserves exact cubic `b` Bezier curves.
+      2. `shapely` if installed — analytical polygon boolean with forced winding.
+      3. OpenCV mask raster boolean when `fallback_raster=True` or `backend='raster'`.
     """
     if op not in _BOOL_OPS:
         raise ValueError(f"op must be one of {_BOOL_OPS}, got {op!r}")
+    if backend not in ("auto", "pathops", "shapely", "raster"):
+        raise ValueError(f"Unsupported boolean backend: {backend!r}")
     _scale_factor(p_scale)
+
+    if backend in ("auto", "pathops"):
+        try:
+            drawing, poly_count = _boolean_pathops(drawing_a, drawing_b, op, p_scale=p_scale, precision=precision)
+            return {
+                "schema": "ass-studio.shape-boolean.v1",
+                "op": op,
+                "backend": "pathops",
+                "drawing": drawing,
+                "polygon_count": poly_count if drawing else 0,
+                "p_scale": int(p_scale),
+                "empty": drawing == "",
+            }
+        except ImportError:
+            if backend == "pathops":
+                raise ImportError(
+                    "skia-pathops is required for --backend pathops. Install with: pip install skia-pathops"
+                )
 
     rings_a = drawing_to_polygons(drawing_a, p_scale=p_scale, bezier_steps=bezier_steps)
     rings_b = drawing_to_polygons(drawing_b, p_scale=p_scale, bezier_steps=bezier_steps)
 
-    backend = "shapely"
-    try:
-        out_rings = _boolean_shapely(rings_a, rings_b, op)
-    except ImportError as exc:
-        if not fallback_raster:
-            raise ImportError(
-                "shapely is required for analytical boolean operations. "
-                "Install it with: pip install shapely "
-                "(or pass --fallback-raster to use OpenCV mask boolean)."
-            ) from exc
-        backend = "raster"
+    used_backend = "shapely"
+    if backend == "raster":
+        used_backend = "raster"
         out_rings = _boolean_raster(
-            rings_a,
-            rings_b,
-            op,
-            raster_scale=raster_scale,
-            raster_epsilon=raster_epsilon,
-            raster_pad=raster_pad,
+            rings_a, rings_b, op,
+            raster_scale=raster_scale, raster_epsilon=raster_epsilon, raster_pad=raster_pad,
         )
+    else:
+        try:
+            out_rings = _boolean_shapely(rings_a, rings_b, op)
+        except ImportError as exc:
+            if not fallback_raster:
+                raise ImportError(
+                    "skia-pathops or shapely is required for analytical boolean operations. "
+                    "Install with: pip install skia-pathops shapely "
+                    "(or pass --fallback-raster to use OpenCV mask boolean)."
+                ) from exc
+            used_backend = "raster"
+            out_rings = _boolean_raster(
+                rings_a,
+                rings_b,
+                op,
+                raster_scale=raster_scale,
+                raster_epsilon=raster_epsilon,
+                raster_pad=raster_pad,
+            )
 
     drawing = polygons_to_ass(out_rings, scale=p_scale, precision=precision)
     return {
         "schema": "ass-studio.shape-boolean.v1",
         "op": op,
-        "backend": backend,
+        "backend": used_backend,
         "drawing": drawing,
         "polygon_count": len(out_rings) if drawing else 0,
         "p_scale": int(p_scale),
@@ -966,15 +1175,384 @@ def boolean_op(
 
 
 # ---------------------------------------------------------------------------
+# 6. DepCtrl Vector Craft & Wave 2 Offset / Stroke-to-Outline (pyclipr + fallback)
+# ---------------------------------------------------------------------------
+
+def merge_drawings(
+    items: Sequence[dict],
+    p_scale: int = 1,
+    precision: int = 2,
+    normalize: bool = False,
+) -> dict:
+    """Combine multiple ASS \\p drawings with optional (x, y) offsets into one drawing (l0.MergeDrawings).
+
+    Each item is `{"drawing": str, "pos": [dx, dy]}` (pos defaults to [0, 0]).
+    """
+    _scale_factor(p_scale)
+    parts: list[str] = []
+    for it in items:
+        drw = str(it.get("drawing", "")).strip()
+        if not drw:
+            continue
+        pos = it.get("pos", [0.0, 0.0])
+        dx, dy = float(pos[0]), float(pos[1])
+        if abs(dx) > 1e-9 or abs(dy) > 1e-9:
+            mat = [[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]]
+            shifted = _sanitize_drawing_tokens(
+                transform_ass_drawing(drw, mat, p_scale=int(p_scale), precision=int(precision))
+            )
+            parts.append(shifted)
+        else:
+            parts.append(drw)
+    merged = " ".join(p for p in parts if p)
+    norm_info = None
+    if normalize and merged:
+        norm_info = normalize_drawing(merged, p_scale=p_scale, precision=precision)
+        merged = norm_info["drawing"]
+    res = {
+        "schema": "ass-studio.merge-drawings.v1",
+        "input_count": len(items),
+        "p_scale": int(p_scale),
+        "drawing": merged,
+        "empty": merged == "",
+    }
+    if norm_info is not None:
+        res["normalized"] = norm_info
+    return res
+
+
+def flip_mask(
+    drawing_str: str,
+    frame_box: Sequence[float] | None = None,
+    p_scale: int = 1,
+    precision: int = 2,
+    bezier_steps: int = 12,
+) -> dict:
+    """Reverse contour winding of an ASS mask drawing; optionally wrap in an outer frame box
+    with opposite winding to punch hollow holes (unanimated Masquerade Flip Mask)."""
+    _scale_factor(p_scale)
+    rings = drawing_to_polygons(drawing_str, p_scale=p_scale, bezier_steps=bezier_steps)
+    flipped = [list(reversed(r)) for r in rings if len(r) >= 3]
+    if frame_box is not None:
+        x0, y0, x1, y1 = [float(v) for v in frame_box]
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("frame_box [x0, y0, x1, y1] must satisfy x1 > x0 and y1 > y0")
+        outer = orient_ring([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], positive=True)
+        # Ensure holes have opposite (negative) winding relative to outer frame box.
+        holes = [orient_ring(r, positive=False) for r in rings if len(r) >= 3]
+        out_rings = [outer] + holes
+    else:
+        out_rings = flipped
+    drawing = polygons_to_ass(out_rings, scale=p_scale, precision=precision)
+    return {
+        "schema": "ass-studio.flip-mask.v1",
+        "p_scale": int(p_scale),
+        "has_frame_box": frame_box is not None,
+        "contour_count": len(out_rings),
+        "drawing": drawing,
+        "empty": drawing == "",
+    }
+
+
+def _offset_polygon_pure(ring: Sequence[tuple[float, float]], delta: float, miter_limit: float = 2.5) -> list[tuple[float, float]]:
+    """Pure-Python miter/bevel offset for a simple closed polygon (zero-dep fallback)."""
+    n = len(ring)
+    if n < 3 or abs(delta) < 1e-9:
+        return list(ring)
+    # Orient ring to positive signed area (CCW in math coords; outward normal points right of edge)
+    pts = orient_ring(ring, positive=True)
+    # Compute unit outward normals for each edge (p_i -> p_{i+1})
+    normals: list[tuple[float, float]] = []
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        dx, dy = x1 - x0, y1 - y0
+        ln = math.hypot(dx, dy)
+        if ln < 1e-12:
+            normals.append((0.0, 0.0))
+        else:
+            # For positive signed_area ring, outward normal is (dy/ln, -dx/ln)
+            normals.append((dy / ln, -dx / ln))
+
+    out: list[tuple[float, float]] = []
+    for i in range(n):
+        n_prev = normals[(i - 1) % n]
+        n_curr = normals[i]
+        bx = n_prev[0] + n_curr[0]
+        by = n_prev[1] + n_curr[1]
+        blen = math.hypot(bx, by)
+        if blen < 1e-9:
+            out.append((pts[i][0] + n_curr[0] * delta, pts[i][1] + n_curr[1] * delta))
+            continue
+        bx /= blen
+        by /= blen
+        cos_half = max(0.15, n_curr[0] * bx + n_curr[1] * by)
+        miter_scale = min(float(miter_limit), 1.0 / cos_half)
+        out.append((pts[i][0] + bx * delta * miter_scale, pts[i][1] + by * delta * miter_scale))
+    cleaned = _dedup_ring(out, tol=1e-6)
+    if len(cleaned) < 3:
+        return []
+    # Reject inverted collapse on extreme negative deflate
+    if delta < 0.0 and signed_area(cleaned) <= 1e-6:
+        return []
+    return cleaned
+
+
+def offset_drawing(
+    drawing_str: str,
+    delta: float,
+    join_type: str = "round",
+    end_type: str = "polygon",
+    p_scale: int = 1,
+    precision: int = 2,
+    bezier_steps: int = 12,
+    miter_limit: float = 2.0,
+) -> dict:
+    """Inflate (delta > 0) or deflate (delta < 0) an ASS drawing (ILL.Shapery Offset).
+
+    Backend priority:
+      1. Optional lazy-imported `pyclipr` (Clipper2 exact integer offset).
+      2. Optional lazy-imported `shapely` (`buffer`).
+      3. Built-in pure-Python miter/bevel polygon offset fallback.
+    """
+    _scale_factor(p_scale)
+    rings = drawing_to_polygons(drawing_str, p_scale=p_scale, bezier_steps=bezier_steps)
+    if not rings:
+        return {
+            "schema": "ass-studio.shape-offset.v1",
+            "backend": "none",
+            "delta": float(delta),
+            "drawing": "",
+            "polygon_count": 0,
+            "empty": True,
+        }
+
+    out_rings: list[list[tuple[float, float]]] = []
+    backend = "pure_python"
+    warnings: list[str] = []
+
+    try:
+        import pyclipr  # type: ignore[import-not-found]
+
+        join_map = {
+            "round": pyclipr.JoinType.Round,
+            "miter": pyclipr.JoinType.Miter,
+            "square": pyclipr.JoinType.Square,
+        }
+        end_map = {
+            "polygon": pyclipr.EndType.Polygon,
+            "round": pyclipr.EndType.Round,
+            "square": pyclipr.EndType.Square,
+            "butt": pyclipr.EndType.Butt,
+        }
+        po = pyclipr.ClipperOffset()
+        po.scaleFactor = 1000.0
+        po.miterLimit = float(miter_limit)
+        po.addPaths(rings, join_map.get(join_type, pyclipr.JoinType.Round), end_map.get(end_type, pyclipr.EndType.Polygon))
+        res_paths = po.execute(float(delta))
+        for path in res_paths:
+            pts = [(float(p[0]), float(p[1])) for p in path]
+            pts = _dedup_ring(pts)
+            if len(pts) >= 3:
+                out_rings.append(pts)
+        backend = "pyclipr"
+    except ImportError:
+        try:
+            from shapely.geometry.polygon import orient
+
+            join_style = {"round": 1, "miter": 2, "square": 3}.get(join_type, 1)
+            geom = _rings_to_shapely(rings)
+            buffered = geom.buffer(float(delta), join_style=join_style, mitre_limit=float(miter_limit))
+            for poly in _extract_shapely_polygons(buffered):
+                if poly.is_empty or poly.area < 1e-9:
+                    continue
+                oriented = orient(poly, sign=1.0)
+                ext = [(float(x), float(y)) for x, y in list(oriented.exterior.coords)[:-1]]
+                if len(ext) >= 3:
+                    out_rings.append(ext)
+                for interior in oriented.interiors:
+                    hole = [(float(x), float(y)) for x, y in list(interior.coords)[:-1]]
+                    if len(hole) >= 3:
+                        out_rings.append(hole)
+            backend = "shapely"
+        except ImportError:
+            warnings.append("pyclipr and shapely not installed; used pure-Python miter polygon offset fallback")
+            for ring in rings:
+                is_outer = signed_area(ring) >= 0.0
+                eff_delta = float(delta) if is_outer else -float(delta)
+                res_ring = _offset_polygon_pure(ring, eff_delta, miter_limit=miter_limit)
+                if res_ring:
+                    out_rings.append(orient_ring(res_ring, positive=is_outer))
+            backend = "pure_python"
+
+    drawing = polygons_to_ass(out_rings, scale=p_scale, precision=precision)
+    res = {
+        "schema": "ass-studio.shape-offset.v1",
+        "backend": backend,
+        "delta": float(delta),
+        "join_type": join_type,
+        "p_scale": int(p_scale),
+        "polygon_count": len(out_rings) if drawing else 0,
+        "drawing": drawing,
+        "empty": drawing == "",
+    }
+    if warnings:
+        res["warnings"] = warnings
+    return res
+
+
+def stroke_to_outline(
+    drawing_str: str,
+    width: float,
+    join_type: str = "round",
+    end_type: str = "round",
+    p_scale: int = 1,
+    precision: int = 2,
+    bezier_steps: int = 12,
+) -> dict:
+    """Expand an open (or closed) ASS path stroke into a closed filled outline polygon
+    so `libass` never auto-closes open strokes into unwanted wedges.
+
+    Uses optional `pyclipr` (Clipper2 open-path offset) when installed, with a pure-Python
+    ribbon expansion fallback when unavailable.
+    """
+    half_w = float(width) * 0.5
+    if half_w <= 0.0:
+        raise ValueError("stroke width must be > 0")
+    factor = _scale_factor(p_scale)
+    expanded, _ = _expand_implicit_drawing(drawing_str)
+    cmds = parse_ass_drawing_commands(expanded)
+    polylines: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for item in cmds:
+        cmd = item["cmd"]
+        pts = [(p[0] / factor, p[1] / factor) for p in item["pts"]]
+        if cmd in ("m", "n"):
+            if len(cur) >= 2:
+                polylines.append(cur)
+            cur = [pts[0]] if pts else []
+        elif cmd == "l" and pts:
+            cur.append(pts[0])
+        elif cmd == "b" and len(pts) >= 3 and cur:
+            cur.extend(_flatten_cubic(cur[-1], pts[0], pts[1], pts[2], bezier_steps))
+        elif cmd == "c":
+            if len(cur) >= 2:
+                cur.append(cur[0])
+                polylines.append(cur)
+            cur = []
+    if len(cur) >= 2:
+        polylines.append(cur)
+
+    if not polylines:
+        return {
+            "schema": "ass-studio.stroke-to-outline.v1",
+            "backend": "none",
+            "width": float(width),
+            "drawing": "",
+            "polygon_count": 0,
+            "empty": True,
+        }
+
+    out_rings: list[list[tuple[float, float]]] = []
+    backend = "pure_python"
+    warnings: list[str] = []
+    try:
+        import pyclipr  # type: ignore[import-not-found]
+
+        join_map = {"round": pyclipr.JoinType.Round, "miter": pyclipr.JoinType.Miter, "square": pyclipr.JoinType.Square}
+        end_map = {"round": pyclipr.EndType.Round, "square": pyclipr.EndType.Square, "butt": pyclipr.EndType.Butt}
+        po = pyclipr.ClipperOffset()
+        po.scaleFactor = 1000.0
+        po.addPaths(polylines, join_map.get(join_type, pyclipr.JoinType.Round), end_map.get(end_type, pyclipr.EndType.Round))
+        for path in po.execute(half_w):
+            pts = _dedup_ring([(float(p[0]), float(p[1])) for p in path])
+            if len(pts) >= 3:
+                out_rings.append(pts)
+        backend = "pyclipr"
+    except ImportError:
+        warnings.append("pyclipr not installed; used pure-Python ribbon stroke expansion fallback")
+        for pl in polylines:
+            left_pts: list[tuple[float, float]] = []
+            right_pts: list[tuple[float, float]] = []
+            m = len(pl)
+            for i in range(m):
+                if i == 0:
+                    dx, dy = pl[1][0] - pl[0][0], pl[1][1] - pl[0][1]
+                elif i == m - 1:
+                    dx, dy = pl[-1][0] - pl[-2][0], pl[-1][1] - pl[-2][1]
+                else:
+                    dx1, dy1 = pl[i][0] - pl[i - 1][0], pl[i][1] - pl[i - 1][1]
+                    dx2, dy2 = pl[i + 1][0] - pl[i][0], pl[i + 1][1] - pl[i][1]
+                    l1, l2 = max(1e-9, math.hypot(dx1, dy1)), max(1e-9, math.hypot(dx2, dy2))
+                    dx, dy = dx1 / l1 + dx2 / l2, dy1 / l1 + dy2 / l2
+                ln = math.hypot(dx, dy)
+                if ln < 1e-9:
+                    nx, ny = 0.0, 1.0
+                else:
+                    nx, ny = -dy / ln, dx / ln
+                left_pts.append((pl[i][0] + nx * half_w, pl[i][1] + ny * half_w))
+                right_pts.append((pl[i][0] - nx * half_w, pl[i][1] - ny * half_w))
+            ribbon = _dedup_ring(left_pts + list(reversed(right_pts)))
+            if len(ribbon) >= 3:
+                out_rings.append(orient_ring(ribbon, positive=True))
+        backend = "pure_python"
+
+    drawing = polygons_to_ass(out_rings, scale=p_scale, precision=precision)
+    res = {
+        "schema": "ass-studio.stroke-to-outline.v1",
+        "backend": backend,
+        "width": float(width),
+        "p_scale": int(p_scale),
+        "polygon_count": len(out_rings) if drawing else 0,
+        "drawing": drawing,
+        "empty": drawing == "",
+    }
+    if warnings:
+        res["warnings"] = warnings
+    return res
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
-def _emit_json(payload: dict, output: str | None) -> None:
-    text = json.dumps(payload, indent=2)
+def _get_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io
+        return agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument("--compact", action="store_true", help="Emit compact JSON summary")
+
+            @staticmethod
+            def is_compact(flag=False):
+                import os as _os
+                return bool(flag) or _os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+        return _AgentIOFallback
+
+
+def _emit_json(payload: dict, output: str | None, compact: bool = False) -> None:
+    agent_io = _get_agent_io()
     if output:
-        Path(output).write_text(text + "\n", encoding="utf-8")
+        Path(output).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        if agent_io.is_compact(compact):
+            agent_io.emit_json(payload, compact=True, report_path=output)
     else:
-        print(text)
+        agent_io.emit_json(payload, compact=compact)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -991,6 +1569,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_mask = sub.add_parser("mask-to-ass", help="Convert raster mask image to ASS drawing")
     p_mask.add_argument("--input", required=True, help="Path to mask image (PNG/BMP/etc.)")
+    p_mask.add_argument("--backend", choices=["opencv", "vtracer", "auto"], default="opencv", help="Vectorization backend (default: opencv)")
     p_mask.add_argument("--epsilon", type=float, default=1.0, help="approxPolyDP epsilon in pixels")
     p_mask.add_argument("--scale", type=int, default=1, choices=[1, 2, 3], help="ASS \\p scale (1|2|3)")
     p_mask.add_argument("--threshold", type=int, default=127, help="Binarization threshold 0..255")
@@ -1025,21 +1604,59 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_wipe.add_argument("--precision", type=int, default=2)
     p_wipe.add_argument("--output", help="Optional output JSON path")
 
-    p_bool = sub.add_parser("boolean", help="Boolean op on two ASS drawings (optional shapely)")
+    p_bool = sub.add_parser("boolean", help="Boolean op on two ASS drawings (skia-pathops / shapely / raster)")
     p_bool.add_argument("--op", required=True, choices=list(_BOOL_OPS))
     p_bool.add_argument("--a", required=True, help="First ASS drawing string")
     p_bool.add_argument("--b", required=True, help="Second ASS drawing string")
+    p_bool.add_argument("--backend", choices=["auto", "pathops", "shapely", "raster"], default="auto")
     p_bool.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
     p_bool.add_argument("--precision", type=int, default=2)
     p_bool.add_argument("--bezier-steps", type=int, default=12)
     p_bool.add_argument(
         "--fallback-raster",
         action="store_true",
-        help="Fall back to OpenCV mask boolean when shapely is not installed",
+        help="Fall back to OpenCV mask boolean when pathops/shapely are not installed",
     )
     p_bool.add_argument("--raster-scale", type=float, default=2.0)
     p_bool.add_argument("--raster-epsilon", type=float, default=0.5)
     p_bool.add_argument("--output", help="Optional output JSON path")
+
+    p_merge = sub.add_parser("merge-drawings", help="Combine multiple ASS \\p drawings with offsets (l0.MergeDrawings)")
+    p_merge.add_argument("--spec", required=True, help='JSON file with [{"drawing": "...", "pos": [dx, dy]}, ...]')
+    p_merge.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
+    p_merge.add_argument("--precision", type=int, default=2)
+    p_merge.add_argument("--normalize", action="store_true")
+    p_merge.add_argument("--output", help="Optional output JSON path")
+
+    p_flip = sub.add_parser("flip-mask", help="Reverse contour winding and optionally wrap in frame box (Masquerade)")
+    p_flip.add_argument("--drawing", required=True, help="ASS drawing string")
+    p_flip.add_argument("--frame-box", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"))
+    p_flip.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
+    p_flip.add_argument("--precision", type=int, default=2)
+    p_flip.add_argument("--output", help="Optional output JSON path")
+
+    p_off = sub.add_parser("offset", help="Inflate/deflate ASS drawing (pyclipr / shapely / pure-Python)")
+    p_off.add_argument("--drawing", required=True, help="ASS drawing string")
+    p_off.add_argument("--delta", type=float, required=True, help="Offset distance in px (>0 inflate, <0 deflate)")
+    p_off.add_argument("--join", choices=["round", "miter", "square"], default="round")
+    p_off.add_argument("--end", choices=["polygon", "round", "square", "butt"], default="polygon")
+    p_off.add_argument("--miter-limit", type=float, default=2.0)
+    p_off.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
+    p_off.add_argument("--precision", type=int, default=2)
+    p_off.add_argument("--output", help="Optional output JSON path")
+
+    p_stk = sub.add_parser("stroke-to-outline", help="Expand open/closed path stroke to closed outline polygon")
+    p_stk.add_argument("--drawing", required=True, help="ASS drawing string")
+    p_stk.add_argument("--width", type=float, required=True, help="Stroke width in px")
+    p_stk.add_argument("--join", choices=["round", "miter", "square"], default="round")
+    p_stk.add_argument("--end", choices=["round", "square", "butt"], default="round")
+    p_stk.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
+    p_stk.add_argument("--precision", type=int, default=2)
+    p_stk.add_argument("--output", help="Optional output JSON path")
+
+    agent_io = _get_agent_io()
+    for _sp in sub.choices.values():
+        agent_io.add_compact_arg(_sp)
 
     args = parser.parse_args(argv)
     try:
@@ -1050,6 +1667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "mask-to-ass":
             result = mask_file_to_ass(
                 args.input,
+                backend=args.backend,
                 epsilon=args.epsilon,
                 scale=args.scale,
                 threshold=args.threshold,
@@ -1094,6 +1712,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fallback_raster=args.fallback_raster,
                 raster_scale=args.raster_scale,
                 raster_epsilon=args.raster_epsilon,
+                backend=args.backend,
+            )
+        elif args.command == "merge-drawings":
+            raw_spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+            if isinstance(raw_spec, dict):
+                items = raw_spec.get("items", raw_spec.get("drawings"))
+            else:
+                items = raw_spec
+            if not isinstance(items, list):
+                raise ValueError("merge-drawings --spec must be a JSON list or an object with an 'items' list")
+            result = merge_drawings(items, p_scale=args.p_scale, precision=args.precision, normalize=args.normalize)
+        elif args.command == "flip-mask":
+            result = flip_mask(args.drawing, frame_box=args.frame_box, p_scale=args.p_scale, precision=args.precision)
+        elif args.command == "offset":
+            result = offset_drawing(
+                args.drawing,
+                delta=args.delta,
+                join_type=args.join,
+                end_type=args.end,
+                p_scale=args.p_scale,
+                precision=args.precision,
+                miter_limit=args.miter_limit,
+            )
+        elif args.command == "stroke-to-outline":
+            result = stroke_to_outline(
+                args.drawing,
+                width=args.width,
+                join_type=args.join,
+                end_type=args.end,
+                p_scale=args.p_scale,
+                precision=args.precision,
             )
         else:
             parser.error(f"Unknown command: {args.command}")
@@ -1102,7 +1751,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    _emit_json(result, args.output)
+    _emit_json(result, args.output, compact=args.compact)
     return 0
 
 

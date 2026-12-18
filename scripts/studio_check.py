@@ -81,13 +81,30 @@ def inspect_environment(probe=False):
         modules[module] = {'available': available, 'version': version}
 
     modules['onnxruntime'] = _find_onnxruntime(skill_root)
+    optional_modules = {}
+    for module, package in [
+        ('uharfbuzz', 'uharfbuzz'),
+        ('vtracer', 'vtracer'),
+        ('svgelements', 'svgelements'),
+        ('picosvg', 'picosvg'),
+        ('pathops', 'skia-pathops'),
+        ('pyclipr', 'pyclipr'),
+        ('shapely', 'shapely'),
+    ]:
+        available = importlib.util.find_spec(module) is not None
+        try:
+            version = importlib.metadata.version(package) if available else None
+        except importlib.metadata.PackageNotFoundError:
+            version = None
+        optional_modules[module] = {'available': available, 'version': version, 'package': package}
+
     ff_info = _check_fontforge_sys(probe=probe)
     font_db_info = _resolve_font_db(skill_root)
     onnx_model_p = skill_root / 'models' / 'fontdna-v2' / 'glyphdna.onnx'
     onnx_model_ok = onnx_model_p.is_file()
 
     commands = {name: {'path': shutil.which(name)} for name in
-                ['ffmpeg', 'ffprobe', 'blender', 'aegisub-cli', 'claude', 'opencode', 'agy']}
+                ['ffmpeg', 'ffprobe', 'blender', 'aegisub-cli', 'alass', 'alass-cli', 'claude', 'opencode', 'agy']}
     if probe:
         # Probe only documented version switches, never initialize a harness/session.
         for name, switch in [('ffmpeg', '-version'), ('ffprobe', '-version'), ('blender', '--version')]:
@@ -109,6 +126,7 @@ def inspect_environment(probe=False):
         'platform': platform.system(),
         'commands': commands,
         'modules': modules,
+        'optional_modules': optional_modules,
         'fontforge': ff_info,
         'libass_library': libass,
         'font_assets': {
@@ -126,6 +144,12 @@ def inspect_environment(probe=False):
             'font_db_ready': bool(font_db_info['available'] and modules['fontTools']['available'] and modules['cv2']['available']),
             'font_dna_onnx_ready': bool(onnx_model_ok and modules['onnxruntime']['available']),
             'vi_font_patch_ready': bool(libass and modules['fontTools']['available'] and modules['cv2']['available'] and ff_info['available']),
+            'vietnamese_gpos_shaping': optional_modules['uharfbuzz']['available'],
+            'bezier_tracing_vtracer': optional_modules['vtracer']['available'],
+            'svg_full_parser': optional_modules['svgelements']['available'],
+            'bezier_boolean_pathops': optional_modules['pathops']['available'],
+            'polygon_offset_pyclipr': optional_modules['pyclipr']['available'],
+            'external_alass_sync': bool(commands['alass']['path'] or commands['alass-cli']['path']),
             'image_perception': 'unknown: verify the current model and image-view tool',
             'automation_macros': 'unknown: binary, include paths, script dependencies and display need a real macro trial',
         },
@@ -133,11 +157,38 @@ def inspect_environment(probe=False):
     }
 
 
-def main():
+def main(argv=None):
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+
+            @staticmethod
+            def is_compact(flag=False):
+                import os as _os
+                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+        agent_io = _AgentIOFallback
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--probe', action='store_true', help='Also run bounded ffmpeg/ffprobe/Blender version probes')
-    args = parser.parse_args()
-    print(json.dumps(inspect_environment(args.probe), ensure_ascii=False, indent=2))
+    agent_io.add_compact_arg(parser)
+    args = parser.parse_args(argv)
+    agent_io.emit_json(inspect_environment(args.probe), compact=args.compact)
     return 0
 
 

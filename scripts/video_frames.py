@@ -20,7 +20,104 @@ def probe(path):
     return json.loads(result.stdout)
 
 
-def extract(video, frames, output, force=False):
+_FFMPEG_FILTER_CACHE = None
+
+
+def ffmpeg_available_filters():
+    """Return set of available ffmpeg filter names (cached)."""
+    global _FFMPEG_FILTER_CACHE
+    if _FFMPEG_FILTER_CACHE is not None:
+        return _FFMPEG_FILTER_CACHE
+    found = set()
+    try:
+        proc = subprocess.run(['ffmpeg', '-hide_banner', '-filters'], capture_output=True, text=True, timeout=10)
+        for line in (proc.stdout or '').splitlines():
+            m = re.match(r'^\s*[T.S.C.]+\s+([A-Za-z0-9_]+)\s+', line)
+            if m:
+                found.add(m.group(1))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    _FFMPEG_FILTER_CACHE = found
+    return found
+
+
+def probe_color_info(metadata):
+    """Inspect probed metadata for primary video stream color space and HDR status."""
+    streams = [
+        s for s in metadata.get('streams', [])
+        if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic')
+    ]
+    if not streams:
+        return {
+            'is_hdr': False,
+            'hdr_standard': None,
+            'color_space': None,
+            'color_primaries': None,
+            'color_transfer': None,
+            'color_range': None,
+            'pix_fmt': None,
+        }
+    v0 = streams[0]
+    cs = (v0.get('color_space') or '').strip()
+    cp = (v0.get('color_primaries') or '').strip()
+    ct = (v0.get('color_transfer') or '').strip()
+    cr = (v0.get('color_range') or '').strip()
+    pix_fmt = (v0.get('pix_fmt') or '').strip()
+    ct_low, cp_low = ct.lower(), cp.lower()
+    hdr_standard = None
+    if ct_low == 'smpte2084':
+        hdr_standard = 'PQ'
+    elif ct_low == 'arib-std-b67':
+        hdr_standard = 'HLG'
+    elif cp_low == 'bt2020':
+        hdr_standard = 'BT2020'
+    return {
+        'is_hdr': hdr_standard is not None,
+        'hdr_standard': hdr_standard,
+        'color_space': cs or None,
+        'color_primaries': cp or None,
+        'color_transfer': ct or None,
+        'color_range': cr or None,
+        'pix_fmt': pix_fmt or None,
+    }
+
+
+def build_hdr_tonemap_vf(color_info, tonemap='off', npl=100, available_filters=None):
+    """Build optional HDR->BT.709 Hable tone-mapping filter string and warnings."""
+    if tonemap not in ('off', 'auto'):
+        raise ValueError('--tonemap must be off or auto')
+    warnings = []
+    if not color_info.get('is_hdr'):
+        return None, warnings
+    desc = f"{color_info.get('hdr_standard')} ({color_info.get('color_primaries')}/{color_info.get('color_transfer')})"
+    if tonemap == 'off':
+        warnings.append(
+            f'Source video probes as HDR {desc}; extracting raw SDR PNG without tone-mapping '
+            '(pass --tonemap auto to convert to BT.709 SDR).'
+        )
+        return None, warnings
+    filters = available_filters if available_filters is not None else ffmpeg_available_filters()
+    if 'zscale' in filters and 'tonemap' in filters:
+        vf = (
+            f'zscale=t=linear:npl={int(npl)},format=gbrpf32le,'
+            'zscale=p=bt709,tonemap=hable:desat=0,'
+            'zscale=t=bt709:m=bt709:r=tv,format=rgb24'
+        )
+        return vf, warnings
+    if 'tonemap' in filters:
+        warnings.append(
+            f'HDR {desc} detected with --tonemap auto, but ffmpeg lacks zscale (libzimg); '
+            'falling back to basic tonemap=hable without linear zscale.'
+        )
+        return 'format=gbrpf32le,tonemap=hable:desat=0,format=rgb24', warnings
+    warnings.append(
+        f'HDR {desc} detected with --tonemap auto, but ffmpeg lacks both zscale and tonemap filters; '
+        'proceeding without tone-mapping.'
+    )
+    return None, warnings
+
+
+def extract(video, frames, output, force=False, tonemap='off', tonemap_npl=100):
     video, output = Path(video).resolve(), Path(output).resolve()
     if not video.is_file():
         raise ValueError('Input video does not exist')
@@ -31,18 +128,29 @@ def extract(video, frames, output, force=False):
     streams = [s for s in metadata.get('streams', []) if s.get('codec_type') == 'video']
     if not streams or streams[0].get('disposition', {}).get('attached_pic'):
         raise ValueError('First video stream is absent or an attached picture; select the source explicitly')
+    color_info = probe_color_info(metadata)
+    tonemap_vf, warnings = build_hdr_tonemap_vf(color_info, tonemap=tonemap, npl=tonemap_npl)
     paths = [output / f'frame_{n:06d}.png' for n in frames]
     if not force and any(p.exists() for p in paths + [output / 'frames.json', output / 'contact_sheet.jpg']):
         raise ValueError('Output artifacts already exist; use another folder or --force intentionally')
     output.mkdir(parents=True, exist_ok=True)
     selector = '+'.join(f'eq(n\\,{n})' for n in frames)
+    vf_chain = f'select={selector},showinfo'
+    if tonemap_vf:
+        vf_chain = f'{vf_chain},{tonemap_vf}'
     with tempfile.TemporaryDirectory(prefix='extract-', dir=output) as temp:
         pattern = str(Path(temp) / '%06d.png')
         args = ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'info', '-threads', '2',
                 '-copyts', '-i', str(video), '-map', '0:v:0', '-an', '-sn', '-dn',
-                '-vf', f'select={selector},showinfo', '-fps_mode', 'passthrough',
+                '-vf', vf_chain, '-fps_mode', 'passthrough',
                 '-frames:v', str(len(frames)), '-start_number', '0', '-y', pattern]
         proc = subprocess.run(args, capture_output=True, text=True)
+        if proc.returncode and "Unrecognized option 'fps_mode'" in proc.stderr:
+            args_legacy = ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'info', '-threads', '2',
+                           '-copyts', '-i', str(video), '-map', '0:v:0', '-an', '-sn', '-dn',
+                           '-vf', vf_chain, '-vsync', '0',
+                           '-frames:v', str(len(frames)), '-start_number', '0', '-y', pattern]
+            proc = subprocess.run(args_legacy, capture_output=True, text=True)
         if proc.returncode:
             raise ValueError('ffmpeg extraction failed:\n' + proc.stderr[-4000:])
         pts = re.findall(r'\bn:\s*\d+\s+pts:\s*\S+\s+pts_time:([^\s]+)', proc.stderr)
@@ -58,6 +166,10 @@ def extract(video, frames, output, force=False):
     stat = video.stat()
     report = {'source': str(video), 'source_bytes': stat.st_size,
               'source_mtime_ns': stat.st_mtime_ns, 'probe': metadata,
+              'color_info': color_info,
+              'tonemap_requested': tonemap,
+              'tonemap_applied': bool(tonemap_vf),
+              'warnings': warnings,
               'method': 'Decoded from native frame zero; select before showinfo, no fps resampling, copyts enabled',
               'frames': records}
     try:
@@ -87,6 +199,9 @@ def main():
     selection.add_argument('--frames', type=int, nargs='+')
     selection.add_argument('--range', type=int, nargs=2, metavar=('START', 'END'))
     p.add_argument('--step', type=int, default=1); p.add_argument('--output', required=True)
+    p.add_argument('--tonemap', choices=('off', 'auto'), default='off',
+                   help='HDR->BT.709 Hable tone-mapping (default: off; auto converts PQ/HLG streams)')
+    p.add_argument('--tonemap-npl', type=int, default=100, help='Nominal peak luminance for zscale HDR tone-map (default: 100)')
     p.add_argument('--force', action='store_true'); args = p.parse_args()
     try:
         if args.step < 1:
@@ -94,8 +209,11 @@ def main():
         if args.range and args.range[1] < args.range[0]:
             raise ValueError('Range end precedes start')
         frames = args.frames if args.frames is not None else list(range(args.range[0], args.range[1] + 1, args.step))
-        result = extract(args.video, frames, args.output, args.force)
+        result = extract(args.video, frames, args.output, args.force, tonemap=args.tonemap, tonemap_npl=args.tonemap_npl)
         print(json.dumps({'output': str(Path(args.output).resolve()), 'frames': result['frames'],
+                          'color_info': result.get('color_info'),
+                          'tonemap_applied': result.get('tonemap_applied'),
+                          'warnings': result.get('warnings', []),
                           'contact_sheet': result.get('contact_sheet')}, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:

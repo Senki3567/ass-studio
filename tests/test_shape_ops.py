@@ -283,23 +283,34 @@ class BooleanTests(unittest.TestCase):
     def test_boolean_missing_shapely_actionable_error(self):
         a = "m 0 0 l 20 0 20 20 0 20"
         b = "m 10 0 l 30 0 30 20 10 20"
-        with mock.patch.dict(sys.modules, {"shapely": None, "shapely.geometry": None, "shapely.geometry.polygon": None}):
+        with mock.patch.dict(
+            sys.modules,
+            {"pathops": None, "shapely": None, "shapely.geometry": None, "shapely.geometry.polygon": None},
+        ):
             with self.assertRaises(ImportError) as ctx:
                 shape_ops.boolean_op(a, b, "union", fallback_raster=False)
-            self.assertIn("pip install shapely", str(ctx.exception))
+            self.assertIn("pip install skia-pathops shapely", str(ctx.exception))
 
-        # CLI check when shapely absent in environment
+        # CLI check when neither skia-pathops nor shapely is installed
         proc = _run_cli("boolean", "--op", "union", "--a", a, "--b", b)
-        try:
-            import shapely  # noqa: F401
-        except ImportError:
+        has_backend = False
+        for mod_name in ("pathops", "shapely"):
+            try:
+                __import__(mod_name)
+                has_backend = True
+            except ImportError:
+                pass
+        if not has_backend:
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("pip install shapely", proc.stderr)
+            self.assertIn("pip install skia-pathops shapely", proc.stderr)
 
     def test_boolean_raster_fallback_ops(self):
         a = "m 0 0 l 40 0 40 40 0 40"
         b = "m 20 0 l 60 0 60 40 20 40"
-        with mock.patch.dict(sys.modules, {"shapely": None, "shapely.geometry": None, "shapely.geometry.polygon": None}):
+        with mock.patch.dict(
+            sys.modules,
+            {"pathops": None, "shapely": None, "shapely.geometry": None, "shapely.geometry.polygon": None},
+        ):
             u = shape_ops.boolean_op(a, b, "union", fallback_raster=True, raster_scale=2.0)
             self.assertEqual(u["backend"], "raster")
             self.assertFalse(u["empty"])

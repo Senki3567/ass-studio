@@ -187,6 +187,114 @@ def _warped_roi_mask(roi, matrix, width, height):
     return mask
 
 
+def compute_dis_occlusion_mask(prev_gray, cur_gray, fb_thresh=2.0):
+    """Build a valid-pixel mask (255=background/consistent, 0=occluded/moving foreground)
+    using OpenCV built-in DISOpticalFlow forward-backward consistency (zero extra deps).
+    """
+    cv2, np = _deps()
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    f_fwd = dis.calc(prev_gray, cur_gray, None)
+    f_bwd = dis.calc(cur_gray, prev_gray, None)
+    h, w = prev_gray.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    map_x = np.clip(xx + f_fwd[:, :, 0], 0, w - 1)
+    map_y = np.clip(yy + f_fwd[:, :, 1], 0, h - 1)
+    bwd_warped = cv2.remap(f_bwd, map_x, map_y, cv2.INTER_LINEAR)
+    fb_err = np.linalg.norm(f_fwd + bwd_warped, axis=2)
+    valid = (fb_err <= float(fb_thresh)).astype(np.uint8) * 255
+    return valid
+
+
+_ONNX_SESSION_CACHE: dict[tuple[str, int], object] = {}
+
+
+def _try_onnx_reanchor(ref_img, cur_img, roi_used, model, onnx_path, ransac_thresh=2.0):
+    """Optional CPU ONNX sparse keypoint re-anchor (XFeat / ALIKED-LightGlue style).
+
+    Strictly lazy-imports `onnxruntime`. Expects an ONNX matcher model taking two
+    normalized float32 images (1, 1, H, W) or (1, 3, H, W) and returning matched
+    keypoints `(kpts0, kpts1)` or `(matches, kpts0, kpts1)`. Falls back cleanly
+    with an actionable warning if `onnxruntime` or the model file is unavailable.
+    """
+    if not onnx_path:
+        return None, None
+    p = Path(onnx_path)
+    if not p.is_file():
+        return None, f'ONNX re-anchor model not found: {p}'
+    try:
+        import onnxruntime as ort  # type: ignore[import-not-found]
+    except ImportError:
+        return None, 'onnxruntime not installed; skipped --reanchor-onnx (install with: pip install onnxruntime)'
+    cv2, np = _deps()
+    try:
+        cache_key = (str(p.resolve()), p.stat().st_mtime_ns)
+        sess = _ONNX_SESSION_CACHE.get(cache_key)
+        if sess is None:
+            sess = ort.InferenceSession(str(p), providers=['CPUExecutionProvider'])
+            _ONNX_SESSION_CACHE[cache_key] = sess
+        inputs = sess.get_inputs()
+        if len(inputs) < 2:
+            return None, f'Unsupported ONNX re-anchor signature (expected >=2 image inputs, got {len(inputs)})'
+
+        def _prep(gray, spec):
+            shape = spec.shape
+            ch = int(shape[1]) if len(shape) == 4 and isinstance(shape[1], int) else 1
+            th = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) and shape[2] > 0 else gray.shape[0]
+            tw = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) and shape[3] > 0 else gray.shape[1]
+            resized = cv2.resize(gray, (tw, th), interpolation=cv2.INTER_AREA)
+            arr = resized.astype(np.float32) / 255.0
+            if ch == 3:
+                arr = np.stack([arr, arr, arr], axis=0)
+            else:
+                arr = arr[None, :, :]
+            return arr[None, :, :, :], (gray.shape[1] / float(tw), gray.shape[0] / float(th))
+
+        in0, (sx0, sy0) = _prep(ref_img, inputs[0])
+        in1, (sx1, sy1) = _prep(cur_img, inputs[1])
+        outs = sess.run(None, {inputs[0].name: in0, inputs[1].name: in1})
+        if len(outs) < 2:
+            return None, 'ONNX re-anchor returned fewer than 2 tensors'
+        raw0, raw1 = outs[0], outs[1]
+        if len(outs) >= 3 and np.asarray(outs[0]).dtype.kind in ('i', 'u') and np.asarray(outs[1]).ndim >= 2:
+            matches_idx = np.asarray(outs[0]).reshape(-1, 2)
+            all_k0 = np.asarray(outs[1], dtype=np.float64).reshape(-1, 2)
+            all_k1 = np.asarray(outs[2], dtype=np.float64).reshape(-1, 2)
+            valid = (
+                (matches_idx[:, 0] >= 0) & (matches_idx[:, 0] < len(all_k0)) &
+                (matches_idx[:, 1] >= 0) & (matches_idx[:, 1] < len(all_k1))
+            )
+            matches_idx = matches_idx[valid]
+            k0 = all_k0[matches_idx[:, 0]].copy()
+            k1 = all_k1[matches_idx[:, 1]].copy()
+        else:
+            a0 = np.asarray(raw0, dtype=np.float64)
+            a1 = np.asarray(raw1, dtype=np.float64)
+            if a0.size % 2 != 0 or a1.size % 2 != 0:
+                return None, 'ONNX re-anchor output tensors do not have even coordinate counts'
+            k0 = a0.reshape(-1, 2).copy()
+            k1 = a1.reshape(-1, 2).copy()
+        if len(k0) < MIN_POINTS[model] or len(k0) != len(k1):
+            return None, f'ONNX re-anchor returned insufficient matches ({len(k0)})'
+        k0[:, 0] *= sx0
+        k0[:, 1] *= sy0
+        k1[:, 0] *= sx1
+        k1[:, 1] *= sy1
+        # Filter matches inside reference ROI (with generous 24px margin)
+        rx, ry, rw, rh = roi_used
+        in_roi = (
+            (k0[:, 0] >= rx - 24) & (k0[:, 0] <= rx + rw + 24) &
+            (k0[:, 1] >= ry - 24) & (k0[:, 1] <= ry + rh + 24)
+        )
+        if int(in_roi.sum()) >= MIN_POINTS[model]:
+            k0, k1 = k0[in_roi], k1[in_roi]
+        mat, inliers = _fit_pyrlk_model(k0, k1, model, ransac_thresh)
+        if mat is None or inliers < MIN_POINTS[model]:
+            return None, f'ONNX re-anchor RANSAC failed ({inliers} inliers)'
+        return mat, None
+    except Exception as exc:
+        return None, f'ONNX re-anchor error: {exc}'
+
+
 def _compute_mae(ref_img, cur_img, roi, matrix):
     """Compute (raw_mae, warped_mae, valid_overlap_ratio) inside reference ROI."""
     cv2, np = _deps()
@@ -424,6 +532,187 @@ def _matrix_metadata(matrix, model):
     return meta
 
 
+def _poly_fit_1d_pure(xs, ys, deg):
+    """Pure-Python Vandermonde least-squares polynomial fit (no numpy required)."""
+    n = len(xs)
+    d = min(max(1, int(deg)), max(1, n - 1))
+    # Center x around mean for numerical stability
+    mx = sum(xs) / float(n)
+    xc = [x - mx for x in xs]
+    m = d + 1
+    # Build normal equations (V^T V) c = V^T y
+    ata = [[0.0] * m for _ in range(m)]
+    aty = [0.0] * m
+    for x, y in zip(xc, ys):
+        pows = [1.0] * (2 * d + 1)
+        for k in range(1, 2 * d + 1):
+            pows[k] = pows[k - 1] * x
+        for r in range(m):
+            aty[r] += pows[r] * y
+            for c in range(m):
+                ata[r][c] += pows[r + c]
+    # Small ridge for conditioning
+    for r in range(m):
+        ata[r][r] += 1e-10
+    # Gaussian elimination with partial pivoting
+    aug = [ata[r][:] + [aty[r]] for r in range(m)]
+    for col in range(m):
+        piv = max(range(col, m), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        denom = aug[col][col]
+        if abs(denom) < 1e-14:
+            return mx, [sum(ys) / float(n)]
+        for r in range(col + 1, m):
+            factor = aug[r][col] / denom
+            for c in range(col, m + 1):
+                aug[r][c] -= factor * aug[col][c]
+    coeffs = [0.0] * m
+    for r in range(m - 1, -1, -1):
+        s = aug[r][m] - sum(aug[r][c] * coeffs[c] for c in range(r + 1, m))
+        coeffs[r] = s / aug[r][r]
+    return mx, coeffs
+
+
+def _poly_eval_1d_pure(mx, coeffs, x):
+    dx = x - mx
+    acc = 0.0
+    p = 1.0
+    for c in coeffs:
+        acc += c * p
+        p *= dx
+    return acc
+
+
+def extrapolate_track_report(report, start_frames=0, end_frames=0, max_degree=2, window=12):
+    """Extrapolate motion_track report matrices across start/end boundary frames
+    (PhosCity.ExtrapolateTracking equivalent, pure Python, works without numpy).
+
+    Fits per-element polynomial (linear or quadratic, capped by `max_degree`) over up to
+    `window` nearest fitted frames and appends/prepends synthetic `extrapolated` frame entries.
+    """
+    frames = list(report.get('frames', []))
+    valid = [f for f in frames if not f.get('diverged') and f.get('matrix_reference_to_frame') is not None]
+    if len(valid) < 2:
+        raise ValueError('Need at least 2 valid fitted frames to extrapolate track')
+    valid.sort(key=lambda f: int(f['frame_index_0based']))
+    # Infer frame index step & pts step
+    dts = [
+        float(b['pts_ms']) - float(a['pts_ms'])
+        for a, b in zip(valid, valid[1:])
+        if int(b['frame_index_0based']) == int(a['frame_index_0based']) + 1
+    ]
+    pts_step = sorted(dts)[len(dts) // 2] if dts else (1000.0 / (24000.0 / 1001.0))
+
+    def _fit_edge(edge_frames, target_indices):
+        xs = [float(f['frame_index_0based']) for f in edge_frames]
+        deg = min(max(1, int(max_degree)), max(1, len(xs) - 1))
+        elem_fits = [[None] * 3 for _ in range(3)]
+        for r in range(3):
+            for c in range(3):
+                ys = [float(f['matrix_reference_to_frame'][r][c]) for f in edge_frames]
+                elem_fits[r][c] = _poly_fit_1d_pure(xs, ys, deg)
+        anchor = edge_frames[0] if target_indices[0] < xs[0] else edge_frames[-1]
+        a_idx = int(anchor['frame_index_0based'])
+        a_pts = float(anchor['pts_ms'])
+        out = []
+        for idx in target_indices:
+            mat = [[_poly_eval_1d_pure(*elem_fits[r][c], float(idx)) for c in range(3)] for r in range(3)]
+            if abs(mat[2][2]) > 1e-10:
+                s = mat[2][2]
+                mat = [[v / s for v in row] for row in mat]
+            out.append({
+                'segment': anchor.get('segment', 'default'),
+                'frame_index_0based': int(idx),
+                'pts_ms': round(a_pts + (idx - a_idx) * pts_step, 4),
+                'file': None,
+                'matrix_reference_to_frame': mat,
+                'status': 'extrapolated',
+                'is_reference': False,
+                'method_used': f'extrapolated_deg{deg}',
+                'diverged': False,
+                'ecc_fallback': False,
+                'stitched': False,
+                'warnings': ['Synthetically extrapolated beyond tracked boundary'],
+                'review_reasons': ['Extrapolated frame'],
+            })
+        return out
+
+    added_start = []
+    added_end = []
+    if int(start_frames) > 0:
+        first_idx = int(valid[0]['frame_index_0based'])
+        edge = valid[:max(2, int(window))]
+        targets = [first_idx - int(start_frames) + k for k in range(int(start_frames))]
+        added_start = _fit_edge(edge, targets)
+    if int(end_frames) > 0:
+        last_idx = int(valid[-1]['frame_index_0based'])
+        edge = valid[-max(2, int(window)):]
+        targets = [last_idx + 1 + k for k in range(int(end_frames))]
+        added_end = _fit_edge(edge, targets)
+
+    merged = sorted(added_start + frames + added_end, key=lambda f: int(f['frame_index_0based']))
+    out_rep = dict(report)
+    out_rep['frames'] = merged
+    out_rep['extrapolation'] = {
+        'start_frames_added': len(added_start),
+        'end_frames_added': len(added_end),
+        'max_degree': int(max_degree),
+    }
+    return out_rep
+
+
+def color_track_frames(frames_dir, roi, ring_px=0, target_tag='1c', fallback_fps=24000.0 / 1001.0):
+    """Sample ambient median BGR and relative luminance inside ROI (or surrounding ring)
+    across video frames to emit FBF lighting/color-matched ASS tags (Zahuczky Color Tracking).
+    """
+    cv2, np = _deps()
+    roi_req = parse_roi(roi)
+    records = discover_frames(frames_dir, fallback_fps=fallback_fps)
+    samples = []
+    width = height = None
+    roi_used = None
+    for rec in records:
+        bgr = cv2.imread(str(rec['file']), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError(f'Failed to decode image: {rec["file"]}')
+        h, w = bgr.shape[:2]
+        if width is None:
+            width, height = w, h
+            roi_used, _ = clamp_roi(roi_req, width, height)
+        x0, y0, rw, rh = roi_used
+        if int(ring_px) > 0:
+            rp = int(ring_px)
+            ox0, oy0 = max(0, x0 - rp), max(0, y0 - rp)
+            ox1, oy1 = min(w, x0 + rw + rp), min(h, y0 + rh + rp)
+            patch = bgr[oy0:oy1, ox0:ox1]
+            mask = np.ones(patch.shape[:2], dtype=bool)
+            mask[(y0 - oy0):(y0 - oy0 + rh), (x0 - ox0):(x0 - ox0 + rw)] = False
+            pixels = patch[mask] if mask.any() else patch.reshape(-1, 3)
+        else:
+            pixels = bgr[y0:y0 + rh, x0:x0 + rw].reshape(-1, 3)
+        med = np.median(pixels, axis=0)
+        b_v, g_v, r_v = int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2])))
+        luma = round(0.2126 * r_v + 0.7152 * g_v + 0.0722 * b_v, 3)
+        ass_bgr = f'&H{b_v:02X}{g_v:02X}{r_v:02X}&'
+        samples.append({
+            'frame_index_0based': rec['frame_index_0based'],
+            'pts_ms': rec['pts_ms'],
+            'rgb': [r_v, g_v, b_v],
+            'luma_709': luma,
+            'ass_bgr': ass_bgr,
+            'ass_tag': f'\\{target_tag}{ass_bgr}',
+        })
+    return {
+        'schema': 'ass-studio.color-track.v1',
+        'frames_dir': str(Path(frames_dir).resolve()),
+        'roi': list(roi_used) if roi_used else list(roi_req),
+        'ring_px': int(ring_px),
+        'target_tag': target_tag,
+        'frame_count': len(samples),
+        'frames': samples,
+    }
+
+
 def track_sequence(
     frames_dir,
     roi,
@@ -436,9 +725,11 @@ def track_sequence(
     ecc_iters=200,
     ecc_eps=1e-5,
     fallback_fps=24000.0 / 1001.0,
+    occlusion_guard=False,
+    reanchor_onnx=None,
 ):
     """Track ROI across all frames outward from ref_frame. Returns ass-studio.motion.v1 dict."""
-    _, np = _deps()
+    cv2, np = _deps()
     if mode not in MODES:
         raise ValueError(f'Invalid mode {mode!r}; expected one of {MODES}')
     if model not in MIN_POINTS:
@@ -513,6 +804,17 @@ def track_sequence(
 
             if mode in ('pyrlk', 'hybrid'):
                 anchor_mask = _warped_roi_mask(roi_used, anchor_m, width, height)
+                if occlusion_guard:
+                    try:
+                        occ_valid = compute_dis_occlusion_mask(anchor_img, cur_img)
+                        guarded_mask = cv2.bitwise_and(anchor_mask, occ_valid)
+                        # Only replace mask if enough non-occluded area remains.
+                        if int((guarded_mask > 0).sum()) >= 64:
+                            anchor_mask = guarded_mask
+                        else:
+                            warnings.append('Occlusion guard masked almost entire ROI; fell back to full ROI mask')
+                    except Exception as occ_exc:
+                        warnings.append(f'Occlusion guard skipped: {occ_exc}')
                 m_step, info_step = track_pyrlk_pair(
                     anchor_img, cur_img, anchor_mask, model,
                     fb_thresh=fb_thresh, ransac_thresh=ransac_thresh,
@@ -570,6 +872,20 @@ def track_sequence(
                     else:
                         warnings.append(msg)
 
+            # Optional CPU ONNX re-anchor fallback when ECC correlation < 0.75 or tracking failed.
+            if reanchor_onnx and (m_best is None or (ecc_cc is not None and ecc_cc < 0.75)):
+                m_onnx, onnx_warn = _try_onnx_reanchor(
+                    ref_img, cur_img, roi_used, model, reanchor_onnx, ransac_thresh=max(1.5, ransac_thresh)
+                )
+                if onnx_warn:
+                    warnings.append(onnx_warn)
+                elif m_onnx is not None:
+                    _, onnx_mae, onnx_ov = _compute_mae(ref_img, cur_img, roi_used, m_onnx)
+                    _, cur_mae, _ = _compute_mae(ref_img, cur_img, roi_used, m_best)
+                    if onnx_ov >= 0.25 and (m_best is None or onnx_mae < cur_mae):
+                        m_best = m_onnx
+                        method_used = 'onnx_reanchor'
+
             raw_mae, warped_mae, overlap = _compute_mae(ref_img, cur_img, roi_used, m_best)
             diverged = False
             if m_best is None:
@@ -584,6 +900,16 @@ def track_sequence(
                 if not is_static and warped_mae >= raw_mae:
                     diverged = True
                     reasons.append(f'warped_MAE ({warped_mae:.3f}) >= raw_MAE ({raw_mae:.3f})')
+
+            vel_px = None
+            if not diverged and m_best is not None:
+                try:
+                    c_ref = np.array([[roi_used[0] + roi_used[2] * 0.5, roi_used[1] + roi_used[3] * 0.5]], dtype=np.float64)
+                    p_prev = _project_points(anchor_m, c_ref)[0]
+                    p_cur = _project_points(m_best, c_ref)[0]
+                    vel_px = round(float(np.linalg.norm(p_cur - p_prev)) / max(1, gap_from_anchor), 4)
+                except Exception:
+                    vel_px = None
 
             if diverged:
                 status = 'diverged'
@@ -618,6 +944,7 @@ def track_sequence(
                 'raw_mae': round(raw_mae, 6),
                 'warped_mae': round(warped_mae, 6) if math.isfinite(warped_mae) else None,
                 'valid_overlap_ratio': round(overlap, 6),
+                'velocity_px_per_frame': vel_px,
                 'fb_matched_count': lk_info['fb_matched_count'],
                 'inlier_count': lk_info['inlier_count'],
                 'ecc_cc': round(ecc_cc, 6) if ecc_cc is not None else None,
@@ -680,9 +1007,9 @@ def track_sequence(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--frames-dir', required=True, help='Directory of extracted frames (or frames.json)')
-    parser.add_argument('--roi', required=True, help='Reference ROI as x,y,w,h in native pixels')
-    parser.add_argument('--ref-frame', type=int, required=True, help='0-based reference frame index')
+    parser.add_argument('--frames-dir', help='Directory of extracted frames (or frames.json)')
+    parser.add_argument('--roi', help='Reference ROI as x,y,w,h in native pixels')
+    parser.add_argument('--ref-frame', type=int, help='0-based reference frame index')
     parser.add_argument('--mode', choices=MODES, default='hybrid', help='Tracking backend (default: hybrid)')
     parser.add_argument('--model', choices=tuple(MIN_POINTS), default='euclidean', help='Motion model (default: euclidean)')
     parser.add_argument('--channel', choices=CHANNELS, default='gray', help='Tracking channel (default: gray)')
@@ -691,8 +1018,44 @@ def main(argv=None):
     parser.add_argument('--ecc-iters', type=int, default=200, help='Max ECC iterations (default: 200)')
     parser.add_argument('--ecc-eps', type=float, default=1e-5, help='ECC convergence epsilon (default: 1e-5)')
     parser.add_argument('--fps', type=float, default=24000.0 / 1001.0, help='Fallback FPS if frames.json absent')
+    parser.add_argument('--occlusion-guard', action='store_true', help='Mask foreground occluders via DISOpticalFlow FB consistency')
+    parser.add_argument('--reanchor-onnx', help='Optional CPU ONNX matcher (XFeat/ALIKED-LightGlue) used when ECC < 0.75')
+    parser.add_argument('--extrapolate-start', type=int, default=0, help='Extrapolate N frames before start of track')
+    parser.add_argument('--extrapolate-end', type=int, default=0, help='Extrapolate N frames after end of track')
+    parser.add_argument('--extrapolate-degree', type=int, default=2, help='Max polynomial degree for boundary extrapolation (default: 2)')
+    parser.add_argument('--extrapolate-json', help='Standalone mode: extrapolate an existing track.json without re-tracking')
+    parser.add_argument('--color-track', action='store_true', help='Sample median ROI/ring ambient BGR per frame (Zahuczky Color Tracking)')
+    parser.add_argument('--ring-px', type=int, default=0, help='Border ring thickness around ROI for --color-track (default: 0)')
+    parser.add_argument('--color-tag', default='1c', help='Target ASS color tag for --color-track (default: 1c)')
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+
+            @staticmethod
+            def is_compact(flag=False):
+                import os as _os
+                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+        agent_io = _AgentIOFallback
+
     parser.add_argument('--out', help='Output track.json path (prints full JSON to stdout if omitted)')
     parser.add_argument('--force', action='store_true', help='Overwrite existing --out file')
+    agent_io.add_compact_arg(parser)
     args = parser.parse_args(argv)
     try:
         out_path = None
@@ -700,6 +1063,44 @@ def main(argv=None):
             out_path = Path(args.out).resolve()
             if out_path.exists() and not args.force:
                 raise ValueError(f'Output already exists: {out_path} (use --force to overwrite)')
+
+        if args.extrapolate_json:
+            base_report = json.loads(Path(args.extrapolate_json).read_text(encoding='utf-8'))
+            report = extrapolate_track_report(
+                base_report,
+                start_frames=args.extrapolate_start,
+                end_frames=args.extrapolate_end,
+                max_degree=args.extrapolate_degree,
+            )
+            if out_path is not None:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+                agent_io.emit_json({'output': str(out_path), 'extrapolation': report['extrapolation']}, compact=args.compact, report_path=out_path)
+            else:
+                agent_io.emit_json(report, compact=args.compact)
+            return 0
+
+        if args.color_track:
+            if not args.frames_dir or not args.roi:
+                raise ValueError('--color-track requires --frames-dir and --roi')
+            report = color_track_frames(
+                frames_dir=args.frames_dir,
+                roi=args.roi,
+                ring_px=args.ring_px,
+                target_tag=args.color_tag,
+                fallback_fps=args.fps,
+            )
+            if out_path is not None:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+                agent_io.emit_json({'output': str(out_path), 'frame_count': report['frame_count']}, compact=args.compact, report_path=out_path)
+            else:
+                agent_io.emit_json(report, compact=args.compact)
+            return 0
+
+        if not args.frames_dir or not args.roi or args.ref_frame is None:
+            raise ValueError('--frames-dir, --roi, and --ref-frame are required for tracking')
+
         report = track_sequence(
             frames_dir=args.frames_dir,
             roi=args.roi,
@@ -712,13 +1113,22 @@ def main(argv=None):
             ecc_iters=args.ecc_iters,
             ecc_eps=args.ecc_eps,
             fallback_fps=args.fps,
+            occlusion_guard=args.occlusion_guard,
+            reanchor_onnx=args.reanchor_onnx,
         )
+        if args.extrapolate_start > 0 or args.extrapolate_end > 0:
+            report = extrapolate_track_report(
+                report,
+                start_frames=args.extrapolate_start,
+                end_frames=args.extrapolate_end,
+                max_degree=args.extrapolate_degree,
+            )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-            print(json.dumps({'output': str(out_path), 'summary': report['summary'], 'warnings': report['warnings']}))
+            agent_io.emit_json({'output': str(out_path), 'summary': report['summary'], 'warnings': report['warnings']}, compact=args.compact, report_path=out_path)
         else:
-            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            agent_io.emit_json(report, compact=args.compact)
         s = report['summary']
         return 3 if (s['diverged'] or s['failed'] or s['needs_review']) else 0
     except (ValueError, OSError, KeyError) as exc:
