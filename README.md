@@ -8,19 +8,19 @@ Skill đa nền tảng (`Codex`, `Claude Code`, `OpenCode`, `Antigravity`) cho t
 
 | Trụ cột năng lực | Chức năng chính |
 |---|---|
-| **1. Typeset Sign, Motion & Vector/EffectCraft** | Dịch ngược chuyển động từ raw (`probe` cadence 1s/2s/3s, `fit-curve` easing), giải phối cảnh 3D `quad-to-ass3d` ($d=312.5$), biên dịch Declarative Motion IR (`scene.json` v2) đa phân đoạn `\t`/FBF, cầu nối MCP/CLI **VectorCraft** (`svg-to-ass`, vector mask `\p1`) & **EffectCraft** (`extract-keyframes`, `render-compare` 700ms GPU). |
+| **1. Typeset Sign, Motion & Vector/EffectCraft** | Dịch ngược chuyển động từ raw (`probe` cadence 1s/2s/3s, `fit-curve` easing), track phẳng CV lai PyrLK + ECC (`motion_track.py`), giải phối cảnh 3D `quad-to-ass3d` ($d=312.5$), xử lý vector/wipe `\p1` (`shape_ops.py`), sinh font nét rung cel-ink (`cel_font.py`), biên dịch Declarative Motion IR (`scene.json` v2) đa phân đoạn `\t`/FBF, cầu nối MCP/CLI **VectorCraft** (`svg-to-ass`, vector mask `\p1`) & **EffectCraft** (`extract-keyframes`, `render-compare` 700ms GPU). |
 | **2. Karaoke & KFX Compatibility** | Kiểm kê component/dialect/clock `\k` (`kfx_inspect.py`), tương thích Aegisub Automation (`Templater`, `karaOK`, `The0x539`), kiểm toán màu gradient/palette và chuyển layout lyric. |
 | **3. Ba Workflow Ngôn ngữ Tích hợp** | **(a) OCR hardsub** (`ocr_worker.py` + rescue/PR), **(b) Căn EN–VI & hiệu đính theo JP** (`alignment/sub_align.py` giữ nguyên provenance/EN ẩn), **(c) Trực dịch JP** kèm `trans note`. |
 | **4. Font Intelligence & Việt hóa Font 2 Tầng** | DB cục bộ `font_intel.sqlite` + neural embedding **FontDNA-V2** (`models/fontdna-v2/glyphdna.onnx`), tra cứu song song `fonts.typesetting.cc` & `vietfont.vn`, bù `cap_scale` chuẩn hóa chiều cao, **Tầng 1 Việt hóa thô tự động M7.1** (`11` profile thích ứng: Serif, Script, Condensed, Wide, Hollow 3D, Grunge, Hairline, Pixel 8-bit, Blackletter) và **Tầng 2 tinh chỉnh tương tác** theo phản hồi người dùng (`recipe.json` + `tweak` + VectorCraft SVG). |
-| **5. Kiểm toán Kỹ thuật & Full-Scale Series** | Kiểm cú pháp tag (`lint-tags`), timing (`timing-qc` CPS/flash/micro-gap/cut-bleed), độ phủ font & giải mã `[Fonts]` (`font-audit`), tràn lề pixel thực qua `libass` (`scan_layout_overflow.py`), quản trị đa tập (`series_bible.json`, `series-audit`), kho phụ đề `subs.typesetting.cc` / Hugging Face / SeaDex. |
-| **6. Render & Kiểm chứng Thị giác** | Render RGBA cô lập font qua `libass.so.9` (`dfp=0`), ghép bảng so khớp raw-overlay (`visual_evidence.py`), kiểm tra 5 trục Perceptual Critic ở native 1:1 và `\bord4`. |
+| **5. Kiểm toán Kỹ thuật & Full-Scale Series** | Kiểm cú pháp tag (`lint-tags`), so dấu vân tay style (`compare --style-fingerprint`), timing (`timing-qc` CPS/flash/micro-gap/cut-bleed), độ phủ font & giải mã `[Fonts]` (`font-audit`), tràn lề pixel thực qua `libass` (`scan_layout_overflow.py`), tối ưu cache FBF near-lossless có 5 lớp bảo vệ (`ass_optimize.py`), quản trị đa tập (`series_bible.json`, `series-audit`), kho phụ đề `subs.typesetting.cc` / Hugging Face / SeaDex. |
+| **6. Render & Kiểm chứng Thị giác** | Render RGBA cô lập font qua `libass.so.9` (`dfp=0`, `--summary-stats`), ghép bảng so khớp raw-overlay & kiểm chứng chuyên sâu (`visual_evidence.py`: `compare --hf-grain --native-crop`, `seam-check`, `blur-calib`, `preview-burn`), kiểm tra 5 trục Perceptual Critic ở native 1:1 và `\bord4`. |
 
 ---
 
 ## 2. Yêu cầu hệ thống & Cài đặt
 
 ### 2.1 Thư viện & công cụ cần thiết
-- **Python 3.10+** với các gói trong [`requirements.txt`](requirements.txt): `numpy`, `Pillow`, `opencv-python`, `fonttools`, `onnxruntime` (tùy chọn `scipy`).
+- **Python 3.10+** với các gói trong [`requirements.txt`](requirements.txt): `numpy`, `Pillow`, `opencv-python`, `fonttools`, `onnxruntime` (tùy chọn `scipy`; `shapely` hoàn toàn tùy chọn và chỉ lazy-import cho `shape_ops.py boolean` giải tích, không cài vẫn dùng được `--fallback-raster` qua OpenCV).
 - **Gói hệ thống bắt buộc** (ví dụ Ubuntu/Debian `apt`):
   - `libass9` (`libass.so.9` — đo chiều rộng pixel, render kiểm chứng & kiểm dấu Việt)
   - `ffmpeg`, `ffprobe` (trích frame/audio chuẩn PTS)
@@ -90,8 +90,12 @@ bash scripts/install_companion_skills.sh --target all
 | **Tinh chỉnh dấu/glyph theo yêu cầu người dùng (Tầng 2)** | [vi-font-refinement.md](references/vi-font-refinement.md) | `scripts/font_vi_patch.py` (`tweak`, `export-svg`, `render-p1`) | `python3 scripts/font_vi_patch.py tweak rec.json --set marks.hookabove.sx=1.12 --rebuild --verify-sheet qa.png` |
 | **Dựng lại font / vẽ logo vector / mask sign** | [font-reconstruction.md](references/font-reconstruction.md), [craft-apps-integration.md](references/craft-apps-integration.md) | `scripts/craft_bridge.py`, MCP VectorCraft | `python3 scripts/craft_bridge.py svg-to-ass mask.svg --format clip` |
 | **Làm sign mới / dịch ngược motion từ raw** | [agent-motion-architecture.md](references/agent-motion-architecture.md), [visual-reasoning.md](references/visual-reasoning.md) | `scripts/motion_studio.py`, `scripts/video_frames.py` | `python3 scripts/motion_studio.py probe frames.json --roi x0 y0 x1 y1 --output probe.json` |
+| **Track phẳng trực tiếp từ chuỗi frame (PyrLK/ECC)** | [typesetting-tracking.md](references/typesetting-tracking.md), [motion-measurement.md](references/motion-measurement.md) | `scripts/motion_track.py` | `python3 scripts/motion_track.py --frames-dir frames/ --roi x,y,w,h --ref-frame 0 --out track.json` |
 | **Track phối cảnh 3D / Blender / AAE** | [perspective-motion.md](references/perspective-motion.md), [blender-aae-motion.md](references/blender-aae-motion.md) | `scripts/motion_fit.py`, `motion_studio.py quad-to-ass3d` | `python3 scripts/motion_studio.py quad-to-ass3d --quad ... --ref-size W H --org X Y` |
+| **Chuyển mask raster, wipe mờ & boolean `\p1`** | [geometry-animation.md](references/geometry-animation.md), [sign-fx-recipes.md](references/sign-fx-recipes.md) | `scripts/shape_ops.py` | `python3 scripts/shape_ops.py feathered-wipe --angle 0 --pos 500 --width 120 --bands 8` |
 | **Làm FX đa lớp, `\clip` gradient, sóng/lắc/warp** | [sign-fx-recipes.md](references/sign-fx-recipes.md), [geometry-animation.md](references/geometry-animation.md) | `scripts/motion_studio.py`, MCP EffectCraft | `python3 scripts/motion_studio.py compile motion_spec.json --output-ass events.ass` |
+| **Tối ưu cache FBF near-lossless (5 lớp bảo vệ)** | [render-performance.md](references/render-performance.md) | `scripts/ass_optimize.py` | `python3 scripts/ass_optimize.py --input fbf.ass --output opt.ass --verify-rgba` |
+| **Sinh font TrueType nét rung cel-ink (wobble)** | [font-reconstruction.md](references/font-reconstruction.md), [sign-fx-recipes.md](references/sign-fx-recipes.md) | `scripts/cel_font.py` | `python3 scripts/cel_font.py orig.ttf --out orig_cel.ttf --wobble-px 0.8 --seed 42` |
 | **Karaoke / KFX / Templater / Lua Automation** | [karaoke-design.md](references/karaoke-design.md), [kfx-templater-compatibility.md](references/kfx-templater-compatibility.md) | `scripts/kfx_inspect.py`, [aegisub-cli.md](references/aegisub-cli.md) | `python3 scripts/kfx_inspect.py karaoke.ass` |
 | **OCR hardsub tiếng Việt từ video** | [ocr-workflow.md](references/ocr-workflow.md), [ocr-source-preservation.md](references/ocr-source-preservation.md) | `scripts/ocr_worker.py` | `python3 scripts/ocr_worker.py --help` |
 | **Căn lời Việt đã có theo cue EN (+ JP đối chiếu)** | [alignment-workflow.md](references/alignment-workflow.md), [dialogue-localization.md](references/dialogue-localization.md) | `scripts/alignment/sub_align.py` | `python3 scripts/alignment/sub_align.py --help` |
@@ -99,7 +103,7 @@ bash scripts/install_companion_skills.sh --target all
 | **Kiểm toán kỹ thuật 1 file `.ass` / tràn lề** | [field-edits-qc.md](references/field-edits-qc.md), [timing-practice.md](references/timing-practice.md) | `scripts/ass_tools.py`, `scripts/scan_layout_overflow.py` | `python3 scripts/ass_tools.py lint-tags ep.ass && python3 scripts/scan_layout_overflow.py ep.ass` |
 | **Quản trị dự án nhiều tập / đồng bộ bản sửa** | [full-scale-series-production.md](references/full-scale-series-production.md), [version-sync-organization.md](references/version-sync-organization.md) | `scripts/ass_tools.py series-audit`, `sync-fbf` | `python3 scripts/ass_tools.py series-audit ep01.ass ep02.ass` |
 | **Tìm sub tham khảo (Local / Hugging Face / web)** | [user-subtitle-archives.md](references/user-subtitle-archives.md) | `scripts/typesetting_subs.py`, `typesetting_subs_mcp.py` | `python3 scripts/typesetting_subs.py search "Title"` |
-| **Render kiểm chứng & ghép bảng đối chiếu raw** | [visual-evals.md](references/visual-evals.md), [render-performance.md](references/render-performance.md) | `scripts/libass_render.py`, `scripts/visual_evidence.py` | `python3 scripts/libass_render.py ep.ass --times-ms ... --png-dir out/` |
+| **Render kiểm chứng, hiệu chuẩn blur & đốt preview** | [visual-evals.md](references/visual-evals.md), [render-performance.md](references/render-performance.md) | `scripts/libass_render.py`, `scripts/visual_evidence.py` | `python3 scripts/libass_render.py ep.ass --times-ms ... --png-dir out/ --summary-stats` |
 
 ---
 
@@ -122,15 +126,19 @@ ass-studio/
 │   ├── font_vi_patch.py          # Động cơ Việt hóa M7.1 (11 profile) & tinh chỉnh recipe/tweak
 │   ├── font_vi_ff_ops.py         # Helper FontForge subprocess (offset, weld, hollow, exclude, SVG)
 │   ├── colab_embed_worker.py     # Tách tải GPU Colab tính FontDNA-V2 + DINOv2 embedding
-│   ├── ass_tools.py              # Kiểm toán ASS (inspect, lint-tags, timing-qc, font-audit, series-audit, patch, compare)
+│   ├── ass_optimize.py           # Tối ưu cache FBF near-lossless Dual-Clock (5 guard, tùy chọn --verify-rgba)
+│   ├── ass_tools.py              # Kiểm toán ASS (inspect, lint-tags, timing-qc, font-audit, series-audit, patch, compare --style-fingerprint)
+│   ├── cel_font.py               # Sinh font TrueType nét rung cel-ink từ .ttf gốc (fontTools/numpy/cv2)
 │   ├── scan_layout_overflow.py   # Đo chiều rộng pixel unwrapped qua libass so với margin
 │   ├── kfx_inspect.py            # Kiểm kê cấu trúc KFX/karaoke dialect & clock \k
 │   ├── video_frames.py           # Trích frame chuẩn PTS bằng ffmpeg/ffprobe
 │   ├── motion_fit.py             # Fit transform (similarity/affine/homography) từ landmarks
+│   ├── motion_track.py           # Planar tracker CV lai PyrLK + ECC xuất ass-studio.motion.v1 JSON
 │   ├── motion_studio.py          # Probe, fit-curve, compile Motion IR, quad-to-ass3d, text-to-shape, gradient/warp
+│   ├── shape_ops.py              # Thao tác hình học \p1 (normalize, mask-to-ass, clip-halfplane, feathered-wipe, boolean)
 │   ├── craft_bridge.py           # Cầu nối VectorCraft & EffectCraft
-│   ├── libass_render.py          # Render RGBA ASS qua libass.so.9
-│   ├── visual_evidence.py        # Ghép raw-overlay sheet & thống kê diff
+│   ├── libass_render.py          # Render RGBA ASS qua libass.so.9 (hỗ trợ --summary-stats)
+│   ├── visual_evidence.py        # Ghép sheet, compare (--hf-grain/--native-crop), seam-check, blur-calib, preview-burn
 │   ├── ocr_worker.py             # Pipeline OCR hardsub (extract/checkpoint/Gemini/rescue/export)
 │   ├── typesetting_subs.py       # Client kho phụ đề subs.typesetting.cc
 │   ├── typesetting_subs_mcp.py   # MCP wrapper cho subs.typesetting.cc
