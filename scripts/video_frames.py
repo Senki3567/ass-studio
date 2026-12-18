@@ -12,7 +12,7 @@ import tempfile
 
 def probe(path):
     args = ['ffprobe', '-v', 'error', '-show_entries',
-        'format=duration,start_time:stream=index,codec_type,codec_name,width,height,'
+        'format=duration,start_time:stream=index,codec_type,codec_name,pix_fmt,width,height,'
         'r_frame_rate,avg_frame_rate,start_time,sample_aspect_ratio,color_space,color_range,'
         'color_transfer,color_primaries,sample_rate,channels:stream_tags=language,title:'
         'stream_disposition=attached_pic', '-of', 'json', str(path)]

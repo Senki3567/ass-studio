@@ -2,7 +2,7 @@
 
 ## Mô hình chi phí cần dùng
 
-libass xuất các bitmap alpha và màu để player blend lên video. Tổng diện tích bitmap là chỉ số quan trọng; số event/byte ASS không đủ kết luận. Cache, blur, transform và clip ảnh hưởng đường raster; clip nhỏ không bảo đảm phần trước clip rẻ. Drawing giản lược riêng từng bản có thể làm mất chia sẻ cache. Đo bản thật trước/sau thay vì gán “native luôn nhanh” hay “FBF luôn chậm”. Nguồn giải thích: [arch1t3cht — renderer internals](https://gist.github.com/arch1t3cht/8cb1793beb72d30e334c7c46ff8c1080).
+libass xuất các bitmap alpha và màu để player blend lên video. Tổng diện tích bitmap là chỉ số quan trọng; số event/byte ASS không đủ kết luận. **Phân lớp chi phí thuộc tính `libass`**: *rẻ* (`\pos`, `\frz`, `\alpha`, rect `\clip`) · *đắt* (`\blur`/`\be` biến thiên theo frame, `\bord` lớn động, `\p` nhiều đỉnh, vector `\clip` đổi từng frame) · *bậc hai* (chồng nhiều lớp blur). Khi cần animate độ mờ, ưu tiên **Static-Layer Alpha Cross-Fade** (cross-fade `\alpha` giữa 1 lớp nét tĩnh và 1 lớp pre-blurred tĩnh thay vì chạy `\t(\blur)` mỗi frame phá bitmap cache). Khi chẩn đoán lag, dùng **`bisect-to-isolate`** (tắt nửa số layer/style/khoảng event) và soi `0.25×` slow-mo / 6 frame đầu-cuối tween. Nguồn giải thích: [arch1t3cht — renderer internals](https://gist.github.com/arch1t3cht/8cb1793beb72d30e334c7c46ff8c1080).
 
 ## Render đúng môi trường
 

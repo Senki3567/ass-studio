@@ -55,3 +55,10 @@ Kiểm tra pointer trong index/commit và object có nội dung thực; không n
 Với revised set/ZIP/report, dùng [version-sync-organization.md](version-sync-organization.md); so direct ASS fields đúng nguồn→đích, không lấy số diff từ Excel hay báo cáo của baseline khác. Copy đúng trường đã giao, giữ source comments/effects ngoài scope.
 
 Chapter boundary có thể ở giữa GOP. Khi no-reencode được yêu cầu, probe seek/keyframe và báo phần preroll thực sự có trong clip; không tự hứa cắt chính xác mọi frame hoặc âm thầm encode GOP đầu. FFmpeg phân biệt seek/transcode với stream-copy; xem [tài liệu seek](https://ffmpeg.org/ffmpeg.html#Main-options). Căn ASS theo **đầu clip thực** sau khi probe output, không chỉ chapter Start. Tránh hỏi lặp lựa chọn đã có; tiến hành phần đã được phép và xác định xung đột cụ thể nếu exact cut/no-reencode cùng không đạt.
+
+## Bẫy Container, Alpha, BT.1702 & Delivery Manifest
+
+- **GOP, `elst` & `av_start_skew`**: cắt bằng `-c copy` có thể lùi sớm tới `1 GOP`; MP4 dùng `elst` atom ẩn preroll trong khi MKV không có — luôn kiểm tra `start_time` của stream video/audio sau khi remux để tránh lệch A/V.
+- **Codec giữ Alpha**: `H.264` làm mất kênh alpha; cần xuất overlay có alpha phải dùng `ProRes 4444`, `qtrle`, `PNG` hoặc `VP9` (lưu ý giải mã bằng `libvpx-vp9`), và phân biệt rõ straight vs premultiplied alpha.
+- **Cảnh báo nháy FBF (BT.1702)**: tránh nháy độ sáng mạnh `> 3 flashes/s` chiếm `> 25%` diện tích màn hình.
+- **Checklist Delivery Manifest**: đối chiếu độ dài sub vs video, đủ file `.ass` + thư mục fonts + MKV + chapters, bản đồ timeline nếu có cắt OP/ED, và ghi rõ phiên bản `ffmpeg`/`libass` đã dùng.

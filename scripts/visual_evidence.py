@@ -875,15 +875,46 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
             meta = video_frames.probe(vid_link)
         except subprocess.CalledProcessError as exc:
             raise ValueError(f'ffprobe failed: {exc.stderr}') from exc
-        v_streams = [s for s in meta.get('streams', []) if s.get('codec_type') == 'video']
+        v_streams = [
+            s for s in meta.get('streams', [])
+            if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic')
+        ]
         if not v_streams:
-            raise ValueError('No video stream found in input video')
+            raise ValueError('No non-attached-picture video stream found in input video')
         v0 = v_streams[0]
+        v_idx = int(v0.get('index', 0))
         cs = v0.get('color_space')
         cp = v0.get('color_primaries')
         ct = v0.get('color_transfer')
         cr = v0.get('color_range')
+        pix_fmt = v0.get('pix_fmt') or ''
+        sar = v0.get('sample_aspect_ratio') or '1:1'
         detected = _normalize_color_matrix(cs)
+        in_range = 'full' if str(cr or '').lower() in ('pc', 'jpeg', 'full') else 'tv'
+
+        # Probe optional stream rotation metadata (90/270 degrees)
+        rotation = 0
+        try:
+            rot_proc = subprocess.run(
+                ['ffprobe', '-v', 'error', '-select_streams', str(v_idx),
+                 '-show_entries', 'stream_side_data=rotation:stream_tags=rotate',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', str(vid_link)],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in rot_proc.stdout.splitlines():
+                line = line.strip()
+                if line:
+                    rotation = int(round(float(line)))
+                    break
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            rotation = 0
+
+        if in_range == 'full':
+            warnings.append('Source video probes as full-range (pc); converting to limited TV range for BT.709 preview.')
+        if str(ct or '').lower() in ('smpte2084', 'arib-std-b67') or str(cp or '').lower() == 'bt2020':
+            warnings.append(f'Source video appears HDR ({cp}/{ct}); preview-burn renders SDR BT.709 without tone-mapping.')
+        if pix_fmt == 'pal8':
+            warnings.append('Source pixel format is pal8; converting through rgb24 before BT.709 scaling.')
 
         if matrix == 'auto':
             if detected == 'bt601':
@@ -899,20 +930,47 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
             if detected != 'unknown' and detected != matrix:
                 warnings.append(f'Color matrix mismatch: source probes as {detected} ({cs}), but --matrix={matrix} was forced.')
 
-        vf = (
-            f'scale=in_color_matrix={in_matrix}:out_color_matrix=bt709,'
-            f'format=rgb24,{ass_filter},'
-            f'scale=out_color_matrix=bt709,format=yuv420p'
-        )
+        pre_filters = []
+        sar_m = re.fullmatch(r'(\d+):(\d+)', str(sar).strip())
+        if sar_m and int(sar_m.group(1)) > 0 and int(sar_m.group(2)) > 0 and sar_m.group(1) != sar_m.group(2):
+            sn, sd = int(sar_m.group(1)), int(sar_m.group(2))
+            pre_filters.append(f'scale=trunc(iw*{sn}/{sd}/2)*2:trunc(ih/2)*2,setsar=1')
+            warnings.append(f'Non-square SAR ({sar}) normalized to square pixels before burning ASS.')
+        if abs(rotation) in (90, 270):
+            warnings.append(f'Source stream carries rotation={rotation}; FFmpeg autorotate applies before ASS burn-in.')
+
+        if pix_fmt == 'pal8':
+            to_rgb = 'format=rgb24'
+        else:
+            to_rgb = f'scale=in_color_matrix={in_matrix}:in_range={in_range}:out_color_matrix=bt709:out_range=full,format=rgb24'
+
+        # Use setparams + libx264 VUI params instead of output -colorspace flags
+        # (FFmpeg >= 7.1 feeds output -colorspace into libavfilter negotiation).
+        vf_parts = pre_filters + [
+            to_rgb,
+            ass_filter,
+            'scale=out_color_matrix=bt709:out_range=tv',
+            'format=yuv420p',
+            'setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv',
+        ]
+        vf = ','.join(vf_parts)
+
+        ffmpeg_version = ''
+        try:
+            vp = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True, timeout=10)
+            ffmpeg_version = (vp.stdout or '').splitlines()[0] if vp.stdout else ''
+        except (OSError, subprocess.TimeoutExpired):
+            ffmpeg_version = ''
+
         out_ext = out_path.suffix if re.fullmatch(r'\.[A-Za-z0-9]{1,8}', out_path.suffix) else '.mp4'
         staged_out = tmp / f'burned{out_ext}'
         cmd = [
             'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error',
             '-i', str(vid_link.name),
-            '-map', '0:v:0', '-map', '0:a?', '-sn', '-dn',
+            '-map', f'0:{v_idx}', '-map', '0:a?', '-sn', '-dn',
             '-vf', vf,
             '-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast',
-            '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+            '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off',
             '-c:a', 'copy',
             '-y', str(staged_out),
         ]
@@ -965,7 +1023,13 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
             'normalized_matrix': detected,
         },
         'applied_in_matrix': in_matrix,
+        'applied_in_range': in_range,
         'applied_out_matrix': 'bt709',
+        'selected_video_stream_index': v_idx,
+        'pix_fmt': pix_fmt,
+        'sample_aspect_ratio': sar,
+        'rotation_deg': rotation,
+        'ffmpeg_version': ffmpeg_version,
         'filter_vf': vf,
         'warnings': warnings,
         'audit_frames': audit_records,

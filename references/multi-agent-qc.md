@@ -31,3 +31,11 @@ Chọn nơi ghi theo yêu cầu cụ thể: báo cáo ngoài file, `Name`/Actor,
 Comment không hiện trong playback ASS thông thường; tags căn góc không tự biến nó thành ghi chú overlay. Nếu user cần ghi chú **hiện lên video**, phải xác định rõ yêu cầu đó và tạo candidate overlay riêng hoặc event hiển thị được cho phép. Font/size/style dự án không áp sang dự án khác; Arial cũng không được bảo đảm có trên mọi máy.
 
 Kiểm sau ghi: nội dung/các trường được khóa vẫn giữ; số event tăng đúng số ghi chú được phép; mapping/citation còn đúng sau insert/sort; output mở được. Nếu cần UI Aegisub thấy issue ngay, ưu tiên field mà user đã chọn thay vì tự dựng kiểu note mới.
+
+## Phân tách `verifier != author`, `Decide-line` và `kind × basis`
+
+- **Verifier chỉ đọc (`verifier != author`)**: bước kiểm định không tự sửa file master; ghi rõ phiên bản `ffmpeg` / `libass` vào bằng chứng khi báo kết quả.
+- **Trục `kind` (`format` vs `judgement`)**:
+  - `format` (ngoặc `{}`, `[Fonts]`, even dims, tọa độ `\an5`): có thể tự sửa an toàn trong phạm vi được giao.
+  - `judgement` (CPS cao, rút/chậm thoại, sign che mặt): chỉ báo cáo để người dùng quyết định. **Decide-line**: cùng input+param → cùng output là việc của tool; gu thẩm mỹ là việc của người; **cấm** tự viết lại/cắt thoại hoặc text OCR chỉ để "vừa khung" hay hạ CPS.
+- **Trục `basis` (`requirement` vs `guidance`)**: vi phạm `requirement` → `FAIL`; vi phạm `guidance` (như ngưỡng default stagger, WCAG 4.5 cho dialogue) → `WARN`.

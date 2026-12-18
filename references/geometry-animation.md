@@ -62,3 +62,10 @@ Giữ bảng phase độc lập: shake settle, stroke complete, box fill, invers
 Đo track trên frame có landmark rõ rồi fit mô hình để ngoại suy frame blur/fade. Phần chưa đo được phải có nhãn và khoảng tin cậy. Nếu khung phim/cạnh cố định vẫn thấy, đo chuyển động nền và quan hệ sign–khung ở đoạn rõ để ràng ngoại suy, thay vì giữ chữ đứng yên ở đoạn fade.
 
 Blur in có thể đồng thời translation theo góc, scale và rotation; một `\t(\blur...)` không tái tạo tất cả. Phân biệt base softness, directional blur (đo qua `edge_spread_x` vs `edge_spread_y` trong `motion_studio.py probe`), core nét và underlay chỉ có lúc blur động. Xem từng frame trước/sau pulse và box fill để tránh underlay dư làm chữ quá mờ/đậm. Ghi model đo được và phần thiết kế, không bịa thêm bounce/ngẫu nhiên khi raw chỉ có trượt ngang/dọc.
+
+## Bẫy `libass` auto-close & công thức draw-on / smoothing
+
+- **Bẫy `libass` auto-close trên `\p1` mở**: `libass.so.9` (0.17.1) **tự nối kín dây cung** giữa điểm cuối và điểm đầu của polyline mở (`\p1` + `\1a&HFF&\bordW`). Khi làm hiệu ứng *stroke draw-on*, **cấm** dùng polyline mở — hãy dùng **double-back spine** (đi xuôi rồi quay ngược về đầu) hoặc **closed ribbon polygon** (`\bord0`).
+- **Smoothing độc lập FPS**: `x += (target - x) * (1 - exp(-λ * dt))` (an toàn cho VFR và chuyển đổi 23.976/29.97/60fps).
+- **RNG & vòng lặp mượt**: mọi generator ngẫu nhiên phải là hàm thuần `f(seed, item_idx, frame_idx)` (không dùng state cuộn) để re-render từng đoạn không lệch frame sau; với vòng lặp kín chu kỳ $P$, ép `freq = k / P` (`loop_period_s`).
+- **Inertial overshoot & directional motion blur**: công thức overshoot neo tại thời điểm `t_arrive` là `offset(t) = v · A · sin(2πft) · exp(-d·t)` với $A = 1/(2\pi f)$ [đơn vị **giây**] để bảo toàn liên tục vận tốc $C^1$; khi vận tốc dịch chuyển vượt `> 1.5% PlayResX / frame`, cân nhắc directional underlay thay vì tăng `\blur` đẳng hướng.

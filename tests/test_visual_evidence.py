@@ -315,6 +315,11 @@ class VisualEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             visual.preview_burn(ass, video, out, force=False)
 
+        # Uses setparams (FFmpeg 7.1+ safe) and logs ffmpeg_version & range
+        self.assertIn('setparams=', rep601['filter_vf'])
+        self.assertEqual(rep601['applied_in_range'], 'tv')
+        self.assertIn('ffmpeg_version', rep601)
+
 
 if __name__ == '__main__':
     unittest.main()

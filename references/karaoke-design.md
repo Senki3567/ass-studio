@@ -45,3 +45,10 @@ Nếu dùng rung phim, chọn cadence/biên độ theo footage và kích thướ
 Giữ source ASS + generator + config, và output render tách rõ. Generator phải tái tạo được từ frozen input, không tự ghi đè các tập. Đo hiệu suất theo [render-performance.md](render-performance.md), rồi mới triển khai hàng loạt.
 
 Đổi lời/font/alignment trên rendered master cần thêm kiểm chứng layout và source roundtrip; xem [lyrics-layout-retargeting.md](lyrics-layout-retargeting.md). Border/blur của mỗi char phải ở dưới fill các char liên quan khi thiết kế cần, không để viền char kế che ruột char trước. Palette quay vòng/phase xuyên dòng xem [color-palette-validation.md](color-palette-validation.md).
+
+## Lưới nhịp BPM (chỉ FX) & J/L Overlap
+
+- **Quy tắc bất biến**: `sung_start/end` là ground truth — **cấm quantize `\k`** theo BPM. Lưới beat chỉ dùng để lái FX accent hoặc suy ngược BPM từ median IOI của sung onsets:
+  $$f_k = \operatorname{round}\!\left(t_{\text{beat1}} \cdot \text{fps} + k \cdot \frac{60}{\text{BPM}} \cdot \text{fps}\right)$$
+  (cộng dồn trước khi làm tròn để tránh trôi tích lũy; báo sai lệch residual khi snap FX trong `<= 1–2f`). Audio/SFX/onset luôn đi trước hoặc đúng nhịp — không dời sub trễ sau onset.
+- **J/L overlap & hold mặc định** (override bằng footage): dòng sau lead-in `6–12f` trước cue, dòng trước lead-out `12–24f` sau cue; dòng cuối hold `>= 0.5s`; stagger ký tự `40–80ms`, trần tổng reveal `600–800ms`. Xem thêm [motion-direction.md](motion-direction.md).

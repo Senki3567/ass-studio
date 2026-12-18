@@ -505,6 +505,87 @@ class MotionStudioTests(unittest.TestCase):
             self.assertGreater(d2["summary_stats"]["cache_hit_ratio"], 0.0)
             self.assertGreater(d2["summary_stats"]["peak_bitmap_area_pixels"], 0)
 
+    def test_fit_curve_named_beziers_and_non_monotonic_split(self):
+        import numpy as np
+        times = np.linspace(0, 1000, 21)
+        u = times / 1000.0
+        # easeOutBack (overshoots > 1.0)
+        vals = [100.0 * float(motion_studio._cubic_bezier_eval(ui, 0.34, 1.56, 0.64, 1.0)) for ui in u]
+        res = motion_studio.fit_curve_series(times.tolist(), vals, max_segments=2)
+        self.assertEqual(res["selected_model"], "cubic-bezier")
+        self.assertEqual(res["selected_easing"].get("preset"), "easeOutBack")
+        self.assertLess(res["rmse_normalized"], 0.01)
+        segs = res["ass_transform_segments"]
+        self.assertEqual(len(segs), 2)
+        # First segment must reach the overshoot peak (> 100) before settling back to 100
+        self.assertGreater(segs[0]["end_value"], 105.0)
+        self.assertAlmostEqual(segs[1]["end_value"], 100.0, places=2)
+
+    def test_clip_gradient_oklab_and_oklch_neutral_guard(self):
+        spec = {
+            "bounds": [0, 0, 100, 30],
+            "step_px": 10,
+            "axis": "vertical",
+            "colors_rgb": [[0, 0, 255], [255, 255, 0]],
+            "text": "Hi",
+        }
+        r_srgb = motion_studio.generate_clip_gradient(spec, color_space="srgb")
+        r_oklab = motion_studio.generate_clip_gradient(spec, color_space="oklab")
+        self.assertEqual(r_srgb["color_space"], "srgb")
+        self.assertEqual(r_oklab["color_space"], "oklab")
+        self.assertNotEqual(r_srgb["lines"][1], r_oklab["lines"][1])
+
+        # Neutral gray -> gray in OKLCH must stay gray (no rainbow banding when C < 0.02)
+        gray_mid = motion_studio._mix_rgb_space([40, 40, 40], [220, 220, 220], 0.5, space="oklch")
+        self.assertLess(max(gray_mid) - min(gray_mid), 1.0)
+
+        with self.assertRaises(ValueError):
+            motion_studio.generate_clip_gradient(spec, color_space="invalid")
+
+    def test_wobble_frame_addressable_loop_and_inertial_overshoot(self):
+        full = motion_studio.generate_wobble_animation({
+            "mode": "camera_shake", "frames": 15, "fps": 24.0, "seed": 7, "amplitude_x": 10.0, "decay": 0.0
+        })
+        partial = motion_studio.generate_wobble_animation({
+            "mode": "camera_shake", "start_frame": 10, "frames": 3, "fps": 24.0, "seed": 7, "amplitude_x": 10.0, "decay": 0.0
+        })
+        self.assertEqual(full["frames"][10:13], partial["frames"])
+
+        # Seamless loop snaps freq_hz to k / P
+        looped = motion_studio.generate_wobble_animation({
+            "mode": "camera_shake", "frames": 25, "fps": 24.0, "freq_hz": 2.3, "loop_period_s": 1.0
+        })
+        self.assertAlmostEqual(looped["freq_hz"], 2.0, places=5)
+        self.assertEqual(looped["frames"][0]["pos"], looped["frames"][24]["pos"])
+
+        # Inertial overshoot: 0 before from_ms, C1 slope at arrival
+        inert = motion_studio.generate_wobble_animation({
+            "mode": "inertial_overshoot", "frames": 20, "fps": 100.0,
+            "from_ms": 100.0, "velocity_x": 200.0, "velocity_y": 0.0, "velocity_rot_deg": 0.0,
+            "freq_hz": 2.0, "decay": 1.0, "pos": [100.0, 100.0]
+        })
+        for f in inert["frames"][:11]:
+            self.assertEqual(f["pos"], [100.0, 100.0])
+        # At dt = 0.01s, offset ~= v * dt = 2.0 px (C1 continuity)
+        self.assertAlmostEqual(inert["frames"][11]["pos"][0] - 100.0, 2.0, delta=0.15)
+
+    def test_evaluate_spline_path_samples_implicit_l_and_subpaths(self):
+        # Respects samples_count on Bezier
+        p10 = motion_studio.evaluate_spline_path("m 0 0 b 0 100 100 100 100 0", samples_count=10)
+        p50 = motion_studio.evaluate_spline_path("m 0 0 b 0 100 100 100 100 0", samples_count=50)
+        self.assertEqual(len(p10["polyline"]), 11)
+        self.assertEqual(len(p50["polyline"]), 51)
+
+        # Implicit l coordinates after m
+        imp = motion_studio.evaluate_spline_path("m 0 0 100 0 100 50")
+        self.assertAlmostEqual(imp["total_length"], 150.0, places=3)
+
+        # Multiple m subpaths do NOT bridge with phantom jump length
+        multi = motion_studio.evaluate_spline_path("m 0 0 l 100 0 m 500 500 l 500 550")
+        self.assertEqual(multi["subpath_count"], 2)
+        self.assertAlmostEqual(multi["total_length"], 100.0, places=3)
+        self.assertAlmostEqual(multi["subpaths"][1]["total_length"], 50.0, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

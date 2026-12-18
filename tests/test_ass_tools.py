@@ -342,3 +342,19 @@ class TestP0LintAndStyleFingerprint(unittest.TestCase):
                 self.assertEqual(ass_tools.main(["lint-tags", str(p_warn), "--strict"]), 2)
                 self.assertEqual(ass_tools.main(["lint-tags", str(p_err)]), 0)
                 self.assertEqual(ass_tools.main(["lint-tags", str(p_err), "--strict"]), 2)
+
+    def test_timing_qc_nfc_normalizes_vietnamese_nfd(self):
+        import unicodedata
+        nfc_text = unicodedata.normalize("NFC", "Tiếng Việt đậm dấu")
+        nfd_text = unicodedata.normalize("NFD", "Tiếng Việt đậm dấu")
+        self.assertGreater(len(nfd_text), len(nfc_text))
+        # 15 visible NFC chars over 0.5s -> 30 CPS (> 22)
+        doc_nfc = self._doc(f"Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,{nfc_text}")
+        doc_nfd = self._doc(f"Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,{nfd_text}")
+        rep_nfc = ass_tools.audit_timing(doc_nfc, max_cps=22.0)
+        rep_nfd = ass_tools.audit_timing(doc_nfd, max_cps=22.0)
+        cps_nfc = [i for i in rep_nfc["issues"] if i["type"] == "high_cps"]
+        cps_nfd = [i for i in rep_nfd["issues"] if i["type"] == "high_cps"]
+        self.assertEqual(len(cps_nfc), 1)
+        self.assertEqual(len(cps_nfd), 1)
+        self.assertEqual(cps_nfc[0]["cps"], cps_nfd[0]["cps"])

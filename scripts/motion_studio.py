@@ -307,30 +307,56 @@ def evaluate_easing(u, easing_spec):
     return float(out) if u_scalar else out
 
 
+def _find_curve_split_bounds(easing_spec, segments):
+    np = _numpy()
+    k = max(1, int(segments))
+    if k == 1:
+        return np.array([0.0, 1.0])
+    dense_u = np.linspace(0.0, 1.0, 201)
+    dense_v = np.asarray(evaluate_easing(dense_u, easing_spec), dtype=float)
+    dv = np.diff(dense_v)
+    extrema = []
+    for idx in range(1, len(dv)):
+        if (dv[idx - 1] > 1e-6 and dv[idx] < -1e-6) or (dv[idx - 1] < -1e-6 and dv[idx] > 1e-6):
+            extrema.append(float(dense_u[idx]))
+    # Keep up to k-1 most prominent extrema (closest to peak deviation)
+    if len(extrema) > k - 1:
+        extrema = sorted(extrema[:k - 1])
+    bounds = sorted(set([0.0, 1.0] + extrema))
+    while len(bounds) < k + 1:
+        # Subdivide the widest interval
+        gaps = [bounds[i + 1] - bounds[i] for i in range(len(bounds) - 1)]
+        widest = int(np.argmax(gaps))
+        bounds.insert(widest + 1, 0.5 * (bounds[widest] + bounds[widest + 1]))
+    return np.asarray(bounds[:k + 1], dtype=float)
+
+
 def approximate_curve_as_ass_transforms(t0_ms, t1_ms, v0, v1, easing_spec, segments=1):
     np = _numpy()
     if t1_ms <= t0_ms:
         raise ValueError('Curve end time must be greater than start time')
     k = max(1, int(segments))
-    bounds = np.linspace(0.0, 1.0, k + 1)
+    bounds = _find_curve_split_bounds(easing_spec, k)
+    local_u = np.linspace(0.0, 1.0, 17)[1:-1]
+    accel_grid = np.logspace(-1.0, 1.0, 81)
     result = []
-    for i in range(k):
+    for i in range(len(bounds) - 1):
         ua, ub = float(bounds[i]), float(bounds[i + 1])
         ta = int(round(t0_ms + ua * (t1_ms - t0_ms)))
         tb = int(round(t0_ms + ub * (t1_ms - t0_ms)))
         va = float(v0 + evaluate_easing(ua, easing_spec) * (v1 - v0))
         vb = float(v0 + evaluate_easing(ub, easing_spec) * (v1 - v0))
-        umid = 0.5 * (ua + ub)
-        vmid = float(v0 + evaluate_easing(umid, easing_spec) * (v1 - v0))
         dv = vb - va
         if abs(dv) < 1e-6:
             accel = 1.0
         else:
-            ratio = (vmid - va) / dv
-            if 0.02 < ratio < 0.98:
-                accel = round(max(0.1, min(10.0, math.log(ratio) / math.log(0.5))), 3)
-            else:
-                accel = 1.0
+            sample_u = ua + local_u * (ub - ua)
+            sample_v = v0 + np.asarray(evaluate_easing(sample_u, easing_spec), dtype=float) * (v1 - v0)
+            target_r = np.clip((sample_v - va) / dv, 0.0, 1.0)
+            # Multi-point least-squares fit on log-spaced ASS accel grid
+            preds = np.power(local_u[:, None], accel_grid[None, :])
+            errs = np.mean((preds - target_r[:, None]) ** 2, axis=0)
+            accel = round(float(accel_grid[int(np.argmin(errs))]), 3)
         result.append({
             'segment_index': i,
             'start_ms': ta,
@@ -385,7 +411,23 @@ def fit_curve_series(times_ms, values, max_segments=3):
         'recommended_ass_segments': 1
     })
 
-    best_bz, best_bz_rmse = (0.42, 0.0, 0.58, 1.0), 999.0
+    has_overshoot = bool(np.any(v_norm > 1.03) or np.any(v_norm < -0.03))
+    named_beziers = {
+        'easeOutExpo': (0.16, 1.0, 0.3, 1.0),
+        'easeOutCubic': (0.33, 1.0, 0.68, 1.0),
+        'easeOutQuart': (0.25, 1.0, 0.5, 1.0),
+        'easeOutQuint': (0.22, 1.0, 0.36, 1.0),
+        'easeInCubic': (0.32, 0.0, 0.67, 0.0),
+        'easeInExpo': (0.7, 0.0, 0.84, 0.0),
+        'easeInOutCubic': (0.65, 0.0, 0.35, 1.0),
+        'easeOutBack': (0.34, 1.56, 0.64, 1.0),
+    }
+    best_bz, best_bz_rmse, best_bz_name = (0.42, 0.0, 0.58, 1.0), 999.0, None
+    for name, pts in named_beziers.items():
+        pred = _cubic_bezier_eval(u, *pts)
+        err = float(np.sqrt(np.mean((v_norm - pred) ** 2)))
+        if err < best_bz_rmse:
+            best_bz_rmse, best_bz, best_bz_name = err, pts, name
     for x1 in (0.2, 0.35, 0.5, 0.65, 0.8):
         for y1 in (0.0, 0.15):
             for x2 in (0.2, 0.35, 0.5, 0.65, 0.8):
@@ -393,16 +435,19 @@ def fit_curve_series(times_ms, values, max_segments=3):
                     pred = _cubic_bezier_eval(u, x1, y1, x2, y2)
                     err = float(np.sqrt(np.mean((v_norm - pred) ** 2)))
                     if err < best_bz_rmse:
-                        best_bz_rmse, best_bz = err, (x1, y1, x2, y2)
+                        best_bz_rmse, best_bz, best_bz_name = err, (x1, y1, x2, y2), None
+    bz_easing = {'type': 'cubic-bezier', 'control_points': [round(c, 3) for c in best_bz]}
+    if best_bz_name:
+        bz_easing['preset'] = best_bz_name
+    bz_has_overshoot = best_bz[1] > 1.0 or best_bz[3] > 1.0 or best_bz[1] < 0.0 or best_bz[3] < 0.0
     candidates.append({
         'model': 'cubic-bezier',
-        'easing': {'type': 'cubic-bezier', 'control_points': [round(c, 3) for c in best_bz]},
+        'easing': bz_easing,
         'rmse_normalized': round(best_bz_rmse, 5),
-        'complexity_penalty': 0.012,
+        'complexity_penalty': 0.008 if (has_overshoot and bz_has_overshoot) else 0.012,
         'recommended_ass_segments': min(max_segments, 2)
     })
 
-    has_overshoot = bool(np.any(v_norm > 1.03) or np.any(v_norm < -0.03))
     best_sp, best_sp_rmse = (0.45, 9.0), 999.0
     for zeta in np.linspace(0.2, 0.85, 14):
         for omega in np.linspace(5.0, 16.0, 15):
@@ -1040,11 +1085,69 @@ def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, pr
     return result
 
 
-def generate_clip_gradient(spec):
+def _srgb8_to_oklab(rgb):
+    def _lin(c):
+        c = max(0.0, min(1.0, float(c) / 255.0))
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = _lin(rgb[0]), _lin(rgb[1]), _lin(rgb[2])
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_, m_, s_ = math.copysign(abs(l) ** (1.0 / 3.0), l), math.copysign(abs(m) ** (1.0 / 3.0), m), math.copysign(abs(s) ** (1.0 / 3.0), s)
+    return (
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    )
+
+
+def _oklab_to_srgb8(lab):
+    L, a, b = lab
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b
+    l, m, s = l_ ** 3, m_ ** 3, s_ ** 3
+    r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    b_ = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    def _gam(c):
+        c = max(0.0, min(1.0, c))
+        return 255.0 * (12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055)
+    return [_gam(r), _gam(g), _gam(b_)]
+
+
+def _mix_rgb_space(c_a, c_b, u, space='srgb'):
+    if space == 'srgb':
+        return [c_a[k] + u * (c_b[k] - c_a[k]) for k in range(3)]
+    la, lb = _srgb8_to_oklab(c_a), _srgb8_to_oklab(c_b)
+    if space == 'oklch':
+        ca = math.hypot(la[1], la[2])
+        cb = math.hypot(lb[1], lb[2])
+        # Guard against degenerate hue near neutral axis (prevents rainbow banding on grays)
+        if ca >= 0.02 and cb >= 0.02:
+            ha, hb = math.atan2(la[2], la[1]), math.atan2(lb[2], lb[1])
+            dh = (hb - ha + math.pi) % (2.0 * math.pi) - math.pi
+            L = la[0] + u * (lb[0] - la[0])
+            C = ca + u * (cb - ca)
+            H = ha + u * dh
+            return _oklab_to_srgb8((L, C * math.cos(H), C * math.sin(H)))
+    if space in ('oklab', 'oklch'):
+        return _oklab_to_srgb8((
+            la[0] + u * (lb[0] - la[0]),
+            la[1] + u * (lb[1] - la[1]),
+            la[2] + u * (lb[2] - la[2]),
+        ))
+    raise ValueError(f'Unsupported gradient color space: {space} (choose srgb, oklab, or oklch)')
+
+
+def generate_clip_gradient(spec, color_space=None):
     """Generate rectangular strip-sliced ASS gradient lines (Gradient Everything / Colorize equivalent)
     with optional automatic border/shadow layer separation to prevent libass border-striping artifacts.
     """
     axis = spec.get("axis", "vertical").lower()
+    space = (color_space or spec.get("color_space") or spec.get("space") or "srgb").lower()
+    if space not in ("srgb", "oklab", "oklch"):
+        raise ValueError(f"Unsupported gradient color space: {space} (choose srgb, oklab, or oklch)")
     x0, y0, x1, y1 = [int(round(float(v))) for v in spec["bounds"]]
     if x1 <= x0 or y1 <= y0:
         raise ValueError("Gradient bounds [x0, y0, x1, y1] must have x1 > x0 and y1 > y0")
@@ -1086,7 +1189,7 @@ def generate_clip_gradient(spec):
         seg_idx = min(len(colors) - 2, int(math.floor(scaled_u)))
         local_u = scaled_u - seg_idx
         c_a, c_b = colors[seg_idx], colors[seg_idx + 1]
-        rgb = [c_a[k] + local_u * (c_b[k] - c_a[k]) for k in range(3)]
+        rgb = _mix_rgb_space(c_a, c_b, local_u, space=space)
         bgr_tag = format_ass_bgr(rgb)
 
         if axis == "vertical":
@@ -1107,6 +1210,7 @@ def generate_clip_gradient(spec):
     return {
         "schema": "ass-studio.clip-gradient.v1",
         "axis": axis,
+        "color_space": space,
         "strip_count": len(strips),
         "total_events": len(lines_out),
         "separate_border_layer": separate_border,
@@ -1171,12 +1275,30 @@ def extrapolate_tracking_series(frames, values, count_extra, direction="end", ma
     }
 
 
+def _deterministic_phase(seed, channel, octave):
+    import hashlib
+    digest = hashlib.sha256(f"{seed}:{channel}:{octave}".encode("utf-8")).digest()
+    val = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    return val * 2.0 * math.pi
+
+
+def _smooth_wiggle_1d(t_s, freq_hz, seed, channel):
+    # Frame-addressable multi-octave harmonic sum (pure f(seed, channel, t_s), zero stateful RNG drift)
+    octaves = ((1.0, 0.55), (2.0, 0.30), (3.0, 0.15))
+    total = 0.0
+    for idx, (mult, weight) in enumerate(octaves):
+        ph = _deterministic_phase(seed, channel, idx)
+        total += weight * math.sin(2.0 * math.pi * freq_hz * mult * t_s + ph)
+    return total
+
+
 def generate_wobble_animation(spec):
-    """Generate organic shake, harmonic oscillation, or gelatin jiggle (PhosCity Wobble equivalent)
-    as either per-frame FBF lines or per-character animated events.
+    """Generate organic shake, harmonic oscillation, or arrival-anchored inertial overshoot
+    as per-frame records.
     """
     mode = spec.get("mode", "damped_harmonic")
     total_frames = max(1, int(spec.get("frames", 24)))
+    start_frame = int(spec.get("start_frame", 0))
     fps = float(spec.get("fps", 24.0))
     base_pos = [float(v) for v in spec.get("pos", [960.0, 540.0])]
     amp_x = float(spec.get("amplitude_x", 12.0))
@@ -1185,23 +1307,42 @@ def generate_wobble_animation(spec):
     freq_hz = float(spec.get("freq_hz", 4.0))
     decay = float(spec.get("decay", 2.0))
     seed = int(spec.get("seed", 42))
+    loop_period_s = spec.get("loop_period_s")
+    if loop_period_s is not None:
+        period = float(loop_period_s)
+        if period <= 0:
+            raise ValueError("loop_period_s must be positive")
+        freq_hz = max(1, round(freq_hz * period)) / period
+    from_ms = float(spec.get("from_ms", 0.0))
+    vel_x = float(spec.get("velocity_x", amp_x * 2.0 * math.pi * max(freq_hz, 1e-6)))
+    vel_y = float(spec.get("velocity_y", amp_y * 2.0 * math.pi * max(freq_hz, 1e-6)))
+    vel_rot = float(spec.get("velocity_rot_deg", amp_rot * 2.0 * math.pi * max(freq_hz, 1e-6)))
 
-    rng = _numpy().random.RandomState(seed)
     records = []
     omega = 2.0 * math.pi * freq_hz
 
-    for f_idx in range(total_frames):
+    for offset_idx in range(total_frames):
+        f_idx = start_frame + offset_idx
         t_s = f_idx / fps
-        env = math.exp(-decay * t_s)
+        env = 1.0 if loop_period_s is not None and mode == "camera_shake" else math.exp(-decay * t_s)
         if mode == "damped_harmonic":
             dx = amp_x * env * math.sin(omega * t_s)
-            dy = amp_y * env * math.cos(omega * t_s * 1.3)
-            drot = amp_rot * env * math.sin(omega * t_s * 0.8)
+            dy = amp_y * env * math.cos(omega * t_s * (1.0 if loop_period_s is not None else 1.3))
+            drot = amp_rot * env * math.sin(omega * t_s * (1.0 if loop_period_s is not None else 0.8))
         elif mode == "camera_shake":
-            # Smoothed random walk / low-pass filtered jitter
-            dx = amp_x * env * float(rng.normal(0, 0.6))
-            dy = amp_y * env * float(rng.normal(0, 0.6))
-            drot = amp_rot * env * float(rng.normal(0, 0.5))
+            dx = amp_x * env * _smooth_wiggle_1d(t_s, freq_hz, seed, "x")
+            dy = amp_y * env * _smooth_wiggle_1d(t_s, freq_hz, seed, "y")
+            drot = amp_rot * env * _smooth_wiggle_1d(t_s, freq_hz, seed, "rot")
+        elif mode == "inertial_overshoot":
+            dt = t_s - (from_ms / 1000.0)
+            if dt <= 0.0 or omega <= 1e-9:
+                dx = dy = drot = 0.0
+            else:
+                # A = 1 / (2*pi*f) [seconds] guarantees C1 velocity continuity: d/dt(offset)(0+) == velocity
+                scale_s = math.exp(-decay * dt) * math.sin(omega * dt) / omega
+                dx = vel_x * scale_s
+                dy = vel_y * scale_s
+                drot = vel_rot * scale_s
         else:
             raise ValueError(f"Unsupported wobble mode: {mode}")
 
@@ -1217,6 +1358,7 @@ def generate_wobble_animation(spec):
     return {
         "schema": "ass-studio.wobble.v1",
         "mode": mode,
+        "freq_hz": round(freq_hz, 6),
         "frames": records
     }
 
@@ -1290,49 +1432,124 @@ def parse_ass_drawing_commands(drawing_str):
     return commands
 
 
+def _expand_drawing_commands(drawing_str):
+    import re
+    tokens = re.findall(r"[mnlbspc]|-?\d+(?:\.\d+)?", drawing_str)
+    commands = []
+    i = 0
+    active_cmd = None
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("m", "n", "l", "b", "s", "p", "c"):
+            active_cmd = tok
+            i += 1
+            if tok in ("s", "p", "c"):
+                commands.append({"cmd": tok, "pts": []})
+            continue
+        if active_cmd in ("m", "n", "l"):
+            if i + 1 >= len(tokens):
+                break
+            commands.append({"cmd": active_cmd, "pts": [[float(tokens[i]), float(tokens[i + 1])]]})
+            i += 2
+            if active_cmd in ("m", "n"):
+                active_cmd = "l"
+        elif active_cmd == "b":
+            if i + 5 >= len(tokens):
+                break
+            commands.append({"cmd": "b", "pts": [
+                [float(tokens[i]), float(tokens[i + 1])],
+                [float(tokens[i + 2]), float(tokens[i + 3])],
+                [float(tokens[i + 4]), float(tokens[i + 5])],
+            ]})
+            i += 6
+        else:
+            i += 1
+    return commands
+
+
 def evaluate_spline_path(path_drawing_str, samples_count=100):
-    """Build an arc-length parameterized table from an ASS vector path for spline path following."""
+    """Build an arc-length parameterized table from an ASS vector path for spline path following.
+    Respects samples_count, expands implicit repeated l/b commands, and splits multiple m subpaths.
+    """
     np = _numpy()
-    cmds = parse_ass_drawing_commands(path_drawing_str)
+    steps = max(2, int(samples_count))
+    cmds = _expand_drawing_commands(path_drawing_str)
+    subpaths = []
     curr = None
-    polyline = []
-    tangents = []
+    cur_poly = []
+    cur_tang = []
+
+    def _flush():
+        if not cur_poly:
+            return
+        poly = np.array(cur_poly, dtype=float)
+        tang = np.array(cur_tang, dtype=float)
+        if len(poly) >= 2:
+            diffs = np.diff(poly, axis=0)
+            seg_lens = np.linalg.norm(diffs, axis=1)
+            cum_lens = np.r_[0.0, np.cumsum(seg_lens)]
+            if np.linalg.norm(tang[0]) <= 1e-9 or (len(cur_poly) > 1 and np.allclose(tang[0], [1.0, 0.0])):
+                d0 = poly[1] - poly[0]
+                if np.linalg.norm(d0) > 1e-9:
+                    tang[0] = d0
+        else:
+            cum_lens = np.array([0.0], dtype=float)
+        subpaths.append({
+            "polyline": poly,
+            "tangents": tang,
+            "cum_lens": cum_lens,
+            "total_length": float(cum_lens[-1]) if len(cum_lens) else 0.0,
+        })
 
     for c in cmds:
         if c["cmd"] in ("m", "n"):
-            curr = np.array(c["pts"][0])
-            if not polyline:
-                polyline.append(curr.copy())
-                tangents.append(np.array([1.0, 0.0]))
+            _flush()
+            curr = np.array(c["pts"][0], dtype=float)
+            cur_poly = [curr.copy()]
+            cur_tang = [np.array([1.0, 0.0], dtype=float)]
         elif c["cmd"] == "l":
-            p_next = np.array(c["pts"][0])
-            tang = p_next - curr if curr is not None else np.array([1.0, 0.0])
-            polyline.append(p_next.copy())
-            tangents.append(tang.copy())
+            p_next = np.array(c["pts"][0], dtype=float)
+            if curr is None:
+                curr = p_next.copy()
+                cur_poly = [curr.copy()]
+                cur_tang = [np.array([1.0, 0.0], dtype=float)]
+                continue
+            tang = p_next - curr
+            cur_poly.append(p_next.copy())
+            cur_tang.append(tang.copy())
             curr = p_next.copy()
         elif c["cmd"] == "b":
-            p0 = curr.copy() if curr is not None else np.array([0.0, 0.0])
-            p1 = np.array(c["pts"][0])
-            p2 = np.array(c["pts"][1])
-            p3 = np.array(c["pts"][2])
-            for t in np.linspace(0.01, 1.0, 100):
-                pt = (1-t)**3 * p0 + 3*(1-t)**2*t * p1 + 3*(1-t)*t**2 * p2 + t**3 * p3
-                deriv = 3*(1-t)**2 * (p1 - p0) + 6*(1-t)*t * (p2 - p1) + 3*t**2 * (p3 - p2)
-                polyline.append(pt)
-                tangents.append(deriv)
+            p0 = curr.copy() if curr is not None else np.array([0.0, 0.0], dtype=float)
+            p1 = np.array(c["pts"][0], dtype=float)
+            p2 = np.array(c["pts"][1], dtype=float)
+            p3 = np.array(c["pts"][2], dtype=float)
+            for t in np.linspace(1.0 / steps, 1.0, steps):
+                pt = (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t ** 2 * p2 + t ** 3 * p3
+                deriv = 3 * (1 - t) ** 2 * (p1 - p0) + 6 * (1 - t) * t * (p2 - p1) + 3 * t ** 2 * (p3 - p2)
+                cur_poly.append(pt)
+                cur_tang.append(deriv)
             curr = p3.copy()
+    _flush()
 
-    poly = np.array(polyline)
-    diffs = np.diff(poly, axis=0)
-    seg_lens = np.linalg.norm(diffs, axis=1)
-    cum_lens = np.r_[0, np.cumsum(seg_lens)]
-    total_length = float(cum_lens[-1]) if len(cum_lens) else 0.0
+    if not subpaths:
+        empty = np.zeros((0, 2), dtype=float)
+        return {
+            "polyline": empty,
+            "tangents": empty,
+            "cum_lens": np.zeros((0,), dtype=float),
+            "total_length": 0.0,
+            "subpath_count": 0,
+            "subpaths": [],
+        }
 
+    primary = subpaths[0]
     return {
-        "polyline": poly,
-        "tangents": np.array(tangents),
-        "cum_lens": cum_lens,
-        "total_length": total_length
+        "polyline": primary["polyline"],
+        "tangents": primary["tangents"],
+        "cum_lens": primary["cum_lens"],
+        "total_length": primary["total_length"],
+        "subpath_count": len(subpaths),
+        "subpaths": subpaths,
     }
 
 
@@ -1494,6 +1711,7 @@ def main(argv=None):
 
     p_grad = sub.add_parser('clip-gradient', help='Generate rectangular strip-clip gradient ASS lines')
     p_grad.add_argument('spec_json', help='Gradient specification JSON')
+    p_grad.add_argument('--space', choices=['srgb', 'oklab', 'oklch'], default=None, help='Interpolation color space (default: srgb)')
     p_grad.add_argument('--output-ass', help='Optional output ASS lines file')
     p_grad.add_argument('--force', action='store_true')
 
@@ -1575,7 +1793,7 @@ def main(argv=None):
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.command == 'clip-gradient':
             spec = json.loads(Path(args.spec_json).read_text(encoding='utf-8'))
-            res = generate_clip_gradient(spec)
+            res = generate_clip_gradient(spec, color_space=args.space)
             if args.output_ass:
                 out_p = _preflight(args.output_ass, [args.spec_json], force=args.force)
                 out_p.write_text('\n'.join(res['lines']) + '\n', encoding='utf-8')

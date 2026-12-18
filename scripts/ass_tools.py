@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import unicodedata
 
 STANDARD = ('Layer Start End Style Name MarginL MarginR MarginV Effect Text '
             'Fontname Fontsize PrimaryColour SecondaryColour OutlineColour BackColour '
@@ -701,7 +702,7 @@ def audit_timing(doc, styles=None, cuts_ms=None, max_cps=22.0, min_duration_ms=3
             'end_ms': end,
             'duration_ms': end - start,
             'visible_text': vis,
-            'char_count': len(re.sub(r'\s+', '', vis))
+            'char_count': len(re.sub(r'\s+', '', unicodedata.normalize('NFC', vis)))
         })
 
     cues.sort(key=lambda c: (c['start_ms'], c['end_ms'], c['line']))

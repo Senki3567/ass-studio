@@ -100,7 +100,7 @@ python3 scripts/motion_studio.py extrapolate-track work/series.json --count 10 -
 
 | Lệnh | Cơ chế toán học | Ứng dụng thực tế |
 |---|---|---|
-| `wobble` | Dao động điều hòa tắt dần: $x(t) = A e^{-\lambda t} \cos(2\pi f t)$ kết hợp nhiễu mượt đa tần | Chấn động camera khi nổ, biển hiệu bị gió thổi rung rinh, hiệu ứng thạch gelatin nảy chữ. |
+| `wobble` | Dao động điều hòa tắt dần: $x(t) = A e^{-\lambda t} \sin(2\pi f t)$, `camera_shake` dùng sin đa tần thuần theo chỉ số frame (`f(seed, f_idx)`), `inertial_overshoot` neo tại điểm arrival với $A = 1/(2\pi f)$ [giây] để liên tục $C^1$, hỗ trợ `loop_period_s` | Chấn động camera khi nổ, biển hiệu rung rinh, overshoot quán tính sau cú trượt, vòng lặp mượt không nhảy khi re-render từng đoạn. |
 | `wave` | Sóng hình sin truyền dọc: $y_i(t) = A \sin(\omega t - k x_i)$ kèm góc nghiêng tiếp tuyến $\theta_i = \arctan\left(\frac{dy_i}{dx}\right)$ | Chữ nhấp nhô theo sóng nước/âm nhạc, từng ký tự tự động xoay nghiêng theo hướng tiếp tuyến của sóng. |
 | `path-motion` | Lấy mẫu chiều dài cung (arc-length parameterization) trên đường cong spline Bézier | Chữ hoặc biểu tượng bay uốn lượn theo một quỹ đạo vector vẽ tay, tự động tính góc `\frz` bám đường. |
 | `envelope-warp` | Lưới Bézier bicubic $4\times 4$ với 16 điểm điều khiển: $\mathbf{S}(u,v) = \sum_{i=0}^3 \sum_{j=0}^3 B_i^3(u) B_j^3(v) \mathbf{P}_{i,j}$ | Uốn cong văn bản theo mặt trụ tròn (lon nước, cột nhà), cờ bay uốn lượn trong gió. |

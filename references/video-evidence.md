@@ -44,3 +44,9 @@ Phối palette sub theo trạng thái đường hình, không bắt buộc lấy
 Kiểm tra stream rồi nghe một đoạn có cả câu trước/sau khi speaker/lời Nhật còn mơ hồ. Phụ đề JP, transcript labels và Actor hiện tại là nguồn đối chiếu, không tự chứng minh người đang nói. Nếu không có audio truy cập được, giữ phần chưa chắc và ghi rõ giới hạn. Không tạo kết luận nghe giọng từ video câm.
 
 Căn hai phiên bản video bằng nhiều mốc hình/nghĩa ở đầu, giữa, cuối; với karaoke có audio, đối chiếu thêm onset và drift. Một mốc đầu khớp không đảm bảo không có frame thêm/bớt ở montage. Tách offset cố định khỏi drift và chỗ cắt khác bản.
+
+## Bẫy VFR, Display Size (SAR/Rotation) và `fingerprint`
+
+- **Phát hiện VFR**: không tin mỗi `avg_frame_rate == r_frame_rate` — lấy mẫu packet timestamps qua `<= 5` cửa sổ `ffprobe -show_packets` để xác nhận CFR thật; nếu VFR, conform bằng filter `fps` trước khi đo/track.
+- **Display size ≠ Stored size**: khi có `rotation` (`90°/270°`) trong side data hoặc `sample_aspect_ratio != 1:1`, luôn quy đổi về **display size** (đã áp SAR/xoay, làm tròn chẵn) làm cơ sở `PlayRes` trước khi burn-in `ass=`.
+- **Fingerprint & escape trap**: định danh nhanh file video lớn bằng `size + sha256(first 8 MiB + last 8 MiB)` và ghi kèm `ffmpeg -version`. Khi lọc filtergraph, chú ý `libass` yêu cầu escape `\` hai lần (`\\` cho 1 gạch chéo thực).

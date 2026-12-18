@@ -52,3 +52,10 @@ Chuyển harness phải mang **nguồn, quyết định đã kiểm, giả thuy�
 Chọn phép kiểm đủ cho kết quả: field diff cho scope; kiểm nghĩa cho dịch; ảnh nguồn cho OCR; nghe cho timing/speaker; render cho hình; đo renderer cho hiệu suất; mở lại artifact cuối cho bàn giao. Báo riêng phần đã đọc, đã thực thi, đã kiểm và chưa kiểm. Khi sửa một lỗi nhỏ, dừng kiểm ở rủi ro liên quan đã được giải quyết; khi người dùng yêu cầu toàn bộ phạm vi, không lấy một đoạn mẫu đại diện để báo hoàn tất toàn bộ.
 
 [workflow-evals.md](workflow-evals.md) chứa các bài thực hành theo nhiều họ bài toán, để việc cải tiến tiếp theo bám lỗi thực tế và độ phủ thay vì xoay quanh một ví dụ nổi bật.
+
+## Kỷ luật báo cáo & VDC Tuple
+
+- **Trạng thái 2 tầng + `UNKNOWN`**: tách trạng thái chạy (`completed | failed`) khỏi kết quả nghiệm thu (`PASS | WARN | FAIL | UNKNOWN`). Bất kỳ hạng mục nào chưa kiểm đều ghi `UNKNOWN` kèm lý do (và liệt kê trong `unverified[]`) — **cấm** ép thành `PASS` hoặc `FAIL`.
+- **VDC Tuple** cho mỗi phép kiểm định lượng: `(property, expected, measured, delta, tolerance, provenance)`.
+- **Trung thực thực thi**: trích lỗi tool **nguyên văn**; **cấm** ghi `Done (partially):` (hãy ghi hoàn thành phần nào và nêu rõ phần thiếu ở ghi chú); **cấm** mô tả bản vá chưa chạy; bước gãy không rõ nguyên nhân gắn `attribution: unresolved` thay vì chạy lại mù.
+- **Bundle-once ask & One-call anti-ceremony**: chỉ hỏi khi `(đổi output) ∧ (không suy ra được) ∧ (không probe được)`, gom thành **1 đề xuất mặc định + 1 dòng thay thế**. Bỏ pre-probe/dry-run/re-probe thừa khi tool tự kiểm I/O; chỉ chạy `studio_check.py --probe` khi gặp lỗi/thiếu tool.

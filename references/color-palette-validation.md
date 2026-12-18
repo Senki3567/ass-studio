@@ -26,18 +26,19 @@ Chụp cùng native PTS ở cấu hình cố định. So vùng mask opaque, mép
 
 Nếu cần appearance match sau migration, tìm màu/alpha theo target render với scene sample; đối chiếu toàn palette và các frame grade. Rounding/clipping, color-management và HDR có thể cản equality tuyệt đối. Overlay RGBA từ helper libass không mô phỏng mọi host color mangling/blend, nên nó không đủ nghiệm thu matrix. Báo metric/diff và target đã thử thay vì hứa “601→709 giữ nguyên 100%”.
 
-### Pipeline FFmpeg burn-in chuẩn `RGB24 -> BT.709`
+### Pipeline FFmpeg burn-in chuẩn `RGB24 -> BT.709` (tương thích FFmpeg 6.x–8.x)
 
-Không chạy `-vf ass=...` trực tiếp trên luồng `yuv420p`, vì FFmpeg có thể suy đoán sai ma trận BT.601 hoặc làm nhòe màu do chroma subsampling. Probe metadata màu của video gốc bằng `ffprobe` trước; với nguồn HD BT.709, ép chuyển sang `rgb24`, burn-in `ass`, rồi mã hóa lại `yuv420p` kèm đủ cờ màu BT.709:
+Không chạy `-vf ass=...` trực tiếp trên luồng `yuv420p`, vì FFmpeg có thể suy đoán sai ma trận BT.601 hoặc làm nhòe màu do chroma subsampling. **Lưu ý FFmpeg >= 7.1**: truyền `-colorspace/-color_primaries/-color_trc` ở output sẽ đẩy ngược vào quá trình `libavfilter` negotiation — hãy gắn metadata bằng `setparams` ở cuối `-vf` kết hợp `-x264-params` VUI thay vì cờ output. Đồng thời xử lý rõ `color_range` (`pc` → `tv`), `pal8`, lọc bỏ `attached_pic` (cover art) khi chọn `-map`, và cảnh báo nếu nguồn là HDR:
 
 ```bash
 ffmpeg -i input.mp4 \
-  -vf "scale=in_color_matrix=bt709:out_color_matrix=bt709,format=rgb24,ass=sub.ass,scale=out_color_matrix=bt709,format=yuv420p" \
-  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -map 0:v:0 -map 0:a? -sn -dn \
+  -vf "scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt709:out_range=full,format=rgb24,ass=sub.ass,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv" \
+  -c:v libx264 -x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off \
   output_preview.mp4
 ```
 
-Nếu đường dẫn video/ASS chứa ngoặc vuông hoặc dấu cách (ví dụ `[group] title.ass`), tạo symlink tạm trong thư mục sạch trước khi truyền vào filter `ass=` (tránh lỗi escape của FFmpeg), hoặc dùng helper `scripts/visual_evidence.py preview-burn`.
+Kiểm chứng gamma số bằng **test-patch 50% grey (`RGB 128`)** (nhảy lên `150+` chứng tỏ lệch gamma Rec.709 `2.4` vs sRGB `2.2` vs QuickTime `~1.96`; không duyệt màu trên QuickTime). Nếu đường dẫn chứa `[brackets]` hoặc dấu cách, tạo symlink tạm trong thư mục sạch (hoặc dùng `scripts/visual_evidence.py preview-burn`).
 
 ## Tìm nguyên nhân sai màu, alpha và softness
 
@@ -51,7 +52,7 @@ Khi màu đổi theo cảnh, dùng cùng ROI đã đăng ký hình và so raw kh
 
 Trước khi thay text, xác định gradient đang phụ thuộc vào index glyph, vị trí x, grapheme, syllable, thời gian hay phase toàn sequence; kênh fill/outline và alpha nào được phép đổi. Giữ những anchor/phase/clock đã duyệt rồi tính lại mapping cho chuỗi mới bằng đúng cơ chế đó. Một gradient theo vị trí hình học không thể bảo toàn chỉ bằng phân bố đều theo số ký tự.
 
-Nội suy RGB theo `i/(M-1)` là một lựa chọn khi nguồn thực sự dùng các màu neo và khoảng đều theo glyph; xử lý riêng M=0/1. Với palette vòng, giữ đủ anchor và phase nối qua dòng; với curve/không gian màu khác, giữ cơ chế nguồn. Ghi ASS theo BGR và giữ alpha; không blanket replace mọi số hex hoặc tách dấu kết hợp thành ký tự độc lập.
+Nội suy RGB theo `i/(M-1)` chỉ nên giữ khi nguồn thực sự dùng sRGB (hoặc 2 màu rất gần nhau). Lưu ý `libass \t(\c)` luôn nội suy tuyến tính trên **8-bit RGB**, dễ tạo vùng giữa xám/đục khi chuyển qua 2 màu bổ túc (xanh→vàng, xanh→đỏ). Với gradient mới hoặc OP/ED, ưu tiên **OKLab / OKLCH** (dùng `motion_studio.py clip-gradient --space oklab|oklch`, ma trận Ottosson); **bắt buộc guard `C < 0.02 → rơi về OKLab`** khi dùng OKLCH để tránh dải cầu vồng trên màu trung tính (xám/trắng/đen) do góc `H` suy biến. Với palette nền tối, ưu tiên `L = 0.70–0.85, C = 0.12–0.18` và thêm 3–5% grain để khử banding. Ghi ASS theo `&HBBGGRR&` và giữ alpha đảo ngược; không blanket replace mọi số hex hoặc tách dấu kết hợp thành ký tự độc lập.
 
 Kiểm cả câu sau sửa bằng font đã shape: điểm nối màu, khoảng trắng/dấu câu, dấu Việt, outline và highlight/outro. Thử chuỗi dài/ngắn hoặc xóa một cụm lặp trên candidate để xác minh mapping vẫn hợp lý; no-edit roundtrip chỉ chứng minh trường hợp nguyên bản.
 

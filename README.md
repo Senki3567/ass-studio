@@ -59,26 +59,6 @@ bash scripts/sync_skill.sh
 ```
 Xem [references/harness-compatibility.md](references/harness-compatibility.md) khi dùng trên `Codex`, `Claude Code` hoặc `OpenCode`.
 
-### 2.5 Cài đặt 7 Companion Skills bổ trợ (đồng bộ đa thiết bị)
-Danh sách chuẩn của 7 skill bổ trợ (tùy chọn) được lưu trong [`companion-skills.json`](companion-skills.json) và tài liệu phân tầng [`references/companion-skills.md`](references/companion-skills.md) theo kiến trúc **Spec → Compile → Verify**:
-
-| Companion Skill | Tầng bổ trợ | Lệnh cài chuẩn |
-|---|---|---|
-| `iart-ai/motion-design-skills` | Nguyên lý Motion, timing, spacing, typography | `npx skills add iart-ai/motion-design-skills` |
-| `canvas-design` (`anthropics/skills`) | Art direction, bố cục poster/title card | `npx skills add https://github.com/anthropics/skills --skill canvas-design` |
-| `iart-ai/web-animation-skills` | SVG path, morphing, stagger timeline, 60fps budget | `npx skills add iart-ai/web-animation-skills` |
-| `iart-ai/webgl-animation-skills` | Particle systems, GLSL/3D math (xấp xỉ sang ASS) | `npx skills add iart-ai/webgl-animation-skills` |
-| `haidrrrry/claude-remotion-skill` | Đồ thị chuyển động khai báo (`remotion-motion-graphics`) | `npx skills add https://github.com/haidrrrry/claude-remotion-skill --skill remotion-motion-graphics` |
-| `kajisho5/ffmpeg-skill` | 41 tool FFmpeg/FFprobe, contact sheet, burn-in, mux | `npx ffmpeg-skill --all && npx ffmpeg-skill doctor` |
-| `kajisho5/qc-skill` | Cổng QC tất định read-only cho thành phẩm phát hành | `git clone https://github.com/kajisho5/qc-skill.git && cd qc-skill && pip install -e .` |
-
-Cài nhanh toàn bộ trên máy mới từ repo này:
-```bash
-bash scripts/install_companion_skills.sh --list
-bash scripts/install_companion_skills.sh --dry-run --target all
-bash scripts/install_companion_skills.sh --target all
-```
-
 ---
 
 ## 3. Bản đồ Định tuyến Tác vụ ("Làm việc gì → Tìm đến đâu?")
@@ -113,13 +93,11 @@ bash scripts/install_companion_skills.sh --target all
 ass-studio/
 ├── SKILL.md                      # Cổng nạp chính & bản đồ điều hướng skill cho Agent
 ├── README.md                     # Tài liệu tổng quan hệ thống (file này)
-├── companion-skills.json         # Manifest chuẩn (Single Source of Truth) của 7 companion skills
 ├── requirements.txt              # Danh sách gói Python & system dependencies
 ├── agents/openai.yaml            # Metadata đăng ký agent (OpenAI/Codex format)
 ├── models/fontdna-v2/            # Neural model FontDNA-V2 ONNX (glyphdna.onnx, 33MB)
 ├── scripts/                      # Toàn bộ CLI & engine thực thi độc lập
-│   ├── sync_skill.sh             # Đồng bộ repo sang ~/.gemini/config/skills/ass-studio (hỗ trợ --with-companions)
-│   ├── install_companion_skills.sh # Cài đặt & đồng bộ 7 companion skills đa thiết bị từ companion-skills.json
+│   ├── sync_skill.sh             # Đồng bộ repo sang ~/.gemini/config/skills/ass-studio
 │   ├── studio_check.py           # Khảo sát môi trường (libass, ffmpeg, FontForge, ONNX, DB)
 │   ├── font_db.py                # DB font cục bộ + FontDNA-V2 + libass verify
 │   ├── typesetting_fonts.py      # Client fonts.typesetting.cc (search/detect/preview/download)
@@ -160,7 +138,7 @@ ass-studio/
 - [`production-workflow.md`](references/production-workflow.md) — Quy trình tổng từ nguồn tới bản giao cho một tập/phát hành.
 - [`harness-compatibility.md`](references/harness-compatibility.md) — Tương thích đường dẫn & công cụ trên Codex, Claude Code, OpenCode, Antigravity.
 - [`ass-model.md`](references/ass-model.md) — Cấu trúc file `.ass`, AST override tags, section `[Fonts]` và quy tắc giữ nguyên định dạng.
-- [`companion-skills.md`](references/companion-skills.md) — Kiến trúc tích hợp 7 companion skills bổ trợ theo 3 tầng Spec → Compile → Verify, chống rò rỉ cú pháp và fallback độc lập.
+- [`motion-direction.md`](references/motion-direction.md) — Đạo diễn & thiết kế mới (3 Pillars, Tone Matrix, Hero/Support/Texture, Restraint, Macro Arc, Tiered Motion) cho OP/ED/title card/sign.
 
 ### 5.2 Font chữ & Việt hóa Font 2 Tầng
 - [`font-selection.md`](references/font-selection.md) — Tra cứu song song `font_db.py` + `typesetting_fonts.py`, bù `cap_scale`, tránh bẫy PANOSE/fake-cmap/Trial, **Luồng E1 (Việt hóa thô tự động M7.1)**.
