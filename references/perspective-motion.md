@@ -58,6 +58,15 @@ Không cấm `frx/fry` cho mọi sign, cũng không coi chúng là một bộ xu
 
 Trước khi sinh cả đoạn, thử các điểm/corner đã biết và một nhóm glyph thật trên vài frame khác nhau rõ rệt. Kiểm identity tại reference theo quy ước đã chọn, chiều matrix, scale và pivot. Một phép chiếu có mẫu số gần 0, đảo mặt bất thường hoặc quad tự cắt cần điều tra; đừng xuất hàng loạt rồi sửa từng frame.
 
+### Probe chiều quay 3D flip (`\fry` / `\frx`)
+
+Khi lật 3D qua góc cạnh (`±90°`/`270°`), chỉ nhìn centroid hoặc bbox dễ bỏ sót lỗi ngược chiều quay vì hình chiếu đối xứng ở `0°/180°` và co thành vạch mỏng ở `90°`. Dùng probe chênh lệch cạnh có dấu trên **cả hai nửa** của pha lật (trước và sau khi đi qua mặt phẳng cạnh):
+
+- **`\fry` (lật ngang quanh trục Y):** đo dấu `h_L - h_R` (chiều cao cạnh trái trừ chiều cao cạnh phải).
+- **`\frx` (lật dọc quanh trục X):** đo dấu `w_T - w_B` (chiều rộng cạnh trên trừ chiều rộng cạnh dưới).
+
+Đối chiếu chuỗi dấu giữa footage raw và bản render `libass` ở hai nửa pha lật để khóa đúng chiều (ví dụ `\fry180 → 270` rồi `-90 → 0` thay vì `\fry180 → 90 → 0`). Nếu dấu đảo ngược ở nửa đầu hoặc nửa sau, đổi dấu góc/nhánh quay thay vì bù bằng `\fscx`/`\fscy`.
+
 ## 5. Tách geometry khỏi màu và độ nét
 
 Trước hết tìm đối chứng **cùng mặt hoặc cùng điều kiện quang học**, có nét/texture quan sát được qua thời gian. Màu và độ nét của một vật thể khác độ sâu hoặc khác chất liệu không tự là chuẩn cho sign. Dùng reference để so mức thay đổi; nét vẽ nguồn và font thay thế có thể có độ dày/độ mềm nội tại khác nhau.

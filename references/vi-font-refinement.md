@@ -106,3 +106,16 @@ python3 scripts/font_vi_patch.py render-p1 /path/to/orig.otf --text "Đêm Hè" 
 | `eth_verify` / `pixel_grid_step` | `true`/`false`; float UPM (`0` = tự đo) | Xác minh `0x00D0` khớp `D`; ép bước lưới pixel thủ công |
 
 Sau **mỗi lần** `--rebuild`, xác minh `win_locked == true`, `base_px_diff == 0`, `collisions == 0`, `missing_vi == []` và mở cả `--verify-sheet` lẫn `--verify-bord4` bằng `read_file`.
+
+## 6. Ghi chú workflow font rung nét mực `cel-ink` (`scripts/cel_font.py`)
+
+Với title cel vẽ tay cần độ rung hữu cơ nhẹ mà không muốn bake toàn bộ chữ sang drawing `\p2` (gây phình file ASS), có thể tạo biến thể TrueType (`glyf` TTF) bằng `scripts/cel_font.py` sau khi chốt bộ dấu:
+
+```bash
+python3 scripts/cel_font.py input.ttf --out output_cel.ttf \
+  --wobble-px 0.45 --step-px 2.0 --ref-fontsize 120 \
+  --family-suffix " Cel" --seed 42 --strip-hinting
+```
+
+- **Cơ chế:** tham số hóa biên độ rung theo `head.unitsPerEm` và `--ref-fontsize` (không hardcode hệ số chia cố định), lấy mẫu lại contour, áp nhiễu pháp tuyến 3 hài có seed + làm mượt 3-tap `[0.18, 0.64, 0.18]`, xuất quadratic B-spline all-off-curve (`qCurveTo`), cập nhật `name` IDs `1, 2, 3, 4, 6, 16, 17` và xóa bảng hinting (`prep`, `cvt `, `fpgm`) khi bật `--strip-hinting`.
+- **Giới hạn bắt buộc nhớ:** chỉ hỗ trợ TTF (`glyf`), không áp trực tiếp cho CFF/OTF. **Cảnh báo desync:** nếu các lớp phụ (shade/grain) trong file ASS vẫn dùng `clip` chữ đã bake sẵn (ví dụ `text_clip_p2`), việc sửa nội dung text trong ASS **vẫn sẽ làm lệch (desync)** các clip đó cho tới khi render/trích lại clip mới ở đúng `PlayRes` mục tiêu.

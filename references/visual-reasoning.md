@@ -44,4 +44,14 @@ Các phép tính nên ghi thành dữ liệu/script tái chạy khi vượt vài
 
 `scripts/visual_evidence.py times` nhận manifest của `video_frames.py`, lấy PTS thực cộng offset rồi floor tới ms cho libass để tránh làm tròn qua biên cue. Dùng các mốc đó với `libass_render.py`, sau đó `sheet --render-report ...` ghép raw–RGBA theo timestamp đã chọn. `evidence.json` lưu mapping crop/resize→native; xem sheet bằng công cụ ảnh thật của harness. Khi xem thumbnail không đủ nhận nét/dấu, mở crop native. `compare` đo sai khác premultiplied RGBA và xuất heatmap, không tự chấm thiết kế đẹp/xấu.
 
+### Hiệu chuẩn `\blur` thực nghiệm, bẫy MAE và quy tắc crop native 1:1
+
+- **Công thức `blur_calib` thực nghiệm (`libass`):** trên cạnh bậc thang đủ rộng (khi `ScaledBorderAndShadow: yes`), độ rộng biên chuyển `10% -> 90%` của `libass` tuân theo:
+  `W_{10->90} ≈ 2.13 * blur * (RenderH / PlayResY)`
+  và vì cạnh Gaussian `10% -> 90%` bằng `2.5631 * sigma`, ta có quy đổi xấp xỉ **`sigma ≈ 0.831 * blur`** (ở `PlayRes == RenderRes`; loại bỏ các phỏng đoán cũ như `sigma = 0.55 * blur`). Luôn hiệu chuẩn động theo đúng `PlayRes`/`RenderRes` mục tiêu (ví dụ qua `scripts/visual_evidence.py blur-calib`), không hardcode hằng số mù.
+- **Cảnh báo chồng đuôi ở nét mảnh (thin-stroke tail-overlap):** khi đo trên nét hoặc thanh quá hẹp, hai đuôi Gaussian đối diện chồng lên nhau làm đỉnh sáng `pmax` tụt xuống (ví dụ `211 -> 198 -> 173` tại `blur=25, 35` trên thanh rộng `80 px`), làm sai lệch phép đo `W_{10->90}`. Luôn hiệu chuẩn trên cạnh/thanh đủ rộng (hoặc kiểm tra `pmax` không tụt dưới ngưỡng đỉnh).
+- **Không bao giờ tin `\blur` kế thừa từ script hơn footage raw:** script cũ hoặc bản mẫu có thể mang giá trị `\blur` chưa hiệu chuẩn (lệch tới `2.7×–3.8×`). Luôn đo độ mềm biên trực tiếp trên footage raw rồi quy đổi ngược sang `\blur`.
+- **Bẫy MAE (MAE trap):** một giá trị MAE RGB thấp (ví dụ `1.3–1.6 RGB`) vẫn có thể **che giấu lỗi banding, làm phẳng hạt dithering hữu cơ hoặc hở seam** ở độ phân giải 1080p. Luôn kết hợp kiểm tra `HF std` (so độ nhiễu cao tần bên trong ROI với vòng nền) và nhìn ảnh thực thay vì chỉ chốt theo MAE.
+- **Quy tắc bắt buộc mở crop 1:1 native-res song song thumbnail:** ảnh contact sheet thu nhỏ (như `480×270`) sẽ xóa nhòa dấu hiệu banding, phẳng hạt, aliasing, seam mask và lệch dấu tiếng Việt. Mọi vòng nghiệm thu hình ảnh phải mở **ảnh crop 1:1 ở độ phân giải native** ngay cạnh sheet tổng quan.
+
 Chốt candidate khi cả 5 trục của Perceptual Critic đều đạt `accepted` trong phạm vi yêu cầu, giữ các mốc/field đã khóa và tái tạo được từ nguồn editable (`scene.json` + generator/compiler). Nếu phép thử liên tiếp không giảm lỗi, xem lại dữ liệu đo/mô hình/font/clock và danh sách `falsified_hypotheses`; đổi công cụ khi có lý do cụ thể. Với điểm còn mơ hồ, lưu frame và điều cần xác minh thay vì tiếp tục thêm tham số. Thiếu khả năng xem ảnh thì chỉ có thể hoàn thành phần số/cấu trúc và phải giữ trạng thái visual QC chưa kiểm.

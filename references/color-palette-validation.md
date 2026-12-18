@@ -26,6 +26,19 @@ Chụp cùng native PTS ở cấu hình cố định. So vùng mask opaque, mép
 
 Nếu cần appearance match sau migration, tìm màu/alpha theo target render với scene sample; đối chiếu toàn palette và các frame grade. Rounding/clipping, color-management và HDR có thể cản equality tuyệt đối. Overlay RGBA từ helper libass không mô phỏng mọi host color mangling/blend, nên nó không đủ nghiệm thu matrix. Báo metric/diff và target đã thử thay vì hứa “601→709 giữ nguyên 100%”.
 
+### Pipeline FFmpeg burn-in chuẩn `RGB24 -> BT.709`
+
+Không chạy `-vf ass=...` trực tiếp trên luồng `yuv420p`, vì FFmpeg có thể suy đoán sai ma trận BT.601 hoặc làm nhòe màu do chroma subsampling. Probe metadata màu của video gốc bằng `ffprobe` trước; với nguồn HD BT.709, ép chuyển sang `rgb24`, burn-in `ass`, rồi mã hóa lại `yuv420p` kèm đủ cờ màu BT.709:
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "scale=in_color_matrix=bt709:out_color_matrix=bt709,format=rgb24,ass=sub.ass,scale=out_color_matrix=bt709,format=yuv420p" \
+  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  output_preview.mp4
+```
+
+Nếu đường dẫn video/ASS chứa ngoặc vuông hoặc dấu cách (ví dụ `[group] title.ass`), tạo symlink tạm trong thư mục sạch trước khi truyền vào filter `ass=` (tránh lỗi escape của FFmpeg), hoặc dùng helper `scripts/visual_evidence.py preview-burn`.
+
 ## Tìm nguyên nhân sai màu, alpha và softness
 
 Giữ cùng frame, renderer, font và background, rồi thử từng thành phần. Màu composite có thể đổi do foreground, alpha, border/glow hoặc video pipeline. Mô hình blend đơn giản `C = alpha*F + (1-alpha)*B` giúp nhận ra rằng một pixel C không xác định duy nhất cả F và alpha; color management/gamma/host còn có thể làm phép so phức tạp hơn. Lấy vùng opaque để đo màu fill, mép/halo để xét blur và nhiều nền tương ứng để xét alpha nếu có dữ liệu. Đừng đổi palette cả bài để chữa một mask bán trong chỉ sai trên một nền.

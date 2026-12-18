@@ -16,6 +16,13 @@ Màn hình tự cắt nội dung ngoài frame: chỉ giữ clip bổ sung khi ph
 
 So bản font, bản shape còn clip và bản đã gọt ở cùng frame/renderer. Kiểm tra counter, dấu, đường cắt, góc màn hình, blur và vị trí qua toàn quỹ đạo. Chỉ bỏ tag đã được bake; giữ timing/màu/blur/phases từ baseline người dùng vừa chốt.
 
+### Bất biến hình học khi bake drawing và mask
+
+- **Analytical-First (vector/boolean trước raster `findContours`):** khi đã có nguồn vector (glyph/SVG/drawing), luôn ưu tiên phép biến đổi và Boolean giải tích (ví dụ `shapely` tùy chọn với `orient(poly, sign=1.0)` để khóa chiều contour/lỗ) thay vì rasterize rồi chạy `cv2.findContours` + `approxPolyDP`. Cách này giữ mép thẳng, tránh răng cưa/lệch lỗ và giảm mạnh dung lượng tọa độ (chỉ rơi về raster `cv2` khi không còn nguồn vector).
+- **Bất biến `\an5` `[0..w]×[0..h]` (`xmin = ymin = 0`):** không chỉ cấm tọa độ âm — **mọi** gốc `(xmin, ymin)` khác `(0, 0)` (cả dương lẫn âm) đều làm `libass` dịch drawing `\an5` lệch đúng `(xmin * sx, ymin * sy)` (với `sx = fscx/100`, `sy = fscy/100`). Luôn chuẩn hóa mọi `\p>0` về `[0..w]×[0..h]` (`xmin == 0` và `ymin == 0`) rồi cộng bù offset `(bx, by)` vào `\pos`.
+- **Thống nhất `\pos(0,0)` khi bake:** không bake tọa độ có điều kiện (ví dụ chỉ bake khi `|ang| > 0.035°` còn lại giữ `\pos(dx, dy)`), vì dễ gây lệch subpixel giữa các frame kề. Khi đã bake tọa độ sang không gian màn hình, luôn thống nhất `\pos(0,0)` cho toàn chuỗi.
+- **Quy tắc tránh lệch mask 2x (`2x mask drift`):** không render mask ASS ở độ phân giải gấp đôi (ví dụ `3840x2160`) rồi thu/dùng cho bản phát `1920x1080`, vì phép chiếu 3D và layout subpixel của `libass` có thể lệch so với `PlayRes` mục tiêu. Hãy render mask tại đúng `PlayRes` đích trước, sau đó mới upscale kênh alpha (ví dụ bilinear 2x) rồi tách ngưỡng khi cần trích contour mịn.
+
 ## Dựng animation từ ý tưởng hoặc mẫu (Declarative Motion IR)
 
 Viết các phase có nghĩa của effect: chuẩn bị/hiện, settle, nhấn, giữ, chuyển trạng thái và biến mất; không buộc mọi effect có đủ các phase ấy. Với mỗi thành phần, chọn thuộc tính thật sự cần đổi (hình/vị trí/scale/alpha/màu/blur/clip), mốc tuyệt đối và trạng thái ở hai đầu. Một từ mô tả như “nảy”, “tan”, “quét” chưa đủ quyết định trajectory, số lớp hay easing.
@@ -47,6 +54,8 @@ Tag thời gian trong ASS là tương đối với Start của **event chứa n�
 Ví dụ event gốc fade 850 ms không có nghĩa mỗi event 42 ms cũng fade 850 ms từ đầu. Một cách an toàn là lấy alpha từ curve toàn sign ở PTS thực (do `motion_studio.py compile` tính sẵn), rồi dùng constant/native segment đã kiểm chứng. `\fade` với mốc đã quy đổi có thể phù hợp; không có một chuỗi tag chung đúng cho mọi frame segment. Những tương tác native karaoke theo Start cũng phải kiểm tra như [karaoke-design.md](karaoke-design.md).
 
 Giữ bảng phase độc lập: shake settle, stroke complete, box fill, inversion, blur pulse, exit. Các mốc có thể khác nhau; nét tiếp tục hình thành không tự cho phép rung tiếp sau khi toàn chữ đã đứng yên. Khi sửa “bỏ overshoot của nét”, giữ curve reveal và quãng trượt đã duyệt, chỉ bỏ pha kéo dài/rút lại. Không rebuild toàn effect từ một lời sửa nhỏ.
+
+**Biên FBF CFR midpoint `(k ± 0.5)/FPS` và lề PTS `>= 15 ms`:** vì ASS lượng tử hóa thời gian theo centisecond (`10 ms`), đặt biên mỗi cue FBF tại trung điểm CFR `[(k - 0.5)/FPS, (k + 0.5)/FPS)` rồi làm tròn centisecond, đồng thời kiểm chứng `Start` và `End` luôn cách PTS thực của frame `k` một lề an toàn `>= 15 ms` (với 23.976/24 fps) để tránh nháy 1 frame, hở gap hoặc lệch biên sau rounding.
 
 ## Ngoại suy vùng mờ
 

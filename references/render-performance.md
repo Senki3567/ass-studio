@@ -65,6 +65,19 @@ Kiểm tra output thực: duration, count/FPS, audio, frame trước/tại cut, 
 
 Các trường hợp shape lặp có thể thử reuse outline qua glyph/font nhúng rồi đo lại; đọc [playback-diagnostics.md](playback-diagnostics.md) để phân biệt giảm MB, giảm CPU và playback đúng. Không chuyển giải pháp chẩn đoán player thành lời hứa đã tối ưu chính ASS.
 
+## Dual-Clock FBF (near-lossless) và cảnh báo phình vector grain
+
+- **Cảnh báo phình vector grain:** không xuất hạt phim/texture nhiễu bằng hàng nghìn lệnh drawing `\p1` lặp lại. Thực nghiệm cho thấy chuyển vector grain sang font glyph `\fnGrain` giảm dung lượng từ **~10.5 MB xuống ~705 KB** (`10,538.8 KB -> 705.3 KB`). Sau khi ghép/sửa, khóa chính xác tên family (ví dụ tránh trôi `\fnGrain Medium` ↔ `\fnGrain`).
+- **Dual-Clock FBF là *near-lossless*, không phải lossless tuyệt đối:** tách đồng hồ của lớp hình học/mask (biến đổi chậm hoặc chỉ rung subpixel) khỏi đồng hồ của lớp hạt/texture grain (đổi mỗi frame). Gom các frame mask liên tiếp có độ lệch subpixel nhỏ về cùng tâm nhóm `(mx, my)` (ví dụ ngưỡng `0.25 px`) có thể giảm ~54–56% dung lượng và ~58% số dòng, nhưng vẫn phát sinh sai số nhỏ (~`0.13 px` trung bình, `0.25 px` tối đa, bước nhảy giữa hai nhóm ~`0.45 px`).
+- **5 guard bắt buộc khi gom span Dual-Clock (từ chối gom nếu vi phạm bất kỳ guard nào):**
+  1. **Khớp byte-for-byte ngoài vị trí:** mọi tag/text ngoài phép tịnh tiến `\pos`/`\clip` phải giống hệt nhau; không bao giờ gom event chứa `\t`, `\move`, `\fad`, hoặc màu/alpha/blur/grain đang animate.
+  2. **Loại trừ tường minh & tự động:** tôn trọng cờ loại trừ theo actor/layer (`--keep-fbf-actor`, `--keep-fbf-layer`) và tự động bỏ qua event có text/shape/grain thay đổi.
+  3. **Guard dịch chuyển góc bbox (rotation/scale):** khi có `\frz`, `\fscx`, `\fscy`, `\fax`, `\fay`, phải kiểm tra độ dịch chuyển lớn nhất của **4 góc bbox** `<= max_px_err`, không chỉ kiểm tâm `(dx, dy)`.
+  4. **Guard đồng bộ `clip` ghép cặp:** các lớp FBF gắn theo mask (như `grain_hi`/`grain_lo`) phải kéo `\clip` bám đúng tọa độ `(mx, my)` của nhóm mask đang giữ, nếu không grain sẽ trượt khỏi mép mask.
+  5. **Guard độ sắc nét & smooth-pan judder:** không dùng ngưỡng `> 0.10 px` khi `\blur < 1.5` **hoặc** khi phát hiện vận tốc đơn điệu (pan mượt) qua `>= 4` frame liên tiếp; ngưỡng `0.25 px` chỉ an toàn trên mask mềm (`\blur >= 2.0`) có rung nhiễu nhẹ, nếu không bước nhảy ~`0.45 px` sẽ lộ giật 2s/3s.
+
+Luôn chạy cổng kiểm chứng RGBA diff (`libass_render.py` + `visual_evidence.py compare`) trên các frame mẫu trước/sau khi gom và ghi rõ kết quả là **near-lossless**.
+
 ## Encode với giới hạn dung lượng hoặc nguồn tách rời
 
 Khi user giữ 1080p nhưng đặt trần bytes, chọn codec/preset theo target decode và đo chất lượng chữ/sign trên nền chuyển động. CRF là quality control, không bảo đảm trần file; có thể ước tính video bitrate `8 * target_bytes / duration_seconds - audio_bitrate - overhead`, chừa margin rồi dùng bitrate control/two-pass khi cần. Không dùng giới hạn ghi file để cắt đứt output và gọi đó là encode đạt duration. Encode lại từ raw để tránh generation loss; giữ resolution nếu đã được yêu cầu.
