@@ -1147,7 +1147,11 @@ def main(argv=None):
                 output_path=args.output
             )
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 2 if result.get('scope_pass') is False else 0
+        if result.get('scope_pass') is False:
+            return 2
+        if args.command == 'lint-tags' and args.strict and result.get('events_with_issues_count', 0) > 0:
+            return 2
+        return 0
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 2

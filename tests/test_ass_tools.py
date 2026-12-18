@@ -319,3 +319,26 @@ class TestP0LintAndStyleFingerprint(unittest.TestCase):
         self.assertEqual(fp["dropped_tags"], [r"\3a&HFF&", r"\4c&H112233&", r"\blur2", r"\shad0.001"])
         self.assertEqual(fp["added_tags"], [r"\blur1.5", r"\shad0"])
         self.assertIsNone(diff["scope_pass"])
+
+    def test_lint_tags_strict_exit_code(self):
+        import io
+        from contextlib import redirect_stdout
+
+        clean_doc = self._doc(r"Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\blur1}Clean")
+        warn_doc = self._doc(r"Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\an5\p1}m -10 -5 l 10 -5 10 5")
+        err_doc = self._doc(r"Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\blur1 unclosed")
+
+        with tempfile.TemporaryDirectory() as td:
+            p_clean = Path(td) / "clean.ass"
+            p_warn = Path(td) / "warn.ass"
+            p_err = Path(td) / "err.ass"
+            p_clean.write_bytes(clean_doc.raw)
+            p_warn.write_bytes(warn_doc.raw)
+            p_err.write_bytes(err_doc.raw)
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(ass_tools.main(["lint-tags", str(p_clean), "--strict"]), 0)
+                self.assertEqual(ass_tools.main(["lint-tags", str(p_warn)]), 0)
+                self.assertEqual(ass_tools.main(["lint-tags", str(p_warn), "--strict"]), 2)
+                self.assertEqual(ass_tools.main(["lint-tags", str(p_err)]), 0)
+                self.assertEqual(ass_tools.main(["lint-tags", str(p_err), "--strict"]), 2)
