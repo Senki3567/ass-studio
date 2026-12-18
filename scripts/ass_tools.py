@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -20,6 +21,17 @@ NAMES['actor'] = 'Name'
 SINGLETON_BLOCK_TAGS = ('pos', 'move', 'an', 'org', 'fad', 'fade', 'q')
 HALLUCINATED_TAGS = ('opacity', 'scale', 'rotate', 'rotation', 'glow', 'color', 'x', 'y', 'z', 'size', 'align')
 DRAWING_TOKEN_RE = re.compile(r'^[mnlbspc]|^-?\d+(?:\.\d+)?$')
+DRAWING_COORD_RE = re.compile(r'-?\d+(?:\.\d+)?')
+MOVE_TAG_RE = re.compile(
+    r'\\move\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,'
+    r'\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)'
+    r'(?:\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?))?\s*\)'
+)
+STYLE_FINGERPRINT_TAG_RE = re.compile(
+    r'\\(?:(?:alpha|[1-4]a)&H[0-9A-Fa-f]+&'
+    r'|[1-4]?c(?:&H[0-9A-Fa-f]+&)?(?![a-zA-Z])'
+    r'|(?:x?bord|ybord|x?shad|yshad|blur|be)[-+]?\d+(?:\.\d+)?)'
+)
 
 
 def canonical(name):
@@ -260,7 +272,30 @@ class Document:
                 'warnings': warnings}
 
 
-def compare(before, after, allowed_fields=None):
+def _normalize_style_tag(tag):
+    """Canonicalize hex suffixes to uppercase while preserving exact numeric tricks like \\shad0.001."""
+    if '&' in tag:
+        prefix, rest = tag.split('&', 1)
+        return prefix + '&' + rest.upper()
+    return tag
+
+
+def extract_style_fingerprint(doc):
+    """Return sorted unique styling trick override tags across Dialogue events."""
+    tags = set()
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        text = ev.data().get('Text', '')
+        for blk in re.findall(r'\{([^}]*)\}', text):
+            if '\\' not in blk:
+                continue
+            for m in STYLE_FINGERPRINT_TAG_RE.finditer(blk):
+                tags.add(_normalize_style_tag(m.group(0)))
+    return tags
+
+
+def compare(before, after, allowed_fields=None, style_fingerprint=False):
     allowed = {canonical(f) for f in allowed_fields} if allowed_fields is not None else None
     structural, changes, violations = [], [], []
     if before.encoding != after.encoding or before.bom != after.bom:
@@ -280,10 +315,20 @@ def compare(before, after, allowed_fields=None):
         changes.append({'line': number, 'kind': ea.kind, 'fields': changed})
         if allowed is not None:
             violations.extend({'line': number, 'field': f} for f in changed if f not in allowed)
-    return {'before_sha256': before.sha256, 'after_sha256': after.sha256,
-            'identical_bytes': before.raw == after.raw, 'event_changes': changes,
-            'structural_changes': structural, 'unauthorized_field_changes': violations,
-            'scope_pass': None if allowed is None else not structural and not violations}
+    result = {'before_sha256': before.sha256, 'after_sha256': after.sha256,
+              'identical_bytes': before.raw == after.raw, 'event_changes': changes,
+              'structural_changes': structural, 'unauthorized_field_changes': violations,
+              'scope_pass': None if allowed is None else not structural and not violations}
+    if style_fingerprint:
+        before_tags = extract_style_fingerprint(before)
+        after_tags = extract_style_fingerprint(after)
+        result['style_fingerprint_diff'] = {
+            'before_tags': sorted(before_tags),
+            'after_tags': sorted(after_tags),
+            'dropped_tags': sorted(before_tags - after_tags),
+            'added_tags': sorted(after_tags - before_tags),
+        }
+    return result
 
 
 def patch(source, plan_path, output, encoding=None, force=False):
@@ -349,7 +394,34 @@ def patch(source, plan_path, output, encoding=None, force=False):
 # NEW CAPABILITY 1: Structured Override Tag AST & Linter (lint-tags)
 # ---------------------------------------------------------------------------
 
-def lint_event_text(text):
+def _flush_drawing_origin_check(issues, p_mode, active_runs, has_an5_or_rot):
+    if p_mode <= 0 or not has_an5_or_rot or not active_runs:
+        return
+    combined = ' '.join(active_runs).strip()
+    if not combined:
+        return
+    nums = [float(t) for t in DRAWING_COORD_RE.findall(combined)]
+    if len(nums) < 2:
+        return
+    xs = nums[0::2]
+    ys = nums[1::2]
+    n = min(len(xs), len(ys))
+    xmin = min(xs[:n])
+    ymin = min(ys[:n])
+    if abs(xmin) > 1e-9 or abs(ymin) > 1e-9:
+        issues.append({
+            'issue': 'an5_nonzero_origin',
+            'severity': 'warning',
+            'p_mode': p_mode,
+            'bbox_origin': [round(xmin, 4), round(ymin, 4)],
+            'detail': (
+                f'Drawing bbox origin ({xmin:g}, {ymin:g}) != (0, 0) with '
+                f'\\an5 or \\frx/\\fry/\\frz; libass shifts \\an5 by non-zero origin'
+            )
+        })
+
+
+def lint_event_text(text, duration_ms=None):
     """Inspect a single ASS event Text string for brace/tag syntax issues and extract visible runs."""
     issues = []
     depth = 0
@@ -357,6 +429,7 @@ def lint_event_text(text):
     buf = []
     blocks = []
     visible_runs = []
+    segments = []
 
     for idx, ch in enumerate(text):
         if ch == '{':
@@ -364,7 +437,9 @@ def lint_event_text(text):
                 issues.append({'issue': 'nested_open_brace', 'offset': idx})
             else:
                 if buf:
-                    visible_runs.append(''.join(buf))
+                    run = ''.join(buf)
+                    visible_runs.append(run)
+                    segments.append(('text', run))
                     buf = []
                 in_brace = True
             depth += 1
@@ -377,6 +452,7 @@ def lint_event_text(text):
                 if depth == 0:
                     block_content = ''.join(buf)
                     blocks.append(block_content)
+                    segments.append(('block', len(blocks) - 1, block_content))
                     buf = []
                     in_brace = False
         else:
@@ -385,10 +461,22 @@ def lint_event_text(text):
     if in_brace or depth > 0:
         issues.append({'issue': 'unclosed_brace_block', 'offset': len(text)})
     elif buf:
-        visible_runs.append(''.join(buf))
+        run = ''.join(buf)
+        visible_runs.append(run)
+        segments.append(('text', run))
 
     drawing_mode = 0
-    for b_idx, blk in enumerate(blocks):
+    has_an5 = False
+    has_rot = False
+    active_p_runs = []
+    fbf_tags = set()
+
+    for seg in segments:
+        if seg[0] == 'text':
+            if drawing_mode > 0:
+                active_p_runs.append(seg[1])
+            continue
+        _, b_idx, blk = seg
         if blk.endswith('\\'):
             issues.append({'issue': 'trailing_backslash_before_brace_close', 'block_index': b_idx, 'block': blk})
         if '\\' not in blk:
@@ -408,9 +496,40 @@ def lint_event_text(text):
             hits = re.findall(rf'\\{stag}(?![a-zA-Z])', stripped_no_t)
             if len(hits) > 1:
                 issues.append({'issue': 'duplicate_singleton_tag_in_block', 'tag': stag, 'count': len(hits), 'block_index': b_idx})
+        # Track FBF restart tags on single-frame cues
+        if duration_ms is not None and 0 <= duration_ms <= 50:
+            for ftag in re.findall(r'\\(t|fade?)\(', blk):
+                fbf_tags.add(f'\\{ftag}')
+        # Track \an5 and 3D rotation tags (\frx/\fry/\frz)
+        prev_has_an5_or_rot = has_an5 or has_rot
+        an_hits = re.findall(r'\\an(\d+)', blk)
+        if an_hits:
+            has_an5 = (an_hits[-1] == '5')
+        if re.search(r'\\fr[xyz](?![a-zA-Z])', blk):
+            has_rot = True
         # Check drawing mode changes
-        for p_hit in re.findall(r'\\p(\d+)', blk):
-            drawing_mode = int(p_hit)
+        p_hits = re.findall(r'\\p(\d+)', blk)
+        if p_hits:
+            new_mode = int(p_hits[-1])
+            if new_mode != drawing_mode:
+                _flush_drawing_origin_check(issues, drawing_mode, active_p_runs, prev_has_an5_or_rot)
+                active_p_runs = []
+                drawing_mode = new_mode
+
+    _flush_drawing_origin_check(issues, drawing_mode, active_p_runs, has_an5 or has_rot)
+
+    if fbf_tags:
+        sorted_tags = sorted(fbf_tags)
+        issues.append({
+            'issue': 'fbf_restart_tag',
+            'severity': 'warning',
+            'duration_ms': duration_ms,
+            'tags': sorted_tags,
+            'detail': (
+                f'Dynamic tag(s) {", ".join(sorted_tags)} on FBF cue '
+                f'(duration {duration_ms}ms <= 50ms) will restart every frame'
+            )
+        })
 
     joined_visible = ''.join(visible_runs)
     clean_visible = re.sub(r'\\[Nn]', '\n', joined_visible)
@@ -429,21 +548,111 @@ def lint_event_text(text):
     }
 
 
-def lint_document_tags(doc):
-    findings = []
+def _extract_move_segment(ev, row):
+    """Extract (start_ms, end_ms, speed_px_per_s) from an event containing \\move(...), or None."""
+    try:
+        start_ms = timestamp_ms(row['Start'])
+        end_ms = timestamp_ms(row['End'])
+    except (ValueError, KeyError):
+        return None
+    if end_ms <= start_ms:
+        return None
+    text = row.get('Text', '')
+    for blk in re.findall(r'\{([^}]*)\}', text):
+        if '\\move(' not in blk:
+            continue
+        m = MOVE_TAG_RE.search(blk)
+        if not m:
+            continue
+        x1, y1, x2, y2 = (float(m.group(i)) for i in range(1, 5))
+        t1_s, t2_s = m.group(5), m.group(6)
+        if t1_s is not None and t2_s is not None:
+            dt_ms = float(t2_s) - float(t1_s)
+        else:
+            dt_ms = float(end_ms - start_ms)
+        if dt_ms <= 0:
+            return None
+        dist = math.hypot(x2 - x1, y2 - y1)
+        return {
+            'line': ev.line,
+            'style': row.get('Style', ''),
+            'actor': row.get('Name', '').strip(),
+            'layer': row.get('Layer', '0').strip(),
+            'start_ms': start_ms,
+            'end_ms': end_ms,
+            'speed_px_s': (dist / dt_ms) * 1000.0,
+        }
+    return None
+
+
+def lint_document_tags(doc, max_vel_ratio=2.0):
+    if not math.isfinite(max_vel_ratio) or max_vel_ratio <= 0:
+        raise ValueError('max_vel_ratio must be finite and positive')
+    findings_by_line = {}
     total_blocks = 0
+    move_groups = defaultdict(list)
+
     for ev in doc.events.values():
         if ev.kind != 'Dialogue':
             continue
         row = ev.data()
-        res = lint_event_text(row.get('Text', ''))
+        dur_ms = None
+        try:
+            dur_ms = timestamp_ms(row['End']) - timestamp_ms(row['Start'])
+        except (ValueError, KeyError):
+            dur_ms = None
+        res = lint_event_text(row.get('Text', ''), duration_ms=dur_ms)
         total_blocks += res['override_block_count']
         if res['issues']:
-            findings.append({
+            findings_by_line[ev.line] = {
                 'line': ev.line,
                 'style': row.get('Style', ''),
-                'issues': res['issues']
-            })
+                'issues': list(res['issues'])
+            }
+        seg = _extract_move_segment(ev, row)
+        if seg is not None:
+            move_groups[(seg['actor'], seg['style'].strip(), seg['layer'])].append(seg)
+
+    # Advisory velocity-ratio check across contiguous Actor \move chains
+    for segs in move_groups.values():
+        if len(segs) < 2:
+            continue
+        segs.sort(key=lambda s: (s['start_ms'], s['end_ms'], s['line']))
+        for prev, cur in zip(segs, segs[1:]):
+            gap_ms = cur['start_ms'] - prev['end_ms']
+            if not (0 <= gap_ms <= 20):
+                continue
+            v_prev = prev['speed_px_s']
+            v_cur = cur['speed_px_s']
+            if v_prev <= 1e-6 or v_cur <= 1e-6:
+                continue
+            ratio = v_cur / v_prev
+            sym_ratio = max(ratio, 1.0 / ratio)
+            if sym_ratio > max_vel_ratio:
+                entry = findings_by_line.setdefault(cur['line'], {
+                    'line': cur['line'],
+                    'style': cur['style'],
+                    'issues': []
+                })
+                entry['issues'].append({
+                    'issue': 'move_velocity_jump',
+                    'severity': 'warning',
+                    'advisory': True,
+                    'actor': cur['actor'],
+                    'prev_line': prev['line'],
+                    'velocity_ratio': round(ratio, 4),
+                    'symmetric_ratio': round(sym_ratio, 4),
+                    'threshold': max_vel_ratio,
+                    'prev_speed_px_s': round(v_prev, 3),
+                    'speed_px_s': round(v_cur, 3),
+                    'detail': (
+                        f'Advisory: \\move speed jump from line {prev["line"]} '
+                        f'({v_prev:.1f} -> {v_cur:.1f} px/s, ratio {ratio:.2f}x) '
+                        f'exceeds {max_vel_ratio:g}x; ignore if intentional piecewise easing'
+                    )
+                })
+
+    findings = [findings_by_line[k] for k in sorted(findings_by_line)]
     return {
         'schema': 'ass-studio.tag-lint.v1',
         'sha256': doc.sha256,
@@ -863,9 +1072,11 @@ def main(argv=None):
     edit.add_argument('--output', required=True); edit.add_argument('--encoding'); edit.add_argument('--force', action='store_true')
     diff = sub.add_parser('compare'); diff.add_argument('before'); diff.add_argument('after')
     diff.add_argument('--allowed-fields', nargs='+'); diff.add_argument('--encoding')
+    diff.add_argument('--style-fingerprint', action='store_true', help='Compare unique styling trick tags and flag dropped user-intent tags')
 
     lint_p = sub.add_parser('lint-tags', help='Audit ASS override tag syntax, unclosed braces, trailing \\}, and duplicate block tags')
     lint_p.add_argument('ass'); lint_p.add_argument('--encoding')
+    lint_p.add_argument('--max-vel-ratio', type=float, default=2.0, help='Advisory velocity-ratio threshold for contiguous Actor \\move chains (default: 2.0)')
     lint_p.add_argument('--strict', action='store_true', help='Return non-zero exit code if any tag lint issue is found')
 
     tqc_p = sub.add_parser('timing-qc', help='Audit dialogue CPS, flash cues, micro-gaps, and scene-cut bleeds with 1:N cluster immunity')
@@ -902,9 +1113,17 @@ def main(argv=None):
         elif args.command == 'patch':
             result = patch(args.ass, args.plan, args.output, args.encoding, args.force)
         elif args.command == 'compare':
-            result = compare(Document.read(args.before, args.encoding), Document.read(args.after, args.encoding), args.allowed_fields)
+            result = compare(
+                Document.read(args.before, args.encoding),
+                Document.read(args.after, args.encoding),
+                args.allowed_fields,
+                style_fingerprint=args.style_fingerprint,
+            )
         elif args.command == 'lint-tags':
-            result = lint_document_tags(Document.read(args.ass, args.encoding))
+            result = lint_document_tags(
+                Document.read(args.ass, args.encoding),
+                max_vel_ratio=args.max_vel_ratio,
+            )
         elif args.command == 'timing-qc':
             cuts = list(args.cuts_ms or [])
             if getattr(args, 'bleed_scene_cuts', None):
