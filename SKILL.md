@@ -32,6 +32,17 @@ Tra danh mục lệnh CLI đầy đủ tại [cli-reference.md](references/core/
 
 *(Case cũ/nguồn lịch sử nằm tại `references/archive/`; bộ benchmark tại `references/evals/` — chỉ mở khi được yêu cầu.)*
 
+### Cheat-sheet 1-liner (đúng cờ CLI)
+
+```bash
+python3 scripts/libass_render.py ep.ass --font-dir Fonts/ --size 1920x1080 --times-ms 1000 1042 --png-dir rgba/ --force --fail-on-font-fallback --compact
+python3 scripts/motion_track.py --frames-dir frames/ --roi x,y,w,h --mode hybrid --model euclidean --color-track --out track.json --compact
+python3 scripts/shape_ops.py offset --drawing "m ..." --delta -0.5 --join round
+python3 scripts/ass_optimize.py --input fbf.ass --output opt.ass --max-px-err 0.25 --verify-rgba --compact
+```
+
+*(Lưu ý: `libass_render.py`/`studio_pipeline.py` nhận `.ass` theo vị trí, không có `--ass`/`--fonts-dir`; dùng `--force` & `--compact`.)*
+
 ## 3. Khung Vận Hành Cốt Lõi
 
 - **FX / Motion (4-Role Loop + Hierarchical Coordinate Descent)**: **Decomposer** (cadence `1s/2s/3s`, tách surface vs local motion, `probe`/`fit-curve`) → **Motion Architect** (`scene.json` v2 đồng hồ kép) → **Executor** (`compile`, `quad-to-ass3d` $d=312.5$, `depctrl_craft`, `shape_ops`, `studio_pipeline.py visual-qa`) → **Perceptual Critic** (chấm 5 trục `spatial_alignment`, `temporal_easing`, `mask_occlusion`, `photometric_blend`, `vietnamese_typography` ở rộng + native 1:1). Khóa theo tầng *Temporal → Surface → Glyph/Mask → Easing → Photometric*; cấm lấy tầng dưới (`\blur`/viền) che lỗi tầng trên; ghi giả thuyết bác bỏ vào `falsified_hypotheses`.
@@ -48,6 +59,7 @@ Tra danh mục lệnh CLI đầy đủ tại [cli-reference.md](references/core/
 - `\t(\c)` 8-bit đục giữa · OKLCH cầu vồng khi `C<0.02` · FFmpeg 7.1+ `-colorspace` / `tv` vs `pc` → [color-palette-validation.md](references/qc-delivery/color-palette-validation.md).
 - VFR / SAR / rotation / HDR PQ-HLG (`--tonemap auto`) → [video-evidence.md](references/typeset-motion/video-evidence.md).
 - `\fay` trên tiếng Việt có dấu lệch ở `libass < 0.17.5` → chạy `lint-tags` hoặc bake vector.
+- File test/render supersampling tạm thiếu `LayoutResX/Y` hoặc `ScaledBorderAndShadow` làm lệch mạnh tọa độ 3D (`\frx`/`\fry`/`\org`) → luôn copy nguyên `[Script Info]` từ file master.
 
 ## 5. Bàn Giao
 
