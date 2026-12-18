@@ -167,6 +167,20 @@ def stats(values):
             'p95_ms': round(percentile(values, .95), 3), 'max_ms': round(max(values), 3)}
 
 
+def summarize_samples(samples):
+    if not samples:
+        return {'cache_hit_ratio': 0.0, 'peak_bitmap_area_pixels': 0,
+                'median_cpu_ms': 0.0, 'p95_cpu_ms': 0.0}
+    cpu = stats([r['libass_cpu_ms'] for r in samples])
+    hits = sum(1 for r in samples if r.get('change_flag') == 0)
+    return {
+        'cache_hit_ratio': round(hits / len(samples), 4),
+        'peak_bitmap_area_pixels': max(r['bitmap_area_pixels'] for r in samples),
+        'median_cpu_ms': cpu['median_ms'],
+        'p95_cpu_ms': cpu['p95_ms'],
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('ass'); p.add_argument('--font-dir', action='append', default=[])
@@ -176,6 +190,7 @@ def main():
     p.add_argument('--times-ms', type=int, nargs='+', required=True)
     p.add_argument('--cache-mb', type=int); p.add_argument('--fresh', action='store_true')
     p.add_argument('--png-dir'); p.add_argument('--report'); p.add_argument('--force', action='store_true')
+    p.add_argument('--summary-stats', action='store_true', help='Append aggregate summary_stats to JSON report')
     args = p.parse_args(); renderer = None
     try:
         if not math.isfinite(args.pixel_aspect) or args.pixel_aspect < 0:
@@ -219,6 +234,8 @@ def main():
                   'max_bitmap_area_pixels': max(r['bitmap_area_pixels'] for r in samples),
                   'samples': samples,
                   'method': 'CPU ass_render_frame only; excludes setup, PNG/compositor, decoder/player/display. Fresh renderer keeps library/fonts/track; not a full-process cold start.'}
+        if args.summary_stats:
+            report['summary_stats'] = summarize_samples(samples)
         if args.report:
             dest = Path(args.report); dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')

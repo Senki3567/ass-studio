@@ -1,0 +1,1029 @@
+#!/usr/bin/env python3
+"""Guarded Dual-Clock FBF near-lossless cache optimizer for ASS subtitles.
+
+Merges contiguous frame-by-frame (FBF) Dialogue events whose visual content is
+identical byte-for-byte outside \\pos/\\clip translation within --max-px-err,
+enforcing 5 mandatory safety guards. This optimization is strictly NEAR-LOSSLESS
+(not mathematically lossless) whenever --max-px-err > 0.
+"""
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from ass_tools import Document, timestamp_ms
+
+_NUM = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
+BLOCK_RE = re.compile(r'\{([^}]*)\}')
+FORBIDDEN_TAG_RE = re.compile(r'\\(?:t|move|fad|fade)\s*\(|\\(?:k[fo]?|K|kt)\s*-?\d')
+POS_RE = re.compile(rf'\\pos\(\s*({_NUM})\s*,\s*({_NUM})\s*\)')
+CLIP_RE = re.compile(r'\\(i?clip)\(([^)]*)\)')
+ORG_RE = re.compile(rf'\\org\(\s*({_NUM})\s*,\s*({_NUM})\s*\)')
+DRAW_TOK_RE = re.compile(rf'[mnlbspc]|{_NUM}')
+GRAIN_NAME_RE = re.compile(r'grain', re.IGNORECASE)
+
+TAG_NUM_PATTERNS = {
+    'frz': re.compile(rf'\\frz?(?![xy])({_NUM})'),
+    'frx': re.compile(rf'\\frx({_NUM})'),
+    'fry': re.compile(rf'\\fry({_NUM})'),
+    'fscx': re.compile(rf'\\fscx({_NUM})'),
+    'fscy': re.compile(rf'\\fscy({_NUM})'),
+    'fax': re.compile(rf'\\fax({_NUM})'),
+    'fay': re.compile(rf'\\fay({_NUM})'),
+    'fs': re.compile(rf'\\fs(?![cp])({_NUM})'),
+    'blur': re.compile(rf'\\blur({_NUM})'),
+    'an': re.compile(r'\\an([1-9])(?![0-9])'),
+    'p': re.compile(r'\\p(\d+)(?![a-zA-Z])'),
+}
+FN_RE = re.compile(r'\\fn([^\\}]*)')
+
+TRANSFORM_STRIP_RE = re.compile(
+    rf'\\(?:frz?(?![xy])|frx|fry|fscx|fscy|fax|fay){_NUM}|\\org\(\s*{_NUM}\s*,\s*{_NUM}\s*\)'
+)
+
+SHARP_BLUR_MIN = 1.5
+GUARDED_MAX_THRESH_PX = 0.10
+MONOTONIC_MIN_FRAMES = 4
+MONOTONIC_COS_MIN = 0.80
+
+
+def _fmt_num(val, decimals=3):
+    s = f'{float(val):.{decimals}f}'.rstrip('0').rstrip('.')
+    return '0' if s in ('', '-0') else s
+
+
+def _parse_drawing_bbox(drawing_str, scale_exp):
+    tokens = DRAW_TOK_RE.findall(drawing_str)
+    nums = [float(t) for t in tokens if t not in 'mnlbspc']
+    if len(nums) < 2 or len(nums) % 2 != 0:
+        return None
+    xs = nums[0::2]
+    ys = nums[1::2]
+    scale = float(2 ** (scale_exp - 1))
+    return (min(xs) / scale, min(ys) / scale, max(xs) / scale, max(ys) / scale)
+
+
+def _parse_clip(kind, body):
+    parts = body.split(',')
+    if len(parts) == 4:
+        try:
+            vals = [float(p.strip()) for p in parts]
+        except ValueError:
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        x1, y1, x2, y2 = vals
+        return {
+            'mode': 'rect',
+            'kind': kind,
+            'scale': 1,
+            'vals': (x1, y1, x2, y2),
+            'anchor': (x1, y1),
+            'rel_shape': ('rect', kind, round(x2 - x1, 4), round(y2 - y1, 4)),
+        }
+    if len(parts) in (1, 2):
+        if len(parts) == 2:
+            s_str = parts[0].strip()
+            if not s_str.isdigit() or int(s_str) < 1:
+                return None
+            scale = int(s_str)
+            draw_body = parts[1]
+            has_explicit_scale = True
+        else:
+            scale = 1
+            draw_body = parts[0]
+            has_explicit_scale = False
+        tokens = DRAW_TOK_RE.findall(draw_body)
+        if not tokens:
+            return None
+        # Verify no stray unexpected characters (outside tokens and whitespace).
+        leftover = DRAW_TOK_RE.sub('', draw_body).strip()
+        if leftover:
+            return None
+        cmds = []
+        coords = []
+        num_buf = []
+        has_float = False
+        for tok in tokens:
+            if tok in 'mnlbspc':
+                if num_buf:
+                    return None
+                cmds.append(tok)
+            else:
+                if '.' in tok or 'e' in tok or 'E' in tok:
+                    has_float = True
+                val = float(tok)
+                if not math.isfinite(val):
+                    return None
+                num_buf.append(val)
+                if len(num_buf) == 2:
+                    coords.append((num_buf[0], num_buf[1]))
+                    cmds.append('P')
+                    num_buf.clear()
+        if num_buf or not coords:
+            return None
+        s_factor = float(2 ** (scale - 1))
+        x0, y0 = coords[0]
+        rel = tuple((round(x - x0, 4), round(y - y0, 4)) for x, y in coords)
+        return {
+            'mode': 'vec',
+            'kind': kind,
+            'scale': scale,
+            'has_explicit_scale': has_explicit_scale,
+            'cmds': tuple(cmds),
+            'coords': tuple(coords),
+            'has_float': has_float,
+            'anchor': (x0 / s_factor, y0 / s_factor),
+            'rel_shape': ('vec', kind, scale, tuple(cmds), rel),
+        }
+    return None
+
+
+def _render_translated_clip(clip_info, dx_px, dy_px):
+    if clip_info['mode'] == 'rect':
+        x1, y1, x2, y2 = clip_info['vals']
+        return (
+            f"\\{clip_info['kind']}("
+            f"{_fmt_num(x1 + dx_px)},{_fmt_num(y1 + dy_px)},"
+            f"{_fmt_num(x2 + dx_px)},{_fmt_num(y2 + dy_px)})"
+        )
+    s_factor = float(2 ** (clip_info['scale'] - 1))
+    dx_r = dx_px * s_factor
+    dy_r = dy_px * s_factor
+    use_float = clip_info['has_float']
+    out_toks = []
+    ci = 0
+    coords = clip_info['coords']
+    for item in clip_info['cmds']:
+        if item == 'P':
+            nx = coords[ci][0] + dx_r
+            ny = coords[ci][1] + dy_r
+            ci += 1
+            if use_float:
+                out_toks.append(_fmt_num(nx))
+                out_toks.append(_fmt_num(ny))
+            else:
+                out_toks.append(str(int(round(nx))))
+                out_toks.append(str(int(round(ny))))
+        else:
+            out_toks.append(item)
+    draw_str = ' '.join(out_toks)
+    if clip_info['has_explicit_scale'] or clip_info['scale'] != 1:
+        return f"\\{clip_info['kind']}({clip_info['scale']},{draw_str})"
+    return f"\\{clip_info['kind']}({draw_str})"
+
+
+@dataclass
+class ParsedEvent:
+    line: int
+    ev: object
+    layer: int
+    start_ms: int
+    end_ms: int
+    start_str: str
+    end_str: str
+    style: str
+    actor: str
+    margin_l: str
+    margin_r: str
+    margin_v: str
+    effect: str
+    text: str
+    plain_text: str = ''
+    eligible: bool = True
+    ineligible_reason: str = ''
+    is_grain: bool = False
+    has_pos: bool = False
+    pos: tuple = (0.0, 0.0)
+    pos_span: tuple = None
+    has_clip: bool = False
+    clip_info: dict = None
+    clip_anchor: tuple = (0.0, 0.0)
+    clip_span: tuple = None
+    blur: float = 0.0
+    p_scale: int = 0
+    an: int = 2
+    fs: float = 40.0
+    frz: float = 0.0
+    frx: float = 0.0
+    fry: float = 0.0
+    fscx: float = 100.0
+    fscy: float = 100.0
+    fax: float = 0.0
+    fay: float = 0.0
+    org: tuple = None
+    has_transform: bool = False
+    local_bbox: tuple = (0.0, 0.0, 0.0, 0.0)
+    sig_key: tuple = field(default_factory=tuple)
+    transform_stripped_sig: tuple = field(default_factory=tuple)
+
+
+def _estimate_local_bbox(pe):
+    if pe.p_scale >= 1:
+        bb = _parse_drawing_bbox(pe.plain_text, pe.p_scale)
+        if bb is not None:
+            return bb
+    lines = re.split(r'\\[Nn]', pe.plain_text)
+    max_chars = max((len(ln) for ln in lines), default=0)
+    w = max(1.0, float(max_chars) * pe.fs * 0.6) if max_chars > 0 else 0.0
+    h = max(1.0, float(len(lines)) * pe.fs * 1.2) if max_chars > 0 else 0.0
+    return (0.0, 0.0, w, h)
+
+
+def transformed_corners(pe, override_pos=None):
+    """Return 4 screen-space bbox corners after ASS anchor, scale, shear, and frz."""
+    px, py = override_pos if override_pos is not None else pe.pos
+    xmin, ymin, xmax, ymax = pe.local_bbox
+    w = xmax - xmin
+    h = ymax - ymin
+    col = (pe.an - 1) % 3  # 0=left, 1=center, 2=right
+    row = (pe.an - 1) // 3  # 0=bottom, 1=mid, 2=top
+    ax = xmin + (0.0 if col == 0 else (0.5 * w if col == 1 else w))
+    ay = ymin + (h if row == 0 else (0.5 * h if row == 1 else 0.0))
+
+    sx = pe.fscx / 100.0
+    sy = pe.fscy / 100.0
+    ox, oy = pe.org if pe.org is not None else (px, py)
+    # ASS \frz is counter-clockwise in screen Y-down coordinates.
+    rad = -math.radians(pe.frz)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    corners = []
+    for cx, cy in ((xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)):
+        lx = (cx - ax) * sx
+        ly = (cy - ay) * sy
+        # Shear
+        shx = lx + pe.fax * ly
+        shy = pe.fay * lx + ly
+        # Translate relative to \pos, then rotate around \org.
+        wx = px + shx - ox
+        wy = py + shy - oy
+        rx = ox + cos_a * wx - sin_a * wy
+        ry = oy + sin_a * wx + cos_a * wy
+        corners.append((rx, ry))
+    return corners
+
+
+def max_corner_displacement(c_a, c_b):
+    return max(math.hypot(ax - bx, ay - by) for (ax, ay), (bx, by) in zip(c_a, c_b))
+
+
+def parse_dialogue_event(ev, styles, keep_actor_re, keep_layers):
+    row = ev.data()
+    text = row['Text']
+    layer = int(row.get('Layer', '0').strip() or '0')
+    start_str = row['Start'].strip()
+    end_str = row['End'].strip()
+    start_ms = timestamp_ms(start_str)
+    end_ms = timestamp_ms(end_str)
+    style = row.get('Style', '')
+    actor = row.get('Name', '')
+    margin_l = row.get('MarginL', '0')
+    margin_r = row.get('MarginR', '0')
+    margin_v = row.get('MarginV', '0')
+    effect = row.get('Effect', '')
+
+    pe = ParsedEvent(
+        line=ev.line, ev=ev, layer=layer, start_ms=start_ms, end_ms=end_ms,
+        start_str=start_str, end_str=end_str, style=style, actor=actor,
+        margin_l=margin_l, margin_r=margin_r, margin_v=margin_v, effect=effect,
+        text=text,
+    )
+
+    style_def = styles.get(style.strip(), {})
+    try:
+        pe.fs = float(style_def.get('Fontsize', 40.0) or 40.0)
+    except ValueError:
+        pe.fs = 40.0
+    try:
+        pe.an = int(style_def.get('Alignment', 2) or 2)
+    except ValueError:
+        pe.an = 2
+    try:
+        pe.fscx = float(style_def.get('ScaleX', 100.0) or 100.0)
+    except ValueError:
+        pe.fscx = 100.0
+    try:
+        pe.fscy = float(style_def.get('ScaleY', 100.0) or 100.0)
+    except ValueError:
+        pe.fscy = 100.0
+    try:
+        pe.frz = float(style_def.get('Angle', 0.0) or 0.0)
+    except ValueError:
+        pe.frz = 0.0
+    font_name = style_def.get('Fontname', '')
+
+    if keep_layers and layer in keep_layers:
+        pe.eligible = False
+        pe.ineligible_reason = 'keep_fbf_layer'
+    elif keep_actor_re is not None and keep_actor_re.search(actor):
+        pe.eligible = False
+        pe.ineligible_reason = 'keep_fbf_actor'
+    elif end_ms <= start_ms:
+        pe.eligible = False
+        pe.ineligible_reason = 'zero_or_negative_duration'
+
+    if text.count('{') != text.count('}'):
+        pe.eligible = False
+        pe.ineligible_reason = pe.ineligible_reason or 'unbalanced_braces'
+        return pe
+
+    # Walk override blocks to extract tags and check nested braces.
+    pos_matches = []
+    clip_matches = []
+    plain_parts = []
+    last_end = 0
+    for m in BLOCK_RE.finditer(text):
+        if '{' in m.group(1):
+            pe.eligible = False
+            pe.ineligible_reason = pe.ineligible_reason or 'nested_braces'
+            return pe
+        plain_parts.append(text[last_end:m.start()])
+        last_end = m.end()
+        blk = m.group(1)
+        blk_offset = m.start(1)
+        if pe.eligible and FORBIDDEN_TAG_RE.search(blk):
+            pe.eligible = False
+            pe.ineligible_reason = 'animated_tag'
+        for pm in POS_RE.finditer(blk):
+            pos_matches.append((blk_offset + pm.start(), blk_offset + pm.end(), float(pm.group(1)), float(pm.group(2))))
+        for cm in CLIP_RE.finditer(blk):
+            clip_matches.append((blk_offset + cm.start(), blk_offset + cm.end(), cm.group(1), cm.group(2)))
+        for fn_m in FN_RE.finditer(blk):
+            if fn_m.group(1).strip():
+                font_name = fn_m.group(1).strip()
+        for key, pat in TAG_NUM_PATTERNS.items():
+            for tm in pat.finditer(blk):
+                try:
+                    val = float(tm.group(1))
+                except ValueError:
+                    continue
+                if key in ('an', 'p'):
+                    setattr(pe, key, int(val))
+                else:
+                    setattr(pe, key, val)
+                if key in ('frz', 'frx', 'fry', 'fscx', 'fscy', 'fax', 'fay'):
+                    pe.has_transform = True
+        for om in ORG_RE.finditer(blk):
+            pe.org = (float(om.group(1)), float(om.group(2)))
+            pe.has_transform = True
+
+    plain_parts.append(text[last_end:])
+    pe.plain_text = ''.join(plain_parts)
+    if GRAIN_NAME_RE.search(f'{actor} {style} {effect} {font_name}'):
+        pe.is_grain = True
+
+    if len(pos_matches) > 1:
+        pe.eligible = False
+        pe.ineligible_reason = pe.ineligible_reason or 'multiple_pos_tags'
+        return pe
+    if len(clip_matches) > 1:
+        pe.eligible = False
+        pe.ineligible_reason = pe.ineligible_reason or 'multiple_clip_tags'
+        return pe
+
+    replacements = []
+    if pos_matches:
+        s0, s1, px, py = pos_matches[0]
+        if not (math.isfinite(px) and math.isfinite(py)):
+            pe.eligible = False
+            pe.ineligible_reason = pe.ineligible_reason or 'nonfinite_pos'
+            return pe
+        pe.has_pos = True
+        pe.pos = (px, py)
+        pe.pos_span = (s0, s1)
+        replacements.append((s0, s1, '\x00POS\x00'))
+
+    if clip_matches:
+        s0, s1, kind, body = clip_matches[0]
+        cinfo = _parse_clip(kind, body)
+        if cinfo is None:
+            pe.eligible = False
+            pe.ineligible_reason = pe.ineligible_reason or 'unparseable_clip'
+            return pe
+        pe.has_clip = True
+        pe.clip_info = cinfo
+        pe.clip_anchor = cinfo['anchor']
+        pe.clip_span = (s0, s1)
+        replacements.append((s0, s1, f"\x00CLIP:{repr(cinfo['rel_shape'])}\x00"))
+
+    canon = text
+    for s0, s1, tok in sorted(replacements, key=lambda r: r[0], reverse=True):
+        canon = canon[:s0] + tok + canon[s1:]
+
+    base_meta = (layer, style, actor, margin_l, margin_r, margin_v, effect)
+    pe.sig_key = base_meta + (canon,)
+    pe.transform_stripped_sig = base_meta + (TRANSFORM_STRIP_RE.sub('\x00XFORM\x00', canon),)
+    pe.local_bbox = _estimate_local_bbox(pe)
+    if (abs(pe.frz) > 1e-6 or abs(pe.fscx - 100.0) > 1e-6 or abs(pe.fscy - 100.0) > 1e-6
+            or abs(pe.fax) > 1e-6 or abs(pe.fay) > 1e-6 or pe.org is not None):
+        pe.has_transform = True
+    return pe
+
+
+def _rewrite_event_text(pe, new_pos=None, clip_delta=None):
+    reps = []
+    if new_pos is not None and pe.has_pos:
+        s0, s1 = pe.pos_span
+        reps.append((s0, s1, f'\\pos({_fmt_num(new_pos[0])},{_fmt_num(new_pos[1])})'))
+    if clip_delta is not None and pe.has_clip:
+        s0, s1 = pe.clip_span
+        reps.append((s0, s1, _render_translated_clip(pe.clip_info, clip_delta[0], clip_delta[1])))
+    if not reps:
+        return pe.text
+    out = pe.text
+    for s0, s1, tok in sorted(reps, key=lambda r: r[0], reverse=True):
+        out = out[:s0] + tok + out[s1:]
+    return out
+
+
+def _detect_monotonic_pan(points):
+    """Return boolean list marking frames participating in >=4-frame monotonic motion."""
+    n = len(points)
+    flags = [False] * n
+    if n < MONOTONIC_MIN_FRAMES:
+        return flags
+    vels = [(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]) for i in range(n - 1)]
+    norms = [math.hypot(vx, vy) for vx, vy in vels]
+    win_steps = MONOTONIC_MIN_FRAMES - 1
+    for i in range(n - MONOTONIC_MIN_FRAMES + 1):
+        ok = True
+        for k in range(i, i + win_steps):
+            if norms[k] <= 1e-4:
+                ok = False
+                break
+        if not ok:
+            continue
+        for k in range(i, i + win_steps - 1):
+            cos_sim = (vels[k][0] * vels[k + 1][0] + vels[k][1] * vels[k + 1][1]) / (norms[k] * norms[k + 1])
+            if cos_sim < MONOTONIC_COS_MIN:
+                ok = False
+                break
+        if ok:
+            for k in range(i, i + MONOTONIC_MIN_FRAMES):
+                flags[k] = True
+    return flags
+
+
+def _apply_paired_clip_sync(parsed_events, merged_lines, held_groups, text_overrides, refusals):
+    """Guard 4: Snap unmerged events' \\clip to held mask group's (mx, my) when in lockstep."""
+    if not held_groups:
+        return 0
+    # Index unmerged clip-bearing events by track key -> {(start_ms, end_ms): [ParsedEvent]}.
+    tracks = defaultdict(lambda: defaultdict(list))
+    for pe in parsed_events:
+        if pe.line in merged_lines or not pe.has_clip:
+            continue
+        tkey = (pe.layer, pe.style, pe.actor, pe.effect, pe.clip_info['rel_shape'])
+        tracks[tkey][(pe.start_ms, pe.end_ms)].append(pe)
+
+    # Map each unmerged event line -> (layer_dist, dx, dy)
+    chosen = {}
+    for g in held_groups:
+        members = g['members']
+        if len(members) < 2:
+            continue
+        has_nonzero_delta = any(math.hypot(m['dx'], m['dy']) > 1e-6 for m in members)
+        if not has_nonzero_delta:
+            continue
+        g_layer = g['layer']
+        for tkey, by_time in tracks.items():
+            matched = []
+            for m in members:
+                cands = by_time.get((m['start_ms'], m['end_ms']))
+                if not cands or len(cands) != 1:
+                    continue
+                matched.append((cands[0], m))
+            if len(matched) < 2:
+                continue
+            # Check constant offset relative to mask \pos (or mask \clip if present).
+            def _is_const_offset(ref_key):
+                offs = []
+                refs = []
+                for u, m in matched:
+                    if m[ref_key] is None:
+                        return False
+                    rx, ry = m[ref_key]
+                    refs.append((rx, ry))
+                    offs.append((u.clip_anchor[0] - rx, u.clip_anchor[1] - ry))
+                # Require the mask itself to vary across matched frames (avoids coincidental match).
+                if max(math.hypot(rx - refs[0][0], ry - refs[0][1]) for rx, ry in refs) <= 1e-4:
+                    return False
+                mx = sum(o[0] for o in offs) / len(offs)
+                my = sum(o[1] for o in offs) / len(offs)
+                return all(math.hypot(o[0] - mx, o[1] - my) <= 0.05 for o in offs)
+
+            matched_ref = None
+            if _is_const_offset('orig_pos'):
+                matched_ref = 'pos'
+            elif _is_const_offset('orig_clip'):
+                matched_ref = 'clip'
+            if matched_ref is not None:
+                ldist = abs(tkey[0] - g_layer)
+                track_has_float = any(u.clip_info.get('has_float', False) for u, _ in matched)
+                dkx = 'dx_pos' if matched_ref == 'pos' else 'dx_clip'
+                dky = 'dy_pos' if matched_ref == 'pos' else 'dy_clip'
+                for u, m in matched:
+                    prev = chosen.get(u.line)
+                    if prev is None or ldist < prev[0]:
+                        chosen[u.line] = (ldist, u, m[dkx], m[dky], track_has_float)
+
+    synced = 0
+    for line, (_, u, dx, dy, force_float) in chosen.items():
+        if math.hypot(dx, dy) <= 1e-6:
+            continue
+        if force_float and u.clip_info.get('mode') == 'vec' and not u.clip_info.get('has_float'):
+            cinfo = dict(u.clip_info, has_float=True)
+            s0, s1 = u.clip_span
+            new_text = u.text[:s0] + _render_translated_clip(cinfo, dx, dy) + u.text[s1:]
+        else:
+            new_text = _rewrite_event_text(u, clip_delta=(dx, dy))
+        if new_text != u.text:
+            text_overrides[line] = new_text
+            synced += 1
+    return synced
+
+
+def optimize_document(
+    doc,
+    max_px_err=0.25,
+    keep_fbf_actor=None,
+    keep_fbf_layer=None,
+    max_gap_ms=0,
+):
+    """Run guarded Dual-Clock FBF near-lossless optimization on an ass_tools.Document.
+
+    Returns (new_bytes, report_dict, modified_samples).
+    """
+    if not math.isfinite(max_px_err) or max_px_err < 0:
+        raise ValueError('max_px_err must be finite and nonnegative')
+    if max_gap_ms < 0:
+        raise ValueError('max_gap_ms must be nonnegative')
+
+    keep_actor_re = re.compile(keep_fbf_actor) if keep_fbf_actor else None
+    keep_layers = set(keep_fbf_layer) if keep_fbf_layer else set()
+
+    parsed = []
+    refused = Counter()
+    for line_no in sorted(doc.events):
+        ev = doc.events[line_no]
+        if ev.kind != 'Dialogue':
+            continue
+        pe = parse_dialogue_event(ev, doc.styles, keep_actor_re, keep_layers)
+        parsed.append(pe)
+        if not pe.eligible:
+            refused[pe.ineligible_reason] += 1
+
+    # Classify Guard 1 / Guard 3 refusals across adjacent contiguous same-track events.
+    by_track = defaultdict(list)
+    for pe in parsed:
+        if pe.eligible:
+            by_track[(pe.layer, pe.style, pe.actor, pe.effect)].append(pe)
+    for track_events in by_track.values():
+        track_events.sort(key=lambda e: (e.start_ms, e.end_ms, e.line))
+        for a, b in zip(track_events, track_events[1:]):
+            gap = b.start_ms - a.end_ms
+            if gap < 0 or gap > max_gap_ms:
+                continue
+            if a.sig_key != b.sig_key:
+                if a.transform_stripped_sig == b.transform_stripped_sig:
+                    cd = max_corner_displacement(transformed_corners(a), transformed_corners(b))
+                    if cd > max_px_err:
+                        refused['corner_displacement'] += 1
+                    else:
+                        refused['non_positional_equality'] += 1
+                elif a.plain_text != b.plain_text:
+                    refused['changing_text_or_shape'] += 1
+                else:
+                    refused['non_positional_equality'] += 1
+
+    # Group eligible events by exact canonical signature key.
+    by_sig = defaultdict(list)
+    for pe in parsed:
+        if pe.eligible:
+            by_sig[pe.sig_key].append(pe)
+
+    merged_groups = []
+    merged_lines = set()
+    held_groups = []
+    modified_samples = []  # (err_px, midpoint_ms)
+    pos_errors = []
+    step_jumps = []
+    lines_removed = 0
+    groups_created = 0
+
+    for sig_events in by_sig.values():
+        sig_events.sort(key=lambda e: (e.start_ms, e.end_ms, e.line))
+        # Split into contiguous non-overlapping runs.
+        runs = []
+        cur_run = [sig_events[0]]
+        for pe in sig_events[1:]:
+            gap = pe.start_ms - cur_run[-1].end_ms
+            if 0 <= gap <= max_gap_ms:
+                cur_run.append(pe)
+            else:
+                runs.append(cur_run)
+                cur_run = [pe]
+        runs.append(cur_run)
+
+        for run in runs:
+            if len(run) < 2:
+                continue
+            mono_pos = _detect_monotonic_pan([e.pos for e in run]) if run[0].has_pos else [False] * len(run)
+            mono_clip = _detect_monotonic_pan([e.clip_anchor for e in run]) if run[0].has_clip else [False] * len(run)
+            mono = [a or b for a, b in zip(mono_pos, mono_clip)]
+
+            prev_group_pos = None
+            i = 0
+            while i < len(run):
+                group = [run[i]]
+                j = i + 1
+                while j < len(run):
+                    cand = run[j]
+                    trial = group + [cand]
+                    mpx = sum(e.pos[0] for e in trial) / len(trial)
+                    mpy = sum(e.pos[1] for e in trial) / len(trial)
+                    max_pos_d = max(math.hypot(e.pos[0] - mpx, e.pos[1] - mpy) for e in trial) if cand.has_pos else 0.0
+
+                    max_clip_d = 0.0
+                    mcx, mcy = 0.0, 0.0
+                    if cand.has_clip:
+                        mcx = sum(e.clip_anchor[0] for e in trial) / len(trial)
+                        mcy = sum(e.clip_anchor[1] for e in trial) / len(trial)
+                        max_clip_d = max(math.hypot(e.clip_anchor[0] - mcx, e.clip_anchor[1] - mcy) for e in trial)
+
+                    # Guard 2: auto-exclude jittering grain events (only allow exact 0px static merge).
+                    if cand.is_grain and (max_pos_d > 1e-6 or max_clip_d > 1e-6):
+                        refused['auto_exclude_grain'] += 1
+                        break
+
+                    # Guard 5: sharpness & smooth-pan judder guard.
+                    is_mono = any(mono[k] for k in range(i, j + 1))
+                    is_sharp = cand.blur < SHARP_BLUR_MIN
+                    if max_px_err > GUARDED_MAX_THRESH_PX and (is_sharp or is_mono):
+                        eff_thresh = 0.0
+                        if max_pos_d > 1e-6 or max_clip_d > 1e-6:
+                            if is_mono:
+                                refused['smooth_pan_judder'] += 1
+                            if is_sharp:
+                                refused['sharpness_blur'] += 1
+                            break
+                    else:
+                        eff_thresh = max_px_err
+
+                    if max_pos_d > eff_thresh + 1e-9 or max_clip_d > eff_thresh + 1e-9:
+                        break
+
+                    # Guard 3: corner displacement guard when transform tags are present.
+                    if cand.has_transform:
+                        max_cd = 0.0
+                        for e in trial:
+                            c_orig = transformed_corners(e)
+                            c_held = transformed_corners(e, override_pos=(mpx, mpy))
+                            max_cd = max(max_cd, max_corner_displacement(c_orig, c_held))
+                        if max_cd > eff_thresh + 1e-9:
+                            refused['corner_displacement'] += 1
+                            break
+
+                    group = trial
+                    j += 1
+
+                if len(group) > 1:
+                    mpx = sum(e.pos[0] for e in group) / len(group)
+                    mpy = sum(e.pos[1] for e in group) / len(group)
+                    has_clip = group[0].has_clip
+                    mcx = sum(e.clip_anchor[0] for e in group) / len(group) if has_clip else 0.0
+                    mcy = sum(e.clip_anchor[1] for e in group) / len(group) if has_clip else 0.0
+
+                    members_meta = []
+                    for e in group:
+                        merged_lines.add(e.line)
+                        dx_pos = mpx - e.pos[0] if e.has_pos else 0.0
+                        dy_pos = mpy - e.pos[1] if e.has_pos else 0.0
+                        dx_clip = mcx - e.clip_anchor[0] if has_clip else 0.0
+                        dy_clip = mcy - e.clip_anchor[1] if has_clip else 0.0
+                        dx = dx_pos if e.has_pos else dx_clip
+                        dy = dy_pos if e.has_pos else dy_clip
+                        err = max(math.hypot(dx_pos, dy_pos), math.hypot(dx_clip, dy_clip))
+                        pos_errors.append(err)
+                        modified_samples.append((err, (e.start_ms + e.end_ms) // 2))
+                        members_meta.append({
+                            'start_ms': e.start_ms,
+                            'end_ms': e.end_ms,
+                            'orig_pos': e.pos if e.has_pos else None,
+                            'orig_clip': e.clip_anchor if has_clip else None,
+                            'dx': dx,
+                            'dy': dy,
+                            'dx_pos': dx_pos,
+                            'dy_pos': dy_pos,
+                            'dx_clip': dx_clip,
+                            'dy_clip': dy_clip,
+                        })
+                    held_groups.append({'layer': group[0].layer, 'members': members_meta})
+                    merged_groups.append((group, (mpx, mpy), (mcx, mcy) if has_clip else None))
+                    lines_removed += len(group) - 1
+                    groups_created += 1
+                    if prev_group_pos is not None and group[0].has_pos:
+                        step_jumps.append(math.hypot(mpx - prev_group_pos[0], mpy - prev_group_pos[1]))
+                    prev_group_pos = (mpx, mpy) if group[0].has_pos else None
+                else:
+                    if prev_group_pos is not None and group[0].has_pos:
+                        step_jumps.append(math.hypot(group[0].pos[0] - prev_group_pos[0], group[0].pos[1] - prev_group_pos[1]))
+                    prev_group_pos = group[0].pos if group[0].has_pos else None
+                i = j
+
+    # Guard 4: paired-clip sync on unmerged clip-bearing events.
+    text_overrides = {}
+    paired_synced = _apply_paired_clip_sync(parsed, merged_lines, held_groups, text_overrides, refused)
+    if paired_synced:
+        by_line = {pe.line: pe for pe in parsed}
+        for ln in text_overrides:
+            pe = by_line[ln]
+            modified_samples.append((max_px_err, (pe.start_ms + pe.end_ms) // 2))
+
+    # Rebuild physical ASS lines while preserving all non-merged lines verbatim.
+    out_lines = list(doc.lines)
+    for group, mpos, mclip in merged_groups:
+        first, last = group[0], group[-1]
+        ev = first.ev
+        fidx = {name: k for k, name in enumerate(ev.fields)}
+        vals = list(ev.values)
+        vals[fidx['Start']] = first.start_str
+        vals[fidx['End']] = last.end_str
+        clip_delta = None
+        if mclip is not None:
+            clip_delta = (mclip[0] - first.clip_anchor[0], mclip[1] - first.clip_anchor[1])
+        vals[fidx['Text']] = _rewrite_event_text(
+            first, new_pos=mpos if first.has_pos else None, clip_delta=clip_delta
+        )
+        out_lines[first.line - 1] = ev.render(vals)
+        for drop in group[1:]:
+            out_lines[drop.line - 1] = None
+
+    by_line = {pe.line: pe for pe in parsed}
+    for ln, new_text in text_overrides.items():
+        pe = by_line[ln]
+        ev = pe.ev
+        fidx = {name: k for k, name in enumerate(ev.fields)}
+        vals = list(ev.values)
+        vals[fidx['Text']] = new_text
+        out_lines[ln - 1] = ev.render(vals)
+
+    final_lines = [ln for ln in out_lines if ln is not None]
+    new_bytes = doc.serialize(final_lines)
+
+    total_before = len(parsed)
+    total_after = total_before - lines_removed
+    pct_lines = round((100.0 * lines_removed / total_before), 2) if total_before else 0.0
+    bytes_before = len(doc.raw)
+    bytes_after = len(new_bytes)
+    pct_bytes = round((100.0 * (bytes_before - bytes_after) / bytes_before), 2) if bytes_before else 0.0
+
+    report = {
+        'schema': 'ass-studio.optimize.v1',
+        'mode': 'near-lossless',
+        'note': (
+            'Near-lossless Dual-Clock FBF temporal span compression. '
+            'NOT mathematically lossless when max_px_err > 0.'
+        ),
+        'max_px_err': float(max_px_err),
+        'max_gap_ms': int(max_gap_ms),
+        'guards': {
+            'sharp_blur_min': SHARP_BLUR_MIN,
+            'guarded_max_thresh_px': GUARDED_MAX_THRESH_PX,
+            'monotonic_min_frames': MONOTONIC_MIN_FRAMES,
+            'keep_fbf_actor': keep_fbf_actor,
+            'keep_fbf_layer': sorted(keep_layers),
+        },
+        'dialogues_before': total_before,
+        'dialogues_after': total_after,
+        'dialogues_removed': lines_removed,
+        'dialogue_reduction_pct': pct_lines,
+        'merged_groups': groups_created,
+        'paired_clips_synced': paired_synced,
+        'bytes_before': bytes_before,
+        'bytes_after': bytes_after,
+        'byte_reduction_pct': pct_bytes,
+        'mean_pos_err_px': round(float(sum(pos_errors) / len(pos_errors)), 6) if pos_errors else 0.0,
+        'max_pos_err_px': round(float(max(pos_errors)), 6) if pos_errors else 0.0,
+        'max_step_jump_px': round(float(max(step_jumps)), 6) if step_jumps else 0.0,
+        'refused_by_guard': dict(sorted(refused.items())),
+    }
+    return new_bytes, report, modified_samples
+
+
+def _select_sample_times(parsed_events, modified_samples, count):
+    times = []
+    seen = set()
+    for _, t in sorted(modified_samples, key=lambda x: (-x[0], x[1])):
+        t_int = max(0, int(t))
+        if t_int not in seen:
+            seen.add(t_int)
+            times.append(t_int)
+            if len(times) >= count:
+                return sorted(times)
+    if parsed_events and len(times) < count:
+        mids = sorted({max(0, (pe.start_ms + pe.end_ms) // 2) for pe in parsed_events if pe.end_ms > pe.start_ms})
+        if mids:
+            step = max(1, len(mids) // max(1, count - len(times)))
+            for t in mids[::step]:
+                if t not in seen:
+                    seen.add(t)
+                    times.append(t)
+                    if len(times) >= count:
+                        break
+    return sorted(times)
+
+
+def verify_rgba_renders(before_bytes, after_bytes, times_ms, ref_res, font_dirs, max_mae):
+    """Render sampled frames via libass_render and compare premultiplied RGBA MAE (0..255)."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError as exc:
+        raise ValueError('--verify-rgba requires numpy and Pillow') from exc
+    from libass_render import Renderer
+
+    if not times_ms:
+        return {
+            'mode': 'near-lossless',
+            'ref_res': list(ref_res),
+            'max_mae_threshold_255': float(max_mae),
+            'sample_count': 0,
+            'mean_mae_255': 0.0,
+            'max_mae_255': 0.0,
+            'max_active_mae_255': 0.0,
+            'max_peak_diff_255': 0.0,
+            'passed': True,
+            'samples': [],
+        }
+
+    r_before = None
+    r_after = None
+    try:
+        r_before = Renderer(ref_res, ref_res, font_dirs)
+        r_after = Renderer(ref_res, ref_res, font_dirs)
+        r_before.load(before_bytes)
+        r_after.load(after_bytes)
+        samples = []
+        with tempfile.TemporaryDirectory(prefix='ass-opt-verify-') as tmp:
+            tmp_dir = Path(tmp)
+            for idx, t in enumerate(times_ms):
+                hb, _ = r_before.render(t)
+                ha, _ = r_after.render(t)
+                pb = tmp_dir / f'b_{idx:04d}.png'
+                pa = tmp_dir / f'a_{idx:04d}.png'
+                r_before.png(hb, pb)
+                r_after.png(ha, pa)
+                with Image.open(pb) as ib, Image.open(pa) as ia:
+                    ab = np.asarray(ib.convert('RGBA'), dtype=np.float32) / 255.0
+                    aa = np.asarray(ia.convert('RGBA'), dtype=np.float32) / 255.0
+                ab[:, :, :3] *= ab[:, :, 3:4]
+                aa[:, :, :3] *= aa[:, :, 3:4]
+                delta = np.abs(ab - aa)
+                mae = float(delta.mean() * 255.0)
+                peak = float(delta.max() * 255.0)
+                active = (ab[:, :, 3] > 0) | (aa[:, :, 3] > 0)
+                active_mae = float(delta[active].mean() * 255.0) if active.any() else 0.0
+                changed = int((delta.max(axis=2) > (0.5 / 255.0)).sum())
+                samples.append({
+                    'time_ms': int(t),
+                    'mae_premultiplied_rgba_255': round(mae, 6),
+                    'active_mae_premultiplied_rgba_255': round(active_mae, 6),
+                    'peak_diff_255': round(peak, 6),
+                    'changed_pixels': changed,
+                })
+        maes = [s['mae_premultiplied_rgba_255'] for s in samples]
+        max_measured = max(maes)
+        return {
+            'mode': 'near-lossless',
+            'ref_res': list(ref_res),
+            'max_mae_threshold_255': float(max_mae),
+            'sample_count': len(samples),
+            'mean_mae_255': round(float(sum(maes) / len(maes)), 6),
+            'max_mae_255': round(float(max_measured), 6),
+            'max_active_mae_255': round(float(max(s['active_mae_premultiplied_rgba_255'] for s in samples)), 6),
+            'max_peak_diff_255': round(float(max(s['peak_diff_255'] for s in samples)), 6),
+            'passed': bool(max_measured <= max_mae),
+            'samples': samples,
+        }
+    finally:
+        if r_before is not None:
+            r_before.close()
+        if r_after is not None:
+            r_after.close()
+
+
+def _parse_res(value):
+    try:
+        w, h = map(int, value.lower().split('x'))
+    except ValueError as exc:
+        raise ValueError(f'Invalid --ref-res {value!r}; expected WIDTHxHEIGHT') from exc
+    if w < 1 or h < 1:
+        raise ValueError('--ref-res dimensions must be positive')
+    return (w, h)
+
+
+def _parse_layer_csv(value):
+    if not value:
+        return []
+    out = []
+    for tok in value.split(','):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(int(tok))
+        except ValueError as exc:
+            raise ValueError(f'Invalid layer integer in --keep-fbf-layer: {tok!r}') from exc
+    return out
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', required=True, help='Input .ass file')
+    parser.add_argument('--output', required=True, help='Output near-lossless .ass file')
+    parser.add_argument('--max-px-err', type=float, default=0.25, help='Max subpixel error px (default: 0.25)')
+    parser.add_argument('--keep-fbf-actor', help='Regex of Actor/Name values excluded from merging')
+    parser.add_argument('--keep-fbf-layer', help='CSV of Layer integers excluded from merging')
+    parser.add_argument('--max-gap-ms', type=int, default=0, help='Max ms gap allowed between merged cues (default: 0)')
+    parser.add_argument('--verify-rgba', action='store_true', help='Verify sampled frames via libass_render RGBA MAE')
+    parser.add_argument('--ref-res', default='1920x1080', help='Render resolution for --verify-rgba (default: 1920x1080)')
+    parser.add_argument('--max-mae', type=float, default=1.0, help='Max allowed premultiplied RGBA MAE (0..255, default: 1.0)')
+    parser.add_argument('--font-dir', action='append', default=[], help='Font directory for --verify-rgba (repeatable)')
+    parser.add_argument('--verify-samples', type=int, default=12, help='Number of frames sampled for --verify-rgba (default: 12)')
+    parser.add_argument('--report', help='Optional JSON report output path')
+    parser.add_argument('--force', action='store_true', help='Overwrite existing output/report')
+    args = parser.parse_args(argv)
+    try:
+        src = Path(args.input).resolve()
+        dst = Path(args.output).resolve()
+        if not src.is_file():
+            raise ValueError(f'Input ASS does not exist: {src}')
+        if src == dst:
+            raise ValueError('Output must not overwrite the input ASS file')
+        if dst.exists() and not args.force:
+            raise ValueError(f'Output already exists: {dst} (use --force to overwrite)')
+        rep_path = None
+        if args.report:
+            rep_path = Path(args.report).resolve()
+            if rep_path in (src, dst):
+                raise ValueError('Report path must differ from input/output ASS')
+            if rep_path.exists() and not args.force:
+                raise ValueError(f'Report already exists: {rep_path} (use --force to overwrite)')
+
+        keep_layers = _parse_layer_csv(args.keep_fbf_layer)
+        doc = Document.read(src)
+        new_bytes, report, modified_samples = optimize_document(
+            doc,
+            max_px_err=args.max_px_err,
+            keep_fbf_actor=args.keep_fbf_actor,
+            keep_fbf_layer=keep_layers,
+            max_gap_ms=args.max_gap_ms,
+        )
+        report['input'] = str(src)
+        report['output'] = str(dst)
+
+        verify_passed = True
+        if args.verify_rgba:
+            if args.verify_samples < 1:
+                raise ValueError('--verify-samples must be positive')
+            if not math.isfinite(args.max_mae) or args.max_mae < 0:
+                raise ValueError('--max-mae must be finite and nonnegative')
+            ref_res = _parse_res(args.ref_res)
+            parsed_all = [
+                parse_dialogue_event(doc.events[ln], doc.styles, None, set())
+                for ln in sorted(doc.events) if doc.events[ln].kind == 'Dialogue'
+            ]
+            sample_times = _select_sample_times(parsed_all, modified_samples, args.verify_samples)
+            before_utf8 = ''.join(doc.lines).encode('utf-8')
+            after_doc = Document(new_bytes, encoding=doc.encoding)
+            after_utf8 = ''.join(after_doc.lines).encode('utf-8')
+            vrep = verify_rgba_renders(before_utf8, after_utf8, sample_times, ref_res, args.font_dir, args.max_mae)
+            report['verification'] = vrep
+            verify_passed = vrep['passed']
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(new_bytes)
+        if rep_path is not None:
+            rep_path.parent.mkdir(parents=True, exist_ok=True)
+            rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if verify_passed else 3
+    except (ValueError, OSError, KeyError, re.error) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

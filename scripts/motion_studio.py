@@ -887,10 +887,17 @@ def solve_ass_perspective_quad(quad_xy, ref_w=200.0, ref_h=100.0, org_xy=None, c
     }
 
 
-def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, precision=2):
+def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, precision=2, kern=False, normalize_origin=False, anchor="an7"):
     """Convert a text string (including Vietnamese diacritics) into an exact ASS \\p1..\\p4 vector drawing
     using fontTools glyph outlines and TrueType quadratic-to-cubic Bezier degree elevation (Yutils / ILL equivalent).
+
+    Optional flags (all backward-compatible when omitted):
+      - kern: apply horizontal TrueType `kern` table pair adjustments (default False).
+      - normalize_origin: shift drawing coords so (xmin, ymin) == (0, 0) and emit `bbox_origin` (in px) and `bbox_size_px`.
+      - anchor: 'an7' (default) or 'an5'; updates emitted tag and anchor metadata.
     """
+    if anchor not in ("an7", "an5"):
+        raise ValueError(f"anchor must be 'an7' or 'an5', got {anchor!r}")
     try:
         from fontTools.ttLib import TTFont, TTCollection
         from fontTools.pens.basePen import BasePen
@@ -898,90 +905,139 @@ def text_to_ass_shape(text, font_path, fontsize=64.0, spacing=0.0, p_scale=1, pr
         raise ValueError("text-to-shape requires fontTools in this Python interpreter") from exc
 
     fpath = Path(font_path).resolve()
+    ttc = None
     if fpath.suffix.casefold() == ".ttc":
-        tt = TTCollection(str(fpath)).fonts[0]
+        ttc = TTCollection(str(fpath))
+        tt = ttc.fonts[0]
     else:
         tt = TTFont(str(fpath))
 
-    gset = tt.getGlyphSet()
-    cmap = tt.getBestCmap()
-    if not cmap:
-        raise ValueError(f"No Unicode cmap table found in font: {fpath}")
-    upm = float(tt["head"].unitsPerEm)
-    ascender = float(tt["hhea"].ascent) if "hhea" in tt else upm * 0.8
-    p_mult = float(1 << (max(1, int(p_scale)) - 1))
-    scale = (float(fontsize) / upm) * p_mult
-    baseline_y = (ascender / upm) * float(fontsize) * p_mult
+    try:
+        gset = tt.getGlyphSet()
+        cmap = tt.getBestCmap()
+        if not cmap:
+            raise ValueError(f"No Unicode cmap table found in font: {fpath}")
+        upm = float(tt["head"].unitsPerEm)
+        ascender = float(tt["hhea"].ascent) if "hhea" in tt else upm * 0.8
+        p_mult = float(1 << (max(1, int(p_scale)) - 1))
+        scale = (float(fontsize) / upm) * p_mult
+        baseline_y = (ascender / upm) * float(fontsize) * p_mult
 
-    class _AssPen(BasePen):
-        def __init__(self, gs, ox, oy):
-            super().__init__(gs)
-            self.ox = ox
-            self.oy = oy
-            self.cmds = []
-            self._curr = (0.0, 0.0)
+        kern_map = {}
+        if kern and "kern" in tt:
+            for kt in tt["kern"].kernTables:
+                if hasattr(kt, "kernTable"):
+                    kern_map.update(kt.kernTable)
 
-        def _fmt(self, x, y):
-            sx = self.ox + x * scale
-            sy = self.oy - y * scale
-            if precision <= 0:
-                return f"{int(round(sx))} {int(round(sy))}"
-            fmt = f"{{:.{precision}f}}"
-            xs = fmt.format(sx).rstrip("0").rstrip(".") or "0"
-            ys = fmt.format(sy).rstrip("0").rstrip(".") or "0"
-            return f"{xs} {ys}"
+        class _AssPen(BasePen):
+            def __init__(self, gs, ox, oy):
+                super().__init__(gs)
+                self.ox = ox
+                self.oy = oy
+                self.raw_cmds = []
+                self._curr = (0.0, 0.0)
 
-        def _moveTo(self, p0):
-            self.cmds.append(f"m {self._fmt(p0[0], p0[1])}")
-            self._curr = p0
+            def _pt(self, x, y):
+                return (self.ox + x * scale, self.oy - y * scale)
 
-        def _lineTo(self, p1):
-            self.cmds.append(f"l {self._fmt(p1[0], p1[1])}")
-            self._curr = p1
+            def _moveTo(self, p0):
+                self.raw_cmds.append(("m", [self._pt(p0[0], p0[1])]))
+                self._curr = p0
 
-        def _curveToOne(self, p1, p2, p3):
-            self.cmds.append(f"b {self._fmt(p1[0], p1[1])} {self._fmt(p2[0], p2[1])} {self._fmt(p3[0], p3[1])}")
-            self._curr = p3
+            def _lineTo(self, p1):
+                self.raw_cmds.append(("l", [self._pt(p1[0], p1[1])]))
+                self._curr = p1
 
-        def _qCurveToOne(self, p1, p2):
-            p0 = self._curr
-            c1 = (p0[0] + (2.0 / 3.0) * (p1[0] - p0[0]), p0[1] + (2.0 / 3.0) * (p1[1] - p0[1]))
-            c2 = (p2[0] + (2.0 / 3.0) * (p1[0] - p2[0]), p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
-            self._curveToOne(c1, c2, p2)
+            def _curveToOne(self, p1, p2, p3):
+                self.raw_cmds.append(("b", [
+                    self._pt(p1[0], p1[1]),
+                    self._pt(p2[0], p2[1]),
+                    self._pt(p3[0], p3[1]),
+                ]))
+                self._curr = p3
 
-        def _closePath(self):
-            self.cmds.append("c")
+            def _qCurveToOne(self, p1, p2):
+                p0 = self._curr
+                c1 = (p0[0] + (2.0 / 3.0) * (p1[0] - p0[0]), p0[1] + (2.0 / 3.0) * (p1[1] - p0[1]))
+                c2 = (p2[0] + (2.0 / 3.0) * (p1[0] - p2[0]), p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
+                self._curveToOne(c1, c2, p2)
 
-    cursor_x = 0.0
+            def _closePath(self):
+                self.raw_cmds.append(("c", []))
+
+        cursor_x = 0.0
+        raw_cmds = []
+        missing_chars = []
+        hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
+        prev_gname = None
+
+        for ch in text:
+            cp = ord(ch)
+            if cp not in cmap:
+                missing_chars.append(ch)
+                prev_gname = None
+                continue
+            gname = cmap[cp]
+            if prev_gname is not None and (prev_gname, gname) in kern_map:
+                cursor_x += float(kern_map[(prev_gname, gname)]) * scale
+            pen = _AssPen(gset, cursor_x, baseline_y)
+            gset[gname].draw(pen)
+            if pen.raw_cmds:
+                raw_cmds.extend(pen.raw_cmds)
+            adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
+            cursor_x += adv_units * scale + float(spacing) * p_mult
+            prev_gname = gname
+    finally:
+        if ttc is not None:
+            ttc.close()
+        else:
+            tt.close()
+
+    def _fmt_xy(sx, sy):
+        if precision <= 0:
+            return f"{int(round(sx))} {int(round(sy))}"
+        fmt = f"{{:.{precision}f}}"
+        xs = fmt.format(sx).rstrip("0").rstrip(".")
+        ys = fmt.format(sy).rstrip("0").rstrip(".")
+        return f"{'0' if xs in ('', '-') else xs} {'0' if ys in ('', '-') else ys}"
+
+    shift_x = 0.0
+    shift_y = 0.0
+    raw_xmin = raw_ymin = raw_xmax = raw_ymax = 0.0
+    if normalize_origin:
+        all_pts = [pt for _, pts in raw_cmds for pt in pts]
+        if all_pts:
+            raw_xmin = min(p[0] for p in all_pts)
+            raw_ymin = min(p[1] for p in all_pts)
+            raw_xmax = max(p[0] for p in all_pts)
+            raw_ymax = max(p[1] for p in all_pts)
+            shift_x, shift_y = raw_xmin, raw_ymin
+
     all_cmds = []
-    missing_chars = []
-    hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
-
-    for ch in text:
-        cp = ord(ch)
-        if cp not in cmap:
-            missing_chars.append(ch)
-            continue
-        gname = cmap[cp]
-        pen = _AssPen(gset, cursor_x, baseline_y)
-        gset[gname].draw(pen)
-        if pen.cmds:
-            all_cmds.extend(pen.cmds)
-        adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
-        cursor_x += adv_units * scale + float(spacing) * p_mult
+    for op, pts in raw_cmds:
+        if op == "c":
+            all_cmds.append("c")
+        else:
+            coord_str = " ".join(_fmt_xy(px - shift_x, py - shift_y) for px, py in pts)
+            all_cmds.append(f"{op} {coord_str}")
 
     drawing_str = " ".join(all_cmds)
-    return {
+    result = {
         "schema": "ass-studio.text-to-shape.v1",
         "text": text,
         "font": str(fpath),
         "fontsize": fontsize,
         "p_scale": p_scale,
+        "anchor": anchor,
         "advance_width_px": round(cursor_x / p_mult, 3),
         "missing_glyphs": missing_chars,
         "drawing": drawing_str,
-        "ass_snippet": f"{{\\an7\\p{p_scale}}}{drawing_str}{{\\p0}}"
+        "ass_snippet": f"{{\\{anchor}\\p{p_scale}}}{drawing_str}{{\\p0}}"
     }
+    if normalize_origin:
+        result["bbox_origin"] = [round(raw_xmin / p_mult, 4), round(raw_ymin / p_mult, 4)]
+        result["bbox_size_px"] = [round((raw_xmax - raw_xmin) / p_mult, 4), round((raw_ymax - raw_ymin) / p_mult, 4)]
+    return result
 
 
 def generate_clip_gradient(spec):
@@ -1431,6 +1487,9 @@ def main(argv=None):
     p_t2s.add_argument('--spacing', type=float, default=0.0)
     p_t2s.add_argument('--p-scale', type=int, default=1)
     p_t2s.add_argument('--precision', type=int, default=2)
+    p_t2s.add_argument('--kern', action='store_true', help='Apply TrueType kern table pair adjustments (default: off)')
+    p_t2s.add_argument('--normalize-origin', action='store_true', help='Shift drawing coords so (xmin, ymin) == (0, 0) and emit bbox_origin')
+    p_t2s.add_argument('--anchor', choices=['an7', 'an5'], default='an7', help='Emitted alignment anchor tag (default: an7)')
     p_t2s.add_argument('--output', help='Optional output JSON path')
 
     p_grad = sub.add_parser('clip-gradient', help='Generate rectangular strip-clip gradient ASS lines')
@@ -1504,7 +1563,11 @@ def main(argv=None):
                 out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.command == 'text-to-shape':
-            res = text_to_ass_shape(args.text, args.font, fontsize=args.fontsize, spacing=args.spacing, p_scale=args.p_scale, precision=args.precision)
+            res = text_to_ass_shape(
+                args.text, args.font, fontsize=args.fontsize, spacing=args.spacing,
+                p_scale=args.p_scale, precision=args.precision,
+                kern=args.kern, normalize_origin=args.normalize_origin, anchor=args.anchor,
+            )
             if getattr(args, 'output', None):
                 out_p = Path(args.output).resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)

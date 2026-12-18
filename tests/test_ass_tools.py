@@ -201,3 +201,121 @@ Dialogue: 0,0:00:00.04,0:00:00.05,Default,,0,0,0,,Frame 1\r
             ass_tools.sync_fbf_document(doc, offset_frames=100, fps=25.0, output_path=str(out_25))
             doc_25 = ass_tools.Document.read(str(out_25))
             self.assertEqual(doc_25.events[13].data()['Start'], '0:00:04.00')
+
+
+class TestP0LintAndStyleFingerprint(unittest.TestCase):
+    HEADER = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,48\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    def _doc(self, *lines):
+        return ass_tools.Document((self.HEADER + "\n".join(lines) + "\n").encode("utf-8"))
+
+    def test_an5_nonzero_origin_positive_negative_and_rotation(self):
+        # Positive non-zero origin
+        r_pos = ass_tools.lint_event_text(r"{\an5\p1}m 10 20 l 50 60{\p0}")
+        an5_pos = [i for i in r_pos["issues"] if i["issue"] == "an5_nonzero_origin"]
+        self.assertEqual(len(an5_pos), 1)
+        self.assertEqual(an5_pos[0]["bbox_origin"], [10.0, 20.0])
+        self.assertEqual(an5_pos[0]["severity"], "warning")
+
+        # Negative non-zero origin
+        r_neg = ass_tools.lint_event_text(r"{\an5\p1}m -5 0 l 50 50{\p0}")
+        an5_neg = [i for i in r_neg["issues"] if i["issue"] == "an5_nonzero_origin"]
+        self.assertEqual(len(an5_neg), 1)
+        self.assertEqual(an5_neg[0]["bbox_origin"], [-5.0, 0.0])
+
+        # \frx / \fry / \frz without \an5
+        for tag in (r"\frx15", r"\fry-20", r"\frz30"):
+            with self.subTest(tag=tag):
+                r_rot = ass_tools.lint_event_text(f"{{{tag}\\p1}}m 3 4 l 20 20{{\\p0}}")
+                self.assertIn("an5_nonzero_origin", {i["issue"] for i in r_rot["issues"]})
+
+        # Clean: normalized origin (including split across vertices) and plain \an7
+        for clean in (
+            r"{\an5\p1}m 0 0 l 50 50{\p0}",
+            r"{\an5\p1}m 0 10 l 10 0 l 20 20{\p0}",
+            r"{\an7\p1}m 10 20 l 30 40{\p0}",
+            r"{\p1}m 10 20 l 30 40{\p0\frz30}Text",
+        ):
+            with self.subTest(clean=clean):
+                r_ok = ass_tools.lint_event_text(clean)
+                self.assertNotIn("an5_nonzero_origin", {i["issue"] for i in r_ok["issues"]})
+
+    def test_fbf_restart_tag_threshold(self):
+        r40 = ass_tools.lint_event_text(r"{\t(0,200,\blur2)}A", duration_ms=40)
+        self.assertIn("fbf_restart_tag", {i["issue"] for i in r40["issues"]})
+        r50 = ass_tools.lint_event_text(r"{\fad(100,100)}A", duration_ms=50)
+        self.assertIn("fbf_restart_tag", {i["issue"] for i in r50["issues"]})
+        r51 = ass_tools.lint_event_text(r"{\t(0,200,\blur2)}A", duration_ms=51)
+        self.assertNotIn("fbf_restart_tag", {i["issue"] for i in r51["issues"]})
+        r_none = ass_tools.lint_event_text(r"{\t(0,200,\blur2)}A")
+        self.assertNotIn("fbf_restart_tag", {i["issue"] for i in r_none["issues"]})
+
+        doc = self._doc(r"Dialogue: 0,0:00:01.00,0:00:01.04,Default,FBF,0,0,0,,{\fad(50,50)}Frame")
+        rep = ass_tools.lint_document_tags(doc)
+        self.assertEqual(rep["events_with_issues_count"], 1)
+        self.assertEqual(rep["findings"][0]["issues"][0]["issue"], "fbf_restart_tag")
+
+    def test_move_velocity_jump_advisory_and_exit_zero(self):
+        import io
+        from contextlib import redirect_stdout
+
+        doc = self._doc(
+            # 100 px/s -> 300 px/s (3.0x accel) -> 60 px/s (0.2x = 5.0x decel)
+            r"Dialogue: 0,0:00:00.00,0:00:01.00,Default,Title,0,0,0,,{\move(0,0,100,0)}A",
+            r"Dialogue: 0,0:00:01.00,0:00:02.00,Default,Title,0,0,0,,{\move(100,0,400,0)}A",
+            r"Dialogue: 0,0:00:02.00,0:00:03.00,Default,Title,0,0,0,,{\move(400,0,460,0)}A",
+            # Different actor, same time, smooth 1.5x -> no warning
+            r"Dialogue: 0,0:00:00.00,0:00:01.00,Default,Other,0,0,0,,{\move(0,0,100,0)}B",
+            r"Dialogue: 0,0:00:01.00,0:00:02.00,Default,Other,0,0,0,,{\move(100,0,250,0)}B",
+            # Stationary segment -> no ZeroDivisionError
+            r"Dialogue: 0,0:00:05.00,0:00:06.00,Default,Hold,0,0,0,,{\move(10,10,10,10)}C",
+            r"Dialogue: 0,0:00:06.00,0:00:07.00,Default,Hold,0,0,0,,{\move(10,10,200,10)}C",
+        )
+        rep = ass_tools.lint_document_tags(doc, max_vel_ratio=2.0)
+        jumps = [i for f in rep["findings"] for i in f["issues"] if i["issue"] == "move_velocity_jump"]
+        self.assertEqual(len(jumps), 2)
+        self.assertTrue(all(j["advisory"] is True and j["severity"] == "warning" for j in jumps))
+
+        # Raising threshold suppresses the 3.0x jump, leaving only 5.0x decel
+        rep_hi = ass_tools.lint_document_tags(doc, max_vel_ratio=4.0)
+        jumps_hi = [i for f in rep_hi["findings"] for i in f["issues"] if i["issue"] == "move_velocity_jump"]
+        self.assertEqual(len(jumps_hi), 1)
+        self.assertAlmostEqual(jumps_hi[0]["velocity_ratio"], 0.2, places=3)
+
+        # CLI must stay exit 0 (advisory warning never hard-fails)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "move.ass"
+            p.write_bytes(doc.raw)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ass_tools.main(["lint-tags", str(p), "--max-vel-ratio", "2.0"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["events_with_issues_count"], 2)
+
+            # Invalid threshold returns 2
+            with redirect_stdout(io.StringIO()):
+                rc_bad = ass_tools.main(["lint-tags", str(p), "--max-vel-ratio", "0"])
+            self.assertEqual(rc_bad, 2)
+
+    def test_compare_style_fingerprint_detects_dropped_tags(self):
+        before = self._doc(
+            r"Dialogue: 0,0:00:00.00,0:00:02.00,Default,Sign,0,0,0,,{\shad0.001\1a&HFF&\3a&HFF&\4c&H112233&\blur2}Hi"
+        )
+        after = self._doc(
+            r"Dialogue: 0,0:00:00.00,0:00:02.00,Default,Sign,0,0,0,,{\shad0\1a&Hff&\blur1.5}Hi"
+        )
+        # Default compare must NOT alter output fields
+        plain = ass_tools.compare(before, after)
+        self.assertNotIn("style_fingerprint_diff", plain)
+
+        # With style_fingerprint=True
+        diff = ass_tools.compare(before, after, style_fingerprint=True)
+        fp = diff["style_fingerprint_diff"]
+        self.assertEqual(fp["dropped_tags"], [r"\3a&HFF&", r"\4c&H112233&", r"\blur2", r"\shad0.001"])
+        self.assertEqual(fp["added_tags"], [r"\blur1.5", r"\shad0"])
+        self.assertIsNone(diff["scope_pass"])
