@@ -850,7 +850,7 @@ def wrap_lines_in_fold(
     if fold_style not in ("aegisub", "comment-only"):
         raise ValueError(f"Unsupported fold_style: {fold_style!r} (expected 'aegisub' or 'comment-only')")
     fmt = tuple(ass_tools.canonical(f) for f in (event_format or _DEFAULT_EVENT_FORMAT))
-    clean_title = _check_safe_field(fold_name, "fold_name")
+    clean_title = _check_safe_field(fold_name, "fold_name").strip()
     fold_actor = make_actor("FOLD", group_key)
     count = len(event_lines)
     normalized_events = [_ensure_trailing_newline(str(ln), newline) for ln in event_lines]
@@ -1425,7 +1425,13 @@ def organize_document(
                 rendered = _ensure_trailing_newline(clean_doc.lines[ev.line - 1], newline)
             prepared.append((rendered, info))
 
+        # Allocate outer fold IDs before nested subgroups so raw file order is monotonic.
+        t_open_eid, t_close_eid, t_fid = next_eid, next_eid + 1, next_fid
+        next_eid += 2
+        next_fid += 1
+
         group_body_lines: list[str] = []
+        sub_extradata_lines: list[str] = []
         subgroup_count = 0
         if nest_subgroups and gkey in ("02_SIGNS", "03_SURFACE", "04_CLIP", "05_SONGS"):
             sub_map: dict[str, list[str]] = defaultdict(list)
@@ -1458,13 +1464,10 @@ def organize_document(
                     event_format=ev_format,
                 )
                 group_body_lines.extend(sub_wrapped)
-                new_extradata_lines.extend(sub_ext)
+                sub_extradata_lines.extend(sub_ext)
         else:
             group_body_lines = [ln for ln, _ in prepared]
 
-        t_open_eid, t_close_eid, t_fid = next_eid, next_eid + 1, next_fid
-        next_eid += 2
-        next_fid += 1
         top_wrapped, top_ext = wrap_lines_in_fold(
             group_body_lines,
             fold_name=top_title,
@@ -1500,8 +1503,8 @@ def organize_document(
             )
 
         rendered_events.extend(top_wrapped)
-        # Outer fold extradata lines placed cleanly after inner ones (order inside section doesn't matter to Aegisub)
         new_extradata_lines.extend(top_ext)
+        new_extradata_lines.extend(sub_extradata_lines)
         groups_summary.append({
             "group_key": gkey,
             "title": top_title,

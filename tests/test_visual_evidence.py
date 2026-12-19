@@ -320,6 +320,65 @@ class VisualEvidenceTests(unittest.TestCase):
         self.assertEqual(rep601['applied_in_range'], 'tv')
         self.assertIn('ffmpeg_version', rep601)
 
+    def test_make_sheet_tolerates_1ms_pts_rounding_on_23976fps(self):
+        raw_a = self.root / 'raw_32.png'
+        raw_b = self.root / 'raw_38.png'
+        ov_a = self.root / 'render_1335.png'
+        ov_b = self.root / 'render_1585.png'
+        ov_exact = self.root / 'render_1334.png'
+        Image.new('RGB', (160, 90), (20, 20, 20)).save(raw_a)
+        Image.new('RGB', (160, 90), (30, 30, 30)).save(raw_b)
+        Image.new('RGBA', (160, 90), (255, 0, 0, 128)).save(ov_a)
+        Image.new('RGBA', (160, 90), (0, 255, 0, 128)).save(ov_b)
+        Image.new('RGBA', (160, 90), (0, 0, 255, 128)).save(ov_exact)
+
+        manifest = self.root / 'frames.json'
+        manifest.write_text(json.dumps({
+            'frames': [
+                {'frame_index_0based': 32, 'pts_time_text': '1.334667', 'pts_ms_rounded': 1335, 'file': 'raw_32.png'},
+                {'frame_index_0based': 38, 'pts_time_text': '1.584917', 'pts_ms_rounded': 1585, 'file': 'raw_38.png'},
+            ]
+        }), encoding='utf-8')
+
+        # Render report uses rounded ms (1335, 1585) while frame_time() floors to 1334, 1584
+        render_1ms = self.root / 'render_1ms.json'
+        render_1ms.write_text(json.dumps({
+            'samples': [
+                {'time_ms': 1335, 'png': 'render_1335.png'},
+                {'time_ms': 1585, 'png': 'render_1585.png'},
+            ]
+        }), encoding='utf-8')
+        rep = visual.make_sheet(manifest, self.root / 'sheet_1ms', render_report=render_1ms)
+        self.assertTrue(Path(rep['sheet']).is_file())
+        comp_panels = [p for p in rep['panels'] if p['panel'] == 'candidate composite']
+        self.assertEqual([p['ass_render_time_matched_ms'] for p in comp_panels], [1335, 1585])
+        self.assertEqual([p['ass_render_time_delta_ms'] for p in comp_panels], [1, 1])
+
+        # Exact match is preferred when both 1334 and 1335 exist
+        render_exact = self.root / 'render_exact.json'
+        render_exact.write_text(json.dumps({
+            'samples': [
+                {'time_ms': 1334, 'png': 'render_1334.png'},
+                {'time_ms': 1335, 'png': 'render_1335.png'},
+                {'time_ms': 1585, 'png': 'render_1585.png'},
+            ]
+        }), encoding='utf-8')
+        rep_ex = visual.make_sheet(manifest, self.root / 'sheet_exact', render_report=render_exact)
+        p0 = [p for p in rep_ex['panels'] if p['frame_index_0based'] == 32 and p['panel'] == 'candidate composite'][0]
+        self.assertEqual(p0['ass_render_time_matched_ms'], 1334)
+        self.assertNotIn('ass_render_time_delta_ms', p0)
+
+        # >= 2ms mismatch still fails fast
+        render_2ms = self.root / 'render_2ms.json'
+        render_2ms.write_text(json.dumps({
+            'samples': [
+                {'time_ms': 1336, 'png': 'render_1335.png'},
+                {'time_ms': 1585, 'png': 'render_1585.png'},
+            ]
+        }), encoding='utf-8')
+        with self.assertRaises(ValueError):
+            visual.make_sheet(manifest, self.root / 'sheet_2ms', render_report=render_2ms)
+
 
 if __name__ == '__main__':
     unittest.main()
