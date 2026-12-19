@@ -20,8 +20,8 @@ Nguồn bổ trợ: [geometry-animation.md](geometry-animation.md), [sign-fx-rec
   - `--mode iclip` (**che khuất sign**): vật thể đi *trước* sign -> loại vùng vật thể khỏi sign (nên truyền `--sign-roi` để polygon gọn).
   - `--mode clip` (**lộ sign bên trong vật thể**): chữ chỉ hiển thị *bên trong* màn hình/tấm bảng/vật thể di chuyển.
 - **Nhãn `Actor` & Fold** (theo chuẩn `ass_organize.py`):
-  - Dòng FBF đã clip: `CLIP:<slug>.mask`
-  - Dòng gốc sao lưu `Comment:`: `SRC:<slug>`
+  - Dòng FBF đã clip: `CLIP:<slug>.mask` (hoặc giữ hậu tố vai trò nguồn bằng `--preserve-role`: ví dụ `SIGN:board.header` → `CLIP:<slug>.header` và backup `SRC:<slug>.header`).
+  - Dòng gốc sao lưu `Comment:`: `SRC:<slug>` (hoặc `SRC:<slug>.<role>` khi bật `--preserve-role`).
   - Nhóm fold: `04_CLIP` (`--fold`, `--fold-title`)
 
 ---
@@ -49,7 +49,7 @@ Kiểm tra `PlayResX/Y`, số dòng mục tiêu, cảnh báo tag thời gian (`\
 python3 scripts/object_clip.py probe --ass ep.ass --frames-dir frames/ --lines 42 --compact
 ```
 
-*(Tùy chọn truyền `--model models/isnetis.onnx` để kiểm trạng thái `isnetis`.)*
+*(Tùy chọn truyền `--model models/isnetis.onnx` để kiểm trạng thái `isnetis`. Trường `is_likely_fbf` dùng heuristic độ dài cue trung vị `<= 1.6 * frame_ms` nên sign tĩnh nhiều layer không bị gắn cờ nhầm là FBF.)*
 
 ### Giai đoạn 2 & 3 — Phân vùng, ổn định thời gian & vector hóa (`segment`)
 
@@ -59,7 +59,7 @@ Local CPU (ví dụ GrabCut + lọc 1 vật thể + làm mượt 3 frame + tự 
 python3 scripts/object_clip.py segment \
   --frames-dir frames/ --backend grabcut \
   --roi 640,220,260,340 --sign-roi 520,260,500,140 \
-  --track-cc --morph-close 2 --dilate-px 1 --temporal-window 3 \
+  --track-cc --fill-holes --morph-close 1 --dilate-px 1 --temporal-window 3 \
   --max-vertices 200 --p-scale 1 --ass ep.ass \
   --save-masks-dir clip_masks/ --output clip_masks.json --compact
 ```
@@ -83,6 +83,7 @@ python3 scripts/object_clip.py segment \
 - **Dòng đã là FBF** (ví dụ sign track hoặc kết quả `surface_warp.py`): tự ghép mỗi event theo PTS gần nhất trong `--pts-tol-ms`.
 - **Xung đột `\clip` cũ**: chọn `--on-existing-clip error|replace|intersect|difference` (`intersect`/`difference` tính đúng theo vùng nhìn thấy $V$ qua `shape_ops.boolean_op`: ví dụ `\iclip(A)` giao `\iclip(B)` ra `\iclip(A ∪ B)`, `\clip(A)` giao `--mode iclip B` ra `\clip(A - B)`).
 - **Chọn nhiều dòng tĩnh hay FBF**: mặc định `--apply-mode auto` dựa trên độ dài cue trung vị (`<= 1.6 * frame_ms` là FBF có sẵn, dài hơn là tách dòng tĩnh); có thể ép bằng `--apply-mode split|existing-fbf`.
+- **Giữ hậu tố vai trò layer**: thêm `--preserve-role` để chuyển `SIGN:board.header` → `CLIP:<slug>.header` và backup `SRC:<slug>.header` thay vì gộp hết về `.mask`.
 
 ```bash
 python3 scripts/object_clip.py apply \
@@ -93,7 +94,7 @@ python3 scripts/object_clip.py apply \
 
 ### Giai đoạn 5 — Kiểm chứng định lượng & hình ảnh (`qa`)
 
-Sinh thống kê `empty_spike_frames`, `oob_frames`, `iou_prev_min`/`p05`, `vertex_count_p95`/`max` và render overlay + contact sheet tại các frame tới hạn (đầu, đỉnh diện tích, bước nhảy IoU xấu nhất, cuối):
+Sinh thống kê `entry_frames`, `exit_frames`, `empty_spike_frames`, `low_iou_frames`, `oob_frames`, `iou_prev_min`/`p05` (tính riêng trên các cặp active→active giữa đoạn để không báo động giả tại frame vật thể ra/vào), `vertex_count_p95`/`max`, `warnings` (liệt kê rõ mọi lý do khiến `status == "WARN"`), và render overlay + contact sheet tại các frame tới hạn (đầu, đỉnh diện tích, bước nhảy IoU xấu nhất, cuối):
 
 ```bash
 python3 scripts/object_clip.py qa \
@@ -113,7 +114,7 @@ python3 scripts/ass_tools.py compare ep.ass ep_clipped.ass --compact
 ## 4. Bẫy Thường Gặp & Cách Xử Lý
 
 1. **Lệch tọa độ video vs `PlayRes`**: luôn truyền `--ass ep.ass` hoặc `--play-res WxH` ở bước `segment`; bước `apply` sẽ báo lỗi cứng nếu `mask.play_res != ASS.PlayRes`.
-2. **Nháy 1 frame (empty spike) / nhiễu lốm đốm**: bật `--track-cc`, `--morph-close 2`, `--temporal-window 3` (tự reset tại hard cut khi `IoU < --cut-iou`).
+2. **Nháy 1 frame (empty spike) / lỗ thủng bên trong mask**: bật `--track-cc`, `--fill-holes` (flood-fill lỗ trong mà vẫn **giữ nguyên góc lõm ngoài**, tốt hơn `--morph-close 5`), `--temporal-window 3` (tự reset tại hard cut khi `IoU < --cut-iou`).
 3. **Bùng nổ số đỉnh gây lag `libass`/JASSUB**: đặt `--max-vertices 200` (tự tăng `epsilon` RDP từng bước); nếu cần cong mượt ít đỉnh hơn, bật `--vector-backend vtracer` (khi đã cài `vtracer`).
 4. **Hở mép anti-alias khi `\iclip`**: thêm `--dilate-px 1` (hoặc `2` nếu nhân vật có motion blur mạnh); kiểm tra trực tiếp trên `contact_sheet.png` và frame native 1:1.
 5. **Đảo nhầm `\clip` vs `\iclip`**: `\iclip(mask)` **ẩn** vùng trong mask (dùng khi vật thể che chữ); `\clip(mask)` **chỉ hiện** vùng trong mask (dùng khi chữ nằm trong vật thể).

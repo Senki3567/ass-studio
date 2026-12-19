@@ -150,8 +150,9 @@ class TestSurfaceWarpProjection(unittest.TestCase):
             self.assertAlmostEqual(p1[1], 280.0, delta=0.5)
 
     def test_bicubic_fbf_interpolates_4x4_patch_keyframes(self):
-        base_grid = [[[i * 50.0, j * 30.0] for j in range(4)] for i in range(4)]
-        bent_grid = [[[i * 50.0, j * 30.0 + (25.0 if i in (1, 2) else 0.0)] for j in range(4)] for i in range(4)]
+        # Row-major grid_4x4[row=v_idx][col=u_idx]
+        base_grid = [[[u * 50.0, v * 30.0] for u in range(4)] for v in range(4)]
+        bent_grid = [[[u * 50.0, v * 30.0 + (25.0 if u in (1, 2) else 0.0)] for u in range(4)] for v in range(4)]
         spec = {
             "surface": "bicubic_fbf",
             "render_mode": "vector",
@@ -171,6 +172,38 @@ class TestSurfaceWarpProjection(unittest.TestCase):
         self.assertNotIn(" b ", res["lines"][0])  # flat grid -> straight edges
         self.assertIn(" b ", res["lines"][1])     # midpoint interpolated -> curved
         self.assertIn(" b ", res["lines"][2])     # peak bent -> curved
+
+    def test_bicubic_row_major_corners_u_v_alignment(self):
+        # Distinct coordinates per control point in row-major [row=v][col=u]
+        grid = np.array([
+            [[u * 100.0 + 10.0, v * 60.0 + 5.0] for u in range(4)]
+            for v in range(4)
+        ], dtype=float)
+        # Override corners with unmistakable asymmetric markers
+        grid[0, 0] = [11.0, 22.0]   # top-left (u=0, v=0)
+        grid[0, 3] = [333.0, 44.0]  # top-right (u=1, v=0)
+        grid[3, 0] = [55.0, 666.0]  # bottom-left (u=0, v=1)
+        grid[3, 3] = [777.0, 888.0] # bottom-right (u=1, v=1)
+        self.assertEqual(surface_warp._eval_bicubic_4x4(0.0, 0.0, grid), (11.0, 22.0))
+        self.assertEqual(surface_warp._eval_bicubic_4x4(1.0, 0.0, grid), (333.0, 44.0))
+        self.assertEqual(surface_warp._eval_bicubic_4x4(0.0, 1.0, grid), (55.0, 666.0))
+        self.assertEqual(surface_warp._eval_bicubic_4x4(1.0, 1.0, grid), (777.0, 888.0))
+
+    def test_cadence_stretches_last_frame_to_clip_end(self):
+        # 6 frames of 42ms each -> clip ends at 252ms; cadence=2 selects frames 0, 2, 4.
+        # Last selected frame (frame 4, start=168) must hold to 252ms instead of flashing 42ms (210ms).
+        raw_frames = [{"frame_index": i, "time_ms": i * 42, "end_ms": (i + 1) * 42} for i in range(6)]
+        sched = surface_warp._resolve_frame_schedule({"frames": raw_frames, "cadence": 2})
+        self.assertEqual([f["frame_index"] for f in sched], [0, 2, 4])
+        self.assertEqual(sched[0]["end_ms"], 84)
+        self.assertEqual(sched[1]["end_ms"], 168)
+        self.assertEqual(sched[2]["time_ms"], 168)
+        self.assertEqual(sched[2]["end_ms"], 252)
+
+        # Also verify cadence=3 on 6 frames holds frame 3 (126ms) to 252ms
+        sched3 = surface_warp._resolve_frame_schedule({"frames": raw_frames, "cadence": 3})
+        self.assertEqual([f["frame_index"] for f in sched3], [0, 3])
+        self.assertEqual(sched3[-1]["end_ms"], 252)
 
 
 class TestMeshTrackAndAdhere(unittest.TestCase):
@@ -209,11 +242,41 @@ class TestMeshTrackAndAdhere(unittest.TestCase):
             self.assertEqual(rep_lk["quality"]["jacobian_inversions_total"], 0)
             self.assertTrue(out_pyrlk.is_file())
 
+            # Cadence=2 honors emission stepping: frames [0, 2, 4] (5 frames -> frame 4 ends at clip end 210ms)
+            self.assertEqual([f["frame_index"] for f in rep_lk["frames"]], [0, 2, 4])
+            self.assertEqual(rep_lk["frames"][0]["end_ms"], rep_lk["frames"][1]["time_ms"])
+            self.assertEqual(rep_lk["frames"][0]["end_ms"] - rep_lk["frames"][0]["time_ms"], 84)
+            self.assertEqual(rep_lk["frames"][-1]["end_ms"], 210)
+
+            # Even frame count (6 frames, cadence=2 -> [0, 2, 4]): last emitted frame 4 stretches to 252ms (84ms)
+            fdir6 = Path(td) / "frames6"
+            self._make_synthetic_frames(fdir6, n_frames=6)
+            rep_lk6 = surface_warp.run_mesh_track(
+                frames_dir=fdir6, roi="55,40,100,60", grid="3x3",
+                backend="pyrlk", smooth_window=1, cadence=2,
+            )
+            self.assertEqual([f["frame_index"] for f in rep_lk6["frames"]], [0, 2, 4])
+            self.assertEqual(rep_lk6["frames"][-1]["end_ms"] - rep_lk6["frames"][-1]["time_ms"], 84)
+
             # Check displacement tracked (+12, +4) across 4 steps
             p0 = rep_lk["frames"][0]["dst_points"][5]
-            p4 = rep_lk["frames"][4]["dst_points"][5]
+            p4 = rep_lk["frames"][-1]["dst_points"][5]
             self.assertAlmostEqual(p4[0] - p0[0], 12.0, delta=2.0)
             self.assertAlmostEqual(p4[1] - p0[1], 4.0, delta=2.0)
+
+            # --range START END slices inclusively for multi-shot clips
+            rep_rng = surface_warp.run_mesh_track(
+                frames_dir=fdir, roi="55,40,100,60", grid="3x3",
+                backend="pyrlk", smooth_window=1, cadence=1, frame_range=(1, 3),
+            )
+            self.assertEqual(rep_rng["range"], [1, 3])
+            self.assertEqual([f["frame_index"] for f in rep_rng["frames"]], [1, 2, 3])
+
+            # Invalid range rejected
+            with self.assertRaises(ValueError):
+                surface_warp.run_mesh_track(frames_dir=fdir, roi="55,40,100,60", frame_range=(4, 2))
+            with self.assertRaises(ValueError):
+                surface_warp.run_mesh_track(frames_dir=fdir, roi="55,40,100,60", frame_range=(99, 120))
 
             rep_dis = surface_warp.run_mesh_track(
                 frames_dir=fdir, roi="55,40,100,60", grid="3x3", backend="dis", smooth_window=1,
@@ -230,6 +293,66 @@ class TestMeshTrackAndAdhere(unittest.TestCase):
             q_inv = surface_warp._analyze_mesh_quality(inv_pts, inv_vis, 2, 2)
             self.assertGreater(q_inv["jacobian_inversions_total"], 0)
             self.assertEqual(q_inv["recommended_backend"], "cotracker3_colab")
+
+    def test_mesh_track_auto_dis_rescues_previously_lost_point(self):
+        import cv2
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td) / "frames"
+            self._make_synthetic_frames(fdir, n_frames=4)
+            records = surface_warp._load_frame_records(fdir)
+            src_pts = [[70.0, 55.0], [110.0, 55.0]]
+
+            real_lk = cv2.calcOpticalFlowPyrLK
+            call_count = {"n": 0}
+
+            def _spike_first_step_lk(prev_g, cur_g, p0, next_p, **kwargs):
+                call_count["n"] += 1
+                p1, st, err = real_lk(prev_g, cur_g, p0, next_p, **kwargs)
+                # Force point 0 to fail PyrLK on step 0->1 (calls 1 & 2 are fwd/bwd for frame 0->1)
+                if call_count["n"] <= 2:
+                    st = st.copy()
+                    st[0, 0] = 0
+                return p1, st, err
+
+            # Verify pyrlk permanently kills point 0 after step 0->1, while auto rescues it with DIS
+            with mock.patch.object(cv2, "calcOpticalFlowPyrLK", side_effect=_spike_first_step_lk):
+                _, vis_lk, _ = surface_warp._track_grid_local(records, src_pts, 0, backend="pyrlk", fb_thresh=1.5)
+            self.assertEqual(vis_lk[1, 0], 0.0)
+            self.assertEqual(vis_lk[2, 0], 0.0)
+
+            call_count["n"] = 0
+            real_dis_create = cv2.DISOpticalFlow_create
+            dis_call = {"n": 0}
+
+            class _SpikeThenHealDIS:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def calc(self, a, b, flow):
+                    dis_call["n"] += 1
+                    res = self._inner.calc(a, b, flow)
+                    # Corrupt DIS flow on frame 0->1 (calls 1 & 2) so point 0 is killed at frame 1,
+                    # then let real DIS run on frame 1->2 to prove rescue of a previously dead point!
+                    if dis_call["n"] <= 2:
+                        bad = res.copy()
+                        bad[50:60, 65:75] = 200.0
+                        return bad
+                    return res
+
+            with mock.patch.object(cv2, "calcOpticalFlowPyrLK", side_effect=_spike_first_step_lk), mock.patch.object(
+                cv2, "DISOpticalFlow_create", side_effect=lambda preset: _SpikeThenHealDIS(real_dis_create(preset))
+            ):
+                pts_auto, vis_auto, label_auto = surface_warp._track_grid_local(
+                    records, src_pts, 0, backend="auto", fb_thresh=1.5
+                )
+            self.assertEqual(vis_auto[1, 0], 0.0)  # killed at frame 1
+            self.assertEqual(vis_auto[2, 0], 1.0)  # rescued by DIS at frame 2!
+            self.assertEqual(vis_auto[3, 0], 1.0)
+            self.assertEqual(label_auto, "cv2_pyrlk_dis_hybrid_cpu")
+            # Advected seed keeps rescued coordinate close to true +6,+2 displacement at frame 2
+            self.assertAlmostEqual(float(pts_auto[2, 0, 0] - src_pts[0][0]), 6.0, delta=3.0)
+            self.assertAlmostEqual(float(pts_auto[2, 0, 1] - src_pts[0][1]), 2.0, delta=3.0)
 
     def test_adhere_aligns_origin_text_into_screen_roi_and_shade_fbf(self):
         with tempfile.TemporaryDirectory() as td:
@@ -329,7 +452,16 @@ class TestSurfaceWarpCLIAndPreservation(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             self.assertEqual(len(ps.stdout.strip().splitlines()), 1)
-            self.assertEqual(json.loads(ps.stdout)["schema"], "ass-studio.cli-schema.v1")
+            sch = json.loads(ps.stdout)
+            self.assertEqual(sch["schema"], "ass-studio.cli-schema.v1")
+            if sub == "mesh-track":
+                self.assertIn("--range", sch["optional_flags"])
+            if sub == "project":
+                for key in (
+                    "grid_keyframes", "prefix_tags", "base_color_rgb", "ambient",
+                    "light_dir", "max_curve_err", "max_cmds_per_frame", "layer", "style",
+                ):
+                    self.assertIn(key, sch["spec_fields"])
 
         # Structured stderr error JSON on missing args
         pe = subprocess.run(
@@ -398,6 +530,52 @@ class TestSurfaceWarpCLIAndPreservation(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(pf.returncode, 2)
+
+            # Verify shade-fbf --compact strips raw lines list while keeping line_count + output_ass
+            import cv2
+            fdir = td_p / "shade_frames"
+            fdir.mkdir()
+            img = np.full((80, 160, 3), 180, dtype=np.uint8)
+            cv2.imwrite(str(fdir / "f_000.png"), img)
+            cv2.imwrite(str(fdir / "f_001.png"), img)
+            (fdir / "frames.json").write_text(json.dumps({
+                "frames": [
+                    {"frame_index_0based": 0, "pts_ms_rounded": 0, "file": "f_000.png"},
+                    {"frame_index_0based": 1, "pts_ms_rounded": 42, "file": "f_001.png"},
+                ]
+            }), encoding="utf-8")
+            shade_spec = td_p / "shade_spec.json"
+            shade_spec.write_text(json.dumps({
+                "frames_manifest": str(fdir / "frames.json"),
+                "roi": [10, 10, 120, 40],
+                "mode": "strip",
+                "axis": "x",
+                "bands": 4,
+                "base_color_rgb": [220, 220, 220],
+                "text": "ÁO",
+            }), encoding="utf-8")
+            shade_ass = td_p / "shade_out.ass"
+            pshade = subprocess.run(
+                [sys.executable, script, "shade-fbf", str(shade_spec), "--output-ass", str(shade_ass), "--compact"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(len(pshade.stdout.strip().splitlines()), 1)
+            shade_json = json.loads(pshade.stdout)
+            self.assertNotIn("lines", shade_json)
+            self.assertGreaterEqual(shade_json["line_count"], 2)
+            self.assertEqual(shade_json["output_ass"], str(shade_ass.resolve()))
+
+            # Verify mesh-track CLI accepts --range
+            pmt = subprocess.run(
+                [
+                    sys.executable, script, "mesh-track",
+                    "--frames-dir", str(fdir), "--roi", "20,20,80,40",
+                    "--grid", "3x3", "--range", "0", "1", "--compact",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            mt_json = json.loads(pmt.stdout)
+            self.assertEqual(mt_json["range"], [0, 1])
 
             # Optional libass render smoke test
             if ctypes.util.find_library("ass"):
