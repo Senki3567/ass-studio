@@ -151,6 +151,7 @@ python3 scripts/colab_vector_worker.py prepare --input-dir /path/to/sign_crops -
 python3 scripts/colab_bridge.py status --usage --compact
 python3 scripts/colab_bridge.py run mesh-track --mode ephemeral --gpu T4 --dry-run --compact
 python3 scripts/colab_workers/mesh_track_roto_worker.py --task mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --out-dir /path/to/mesh_out --compact
+python3 scripts/colab_workers/surface_depth_worker.py --backend external_depth_png --depth-dir /path/to/depth_pngs --roi 100,80,240,120 --grid 12x8 --play-res 1920x1080 --out-json /path/to/surface_depth.json --compact
 python3 scripts/craft_bridge.py check
 python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --parser auto --normalize-svg --format clip
 python3 scripts/craft_bridge.py extract-keyframes --project /path/to/sign.ecproj --layer "SignText" --start-s 0.0 --end-s 2.0 --fps 23.976 --output /path/to/track_data.json

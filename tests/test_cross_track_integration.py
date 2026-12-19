@@ -309,6 +309,120 @@ class TestCrossTrackIntegration(unittest.TestCase):
             mcp_lint = json.loads(ass_studio_mcp.dispatch_ass_edit("organize_lint", ass_path=str(organized_ass), strict=True))
             self.assertEqual(mcp_lint["status"], "PASS")
 
+    def test_end_to_end_depth_worker_to_depth_mesh_organize_lint(self):
+        if importlib.util.find_spec("numpy") is None or importlib.util.find_spec("PIL") is None:
+            self.skipTest("numpy/PIL required for synthetic 16-bit hemisphere depth PNG")
+
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            master_ass = td_p / "master.ass"
+            master_ass.write_text(MASTER_ASS, encoding="utf-8")
+
+            # 1. Synthetic 16-bit hemisphere depth PNG sequence (raw encodes Z = raw*1e-4 + 1.0)
+            depth_dir = td_p / "depth_pngs"
+            depth_dir.mkdir(parents=True, exist_ok=True)
+            w, h = 200, 200
+            cx, cy, radius = w / 2.0, h / 2.0, 60.0
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+            r2 = (xx - cx) ** 2 + (yy - cy) ** 2
+            inside = r2 < radius ** 2
+            z_base = np.full((h, w), 1.8, dtype=np.float64)
+            z_base[inside] = 1.8 - 0.5 * np.sqrt(radius ** 2 - r2[inside]) / radius
+            raw16 = np.clip(np.round((z_base - 1.0) / 1e-4), 0, 65535).astype(np.uint16)
+            for i in range(2):
+                Image.fromarray(raw16, mode="I;16").save(depth_dir / f"depth_{i:04d}.png")
+
+            # 2. surface_depth_worker.py -> ass-studio.surface-depth.v1 JSON
+            depth_json = td_p / "surface_depth.json"
+            p_depth = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "colab_workers" / "surface_depth_worker.py"),
+                    "--backend", "external_depth_png",
+                    "--depth-dir", str(depth_dir),
+                    "--roi", "45,45,110,110",
+                    "--grid", "12x12",
+                    "--play-res", "1920x1080",
+                    "--fx", "300", "--fy", "300",
+                    "--depth-convention", "depth",
+                    "--depth-scale", "0.0001",
+                    "--depth-offset", "1.0",
+                    "--fps", "24",
+                    "--out-json", str(depth_json),
+                    "--force", "--compact",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(len(p_depth.stdout.strip().splitlines()), 1)
+            depth_summary = json.loads(p_depth.stdout)
+            self.assertEqual(depth_summary["schema"], "ass-studio.surface-depth.v1")
+            self.assertEqual(depth_summary["normal_convention"], "toward_camera_pos_z")
+
+            depth_doc = json.loads(depth_json.read_text(encoding="utf-8"))
+            self.assertEqual(depth_doc["schema"], "ass-studio.surface-depth.v1")
+            self.assertEqual(depth_doc["normal_convention"], "toward_camera_pos_z")
+            self.assertEqual(len(depth_doc["frames"]), 2)
+            center_n = depth_doc["frames"][0]["normals"][6][6]
+            self.assertGreater(center_n[2], 0.8)
+
+            # 3. Feed directly into surface_warp.py project (depth_mesh + shading + --fold-title)
+            proj_spec = {
+                "surface": "depth_mesh",
+                "render_mode": "vector",
+                "style": "Sign_Surface",
+                "drawing": "m 0 0 l 120 0 120 40 0 40 c",
+                "depth_json": str(depth_json),
+                "shading": True,
+                "light_dir": [0.5, -0.2, 0.84],
+                "ambient": 0.25,
+                "base_color_rgb": [220, 230, 240],
+                "normal_cull_cos": 0.10,
+                "slug": "dome",
+            }
+            spec_path = td_p / "depth_mesh_spec.json"
+            spec_path.write_text(json.dumps(proj_spec), encoding="utf-8")
+            surface_ass = td_p / "depth_surface.ass"
+            surface_rep = td_p / "depth_surface.json"
+
+            p_surf = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "surface_warp.py"),
+                    "project", str(spec_path),
+                    "--template-ass", str(master_ass),
+                    "--fold-title", "Depth Dome",
+                    "--output-ass", str(surface_ass),
+                    "--output", str(surface_rep),
+                    "--force", "--compact",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(len(p_surf.stdout.strip().splitlines()), 1)
+            surf_text = surface_ass.read_text(encoding="utf-8")
+            self.assertIn("_aegi_folddata", surf_text)
+            self.assertIn("SURF:dome", surf_text)
+            self.assertIn("FOLD:03_SURFACE", surf_text)
+            self.assertIn("\\1c&H", surf_text)
+            _assert_preserved_headers(self, ass_tools.Document.read(surface_ass))
+            _assert_extradata_ids_clean(self, surf_text)
+
+            # 4. Passes ass_organize.py lint --strict
+            p_lint = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "ass_organize.py"),
+                    "lint", str(surface_ass),
+                    "--strict", "--compact",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(len(p_lint.stdout.strip().splitlines()), 1)
+            lint_res = json.loads(p_lint.stdout)
+            self.assertEqual(lint_res["status"], "PASS")
+            self.assertEqual(lint_res["error_count"], 0)
+            self.assertEqual(lint_res["warning_count"], 0)
+            self.assertEqual(lint_res["issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
