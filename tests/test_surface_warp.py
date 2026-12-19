@@ -389,7 +389,8 @@ class TestSurfaceWarpCLIAndPreservation(unittest.TestCase):
             self.assertIn("ScaledBorderAndShadow: yes", out_txt)
             self.assertIn("keep-me", out_txt)
             self.assertIn("SURF:can.fill", out_txt)
-            self.assertIn("FOLD:03_SURFACE/", out_txt)
+            self.assertIn("FOLD:03_SURFACE", out_txt)
+            self.assertIn("_aegi_folddata", out_txt)
 
             # Refuse overwrite without --force
             pf = subprocess.run(
