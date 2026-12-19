@@ -285,6 +285,8 @@ def _write_ass_output(
         wrapped, extra_lines, fold_mode = _wrap_ass_lines_with_fold(
             lines, fold_title=fold_title, group_key=group_key, collapsed=collapsed
         )
+        wrapped = [ln.rstrip("\r\n") for ln in wrapped]
+        extra_lines = [ln.rstrip("\r\n") for ln in extra_lines]
         # Insert before next section after [Events] (e.g. [Aegisub Extradata] or [Fonts])
         ev_idx = text.find("[Events]")
         if ev_idx == -1:
@@ -304,11 +306,22 @@ def _write_ass_output(
                     block = block + nl
                 new_text = prefix + block + text[insert_pos:]
         if extra_lines:
-            if "[Aegisub Extradata]" in new_text:
-                sep = "" if new_text.endswith(("\n", "\r\n")) else nl
-                new_text = new_text + sep + nl.join(extra_lines) + nl
+            ed_hdr = "[Aegisub Extradata]"
+            ed_idx = new_text.find(ed_hdr)
+            ed_block = nl.join(extra_lines) + nl
+            if ed_idx != -1:
+                after_ed = new_text.find("\n[", ed_idx + len(ed_hdr))
+                if after_ed == -1:
+                    sep = "" if new_text.endswith(("\n", "\r\n")) else nl
+                    new_text = new_text + sep + ed_block
+                else:
+                    ed_insert = after_ed + 1
+                    ed_prefix = new_text[:ed_insert]
+                    if not ed_prefix.endswith(("\n\n", "\r\n\r\n")):
+                        ed_block = ed_block + nl
+                    new_text = ed_prefix + ed_block + new_text[ed_insert:]
             else:
-                new_text = new_text.rstrip("\r\n") + nl + nl + "[Aegisub Extradata]" + nl + nl.join(extra_lines) + nl
+                new_text = new_text.rstrip("\r\n") + nl + nl + ed_hdr + nl + ed_block
         out_bytes = bom + new_text.encode("utf-8", errors="surrogateescape")
         out_ass.write_bytes(out_bytes)
         return {"mode": f"template_append:{fold_mode}", "path": str(out_ass), "bytes": len(out_bytes)}
@@ -316,12 +329,11 @@ def _write_ass_output(
     wrapped, extra_lines, fold_mode = _wrap_ass_lines_with_fold(
         lines, fold_title=fold_title, group_key=group_key, collapsed=collapsed
     )
-    parts = list(wrapped)
-    if extradata_lines:
-        extra_lines = list(extradata_lines) + list(extra_lines)
+    parts = [ln.rstrip("\r\n") for ln in wrapped]
+    extra_clean = [ln.rstrip("\r\n") for ln in (list(extradata_lines or []) + list(extra_lines))]
     content = "\n".join(parts) + ("\n" if parts else "")
-    if extra_lines:
-        content += "\n[Aegisub Extradata]\n" + "\n".join(extra_lines) + "\n"
+    if extra_clean:
+        content += "\n[Aegisub Extradata]\n" + "\n".join(extra_clean) + "\n"
     out_ass.write_text(content, encoding="utf-8")
     return {"mode": f"lines_only:{fold_mode}", "path": str(out_ass), "line_count": len(parts)}
 

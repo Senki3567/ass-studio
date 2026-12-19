@@ -408,6 +408,65 @@ class TestSurfaceWarpCLIAndPreservation(unittest.TestCase):
                 finally:
                     renderer.close()
 
+    def test_write_ass_output_strips_trailing_newlines_and_inserts_extradata_in_section(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_wrapped = [
+                "Comment: 0,0:00:00.00,0:00:00.00,Default,FOLD:03_SURFACE,0,0,0,fold_open,{=1}=== Bottle (1) ===\n",
+                "Dialogue: 0,0:00:00.00,0:00:00.04,Default,SURF:bottle.fill,0,0,0,,test\r\n",
+                "Comment: 0,0:00:00.00,0:00:00.00,Default,FOLD:03_SURFACE,0,0,0,fold_close,{=2}=== /Bottle ===\n",
+            ]
+            fake_extra = [
+                "Data: 1,_aegi_folddata,e0;1;1\n",
+                "Data: 2,_aegi_folddata,e1;1;1\r\n",
+            ]
+            out_lines = td_p / "lines_only.ass"
+            with mock.patch.object(
+                surface_warp,
+                "_wrap_ass_lines_with_fold",
+                return_value=(fake_wrapped, fake_extra, "ass_organize_aegisub"),
+            ):
+                surface_warp._write_ass_output(
+                    out_lines,
+                    ["Dialogue: 0,0:00:00.00,0:00:00.04,Default,SURF:bottle.fill,0,0,0,,test"],
+                    fold_title="Bottle",
+                )
+            txt = out_lines.read_text(encoding="utf-8")
+            self.assertNotIn("\n\nData:", txt)
+            ev_block, ed_block = txt.split("\n\n[Aegisub Extradata]\n")
+            self.assertNotIn("\n\n", ev_block)
+            self.assertNotIn("\n\n", ed_block.rstrip("\n"))
+
+            # Verify fallback template append inserts inside [Aegisub Extradata] before [Fonts]
+            tpl_p = td_p / "tpl_fonts.ass"
+            tpl_p.write_text(
+                "[Script Info]\nScriptType: v4.00+\n\n"
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:00.00,0:00:01.00,Default,DLG:A,0,0,0,,Hi\n\n"
+                "[Aegisub Extradata]\nData: 1,a-mo,e{}\n\n"
+                "[Fonts]\nfontname: FakeFont.ttf\n",
+                encoding="utf-8",
+            )
+            out_tpl = td_p / "out_tpl.ass"
+            with mock.patch.dict(sys.modules, {"ass_organize": None}), mock.patch.object(
+                surface_warp,
+                "_wrap_ass_lines_with_fold",
+                return_value=(fake_wrapped, fake_extra, "comment_only_fallback"),
+            ):
+                surface_warp._write_ass_output(
+                    out_tpl,
+                    ["Dialogue: 0,0:00:00.00,0:00:00.04,Default,SURF:bottle.fill,0,0,0,,test"],
+                    template_ass=tpl_p,
+                    fold_title="Bottle",
+                )
+            tpl_txt = out_tpl.read_text(encoding="utf-8")
+            ed_pos = tpl_txt.index("[Aegisub Extradata]")
+            data_pos = tpl_txt.index("_aegi_folddata")
+            fonts_pos = tpl_txt.index("[Fonts]")
+            self.assertLess(ed_pos, data_pos)
+            self.assertLess(data_pos, fonts_pos)
+
 
 if __name__ == "__main__":
     unittest.main()
