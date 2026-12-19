@@ -72,6 +72,7 @@ WORKER_REGISTRY: dict[str, dict[str, Any]] = {
     "audio": {"rel_path": "colab_workers/audio_align_worker.py", "default_args": [], "sibling_deps": []},
     "mesh-track": {"rel_path": "colab_workers/mesh_track_roto_worker.py", "default_args": ["--task", "mesh-track"], "sibling_deps": []},
     "roto": {"rel_path": "colab_workers/mesh_track_roto_worker.py", "default_args": ["--task", "roto"], "sibling_deps": []},
+    "depth-surface": {"rel_path": "colab_workers/surface_depth_worker.py", "default_args": [], "sibling_deps": []},
     "ocr-sr": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "ocr-sr"], "sibling_deps": []},
     "sign-scan": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "sign-scan"], "sibling_deps": []},
     "param-opt": {
@@ -240,7 +241,7 @@ def build_worker_plan(
         raise ValueError(f"Worker script missing: {worker_path}")
 
     fwd_args = list(meta["default_args"]) + list(worker_args or [])
-    if worker in ("audio", "mesh-track", "roto", "ocr-sr", "sign-scan") and "--cache-dir" not in fwd_args:
+    if worker in ("audio", "mesh-track", "roto", "depth-surface", "ocr-sr", "sign-scan") and "--cache-dir" not in fwd_args:
         fwd_args.extend(["--cache-dir", drive_cache])
 
     sibling_uploads = [
