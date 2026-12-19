@@ -117,4 +117,5 @@ python3 scripts/ass_tools.py compare ep.ass ep_clipped.ass --compact
 2. **Nháy 1 frame (empty spike) / lỗ thủng bên trong mask**: bật `--track-cc`, `--fill-holes` (flood-fill lỗ trong mà vẫn **giữ nguyên góc lõm ngoài**, tốt hơn `--morph-close 5`), `--temporal-window 3` (tự reset tại hard cut khi `IoU < --cut-iou`).
 3. **Bùng nổ số đỉnh gây lag `libass`/JASSUB**: đặt `--max-vertices 200` (tự tăng `epsilon` RDP từng bước); nếu cần cong mượt ít đỉnh hơn, bật `--vector-backend vtracer` (khi đã cài `vtracer`).
 4. **Hở mép anti-alias khi `\iclip`**: thêm `--dilate-px 1` (hoặc `2` nếu nhân vật có motion blur mạnh); kiểm tra trực tiếp trên `contact_sheet.png` và frame native 1:1.
-5. **Đảo nhầm `\clip` vs `\iclip`**: `\iclip(mask)` **ẩn** vùng trong mask (dùng khi vật thể che chữ); `\clip(mask)` **chỉ hiện** vùng trong mask (dùng khi chữ nằm trong vật thể).
+5. **Vật thể tiền cảnh bị out-of-focus (DoF blur) khi nét lấy vào sign hậu cảnh**: quầng blur loang rộng ra ngoài biên thực, nếu cắt `\iclip` sát rìa ngoài quầng blur sẽ làm lộ nền gốc phía sau halo — tăng nhẹ `--erode-px` để ăn sâu hơn một chút vào lõi đặc của vật thể (chấp nhận tỉa nhẹ phần rìa mờ).
+6. **Đảo nhầm `\clip` vs `\iclip`**: `\iclip(mask)` **ẩn** vùng trong mask (dùng khi vật thể che chữ); `\clip(mask)` **chỉ hiện** vùng trong mask (dùng khi chữ nằm trong vật thể).

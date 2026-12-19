@@ -8,10 +8,16 @@ helmets, cloth, fluttering flags):
   mesh-track  Local CPU non-rigid grid tracker (PyrLK + dense DIS optical flow +
               temporal smoothing + visibility/Jacobian health diagnostics). Emits
               `ass-studio.mesh-track.v1` compatible with `tps-warp` / `per-char-warp`.
-  project     Parametric 3D curved surface projector (`cylinder`, `sphere`, `bicubic_fbf`)
-              with FBF yaw/pitch/roll/radius/squash-stretch keyframes, optional 2D
-              carrier-track composition, adaptive cubic Bezier subdivision, limb culling,
-              optional Lambertian OKLab shading, and `vector` / `per-char` emission.
+  project     Parametric 3D curved surface projector (`cylinder`, `sphere`,
+              `bicubic_fbf`, `dense_mesh`, `ribbon_fbf`) with FBF keyframes,
+              optional 2D carrier-track composition, adaptive cubic Bezier
+              subdivision, automatic hole-safe unified-surface chunk splitting,
+              limb culling, optional Lambertian OKLab shading, and `vector` /
+              `per-char` emission.
+  auto-ribbon Automated deterministic ribbon extraction pipeline (cadence
+              deduplication, dense N-col centerline/bound extraction, height
+              regularization, optional crease-preserving paint-over, stability
+              metrics, and all-unique-frames QA contact sheet PNG).
   adhere      End-to-end non-rigid mesh adhesion (`tps` / `per-char`) with explicit
               glyph-to-ROI/UV alignment (fixes the `(0,0)` vs screen-ROI TPS coordinate
               mismatch), temporal mesh smoothing, real `fontTools` glyph advances, and
@@ -1012,6 +1018,493 @@ def _eval_bicubic_4x4(u01: float, v01: float, grid_4x4) -> tuple[float, float]:
     return float(pt[0]), float(pt[1])
 
 
+def _catmull_rom_blend(p0, p1, p2, p3, f: float):
+    f2 = f * f
+    f3 = f2 * f
+    return 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * f
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3
+    )
+
+
+def _catmull_rom_1d(arr, t01: float):
+    """Evaluate uniform Catmull-Rom spline with linear ghost endpoints for `arr` shape (N, ...)."""
+    np = _numpy()
+    n = int(arr.shape[0])
+    if n == 1:
+        return arr[0].copy()
+    t = max(0.0, min(1.0, float(t01)))
+    if n == 2:
+        return (1.0 - t) * arr[0] + t * arr[1]
+    s = t * (n - 1)
+    i = min(int(math.floor(s)), n - 2)
+    f = s - i
+    p1 = arr[i]
+    p2 = arr[i + 1]
+    p0 = (2.0 * arr[0] - arr[1]) if i == 0 else arr[i - 1]
+    p3 = (2.0 * arr[-1] - arr[-2]) if i + 2 >= n else arr[i + 2]
+    return _catmull_rom_blend(p0, p1, p2, p3, f)
+
+
+def _eval_dense_mesh(u01: float, v01: float, grid_mesh, interp: str = "catmull_rom") -> tuple[float, float]:
+    """Evaluate arbitrary (Nv, Nu, 2) row-major `[row=v][col=u]` mesh at (u01, v01).
+
+    Supports smooth C1 `catmull_rom` (O(1) local 4x4 window, exact node interpolation)
+    and piecewise `bilinear` interpolation.
+    """
+    np = _numpy()
+    nv, nu = int(grid_mesh.shape[0]), int(grid_mesh.shape[1])
+    u = max(0.0, min(1.0, float(u01)))
+    v = max(0.0, min(1.0, float(v01)))
+    mode = str(interp or "catmull_rom").lower()
+
+    if mode == "bilinear" or (nv == 2 and nu == 2):
+        su = u * (nu - 1)
+        sv = v * (nv - 1)
+        iu = min(int(math.floor(su)), nu - 2)
+        iv = min(int(math.floor(sv)), nv - 2)
+        fu = su - iu
+        fv = sv - iv
+        top = (1.0 - fu) * grid_mesh[iv, iu] + fu * grid_mesh[iv, iu + 1]
+        bot = (1.0 - fu) * grid_mesh[iv + 1, iu] + fu * grid_mesh[iv + 1, iu + 1]
+        pt = (1.0 - fv) * top + fv * bot
+        return float(pt[0]), float(pt[1])
+
+    if mode != "catmull_rom":
+        raise ValueError(f"Unsupported dense_mesh interp {interp!r} (choose catmull_rom or bilinear)")
+
+    # O(1) separable Catmull-Rom: evaluate along u on the up to 4 active rows, then along v.
+    sv = v * (nv - 1)
+    iv = min(int(math.floor(sv)), nv - 2)
+    fv = sv - iv
+
+    def _row_u(row_arr):
+        return _catmull_rom_1d(row_arr, u)
+
+    r1 = _row_u(grid_mesh[iv])
+    r2 = _row_u(grid_mesh[iv + 1])
+    if nv == 2:
+        pt = (1.0 - fv) * r1 + fv * r2
+        return float(pt[0]), float(pt[1])
+    r0 = (2.0 * r1 - r2) if iv == 0 else _row_u(grid_mesh[iv - 1])
+    r3 = (2.0 * r2 - r1) if iv + 2 >= nv else _row_u(grid_mesh[iv + 2])
+    pt = _catmull_rom_blend(r0, r1, r2, r3, fv)
+    return float(pt[0]), float(pt[1])
+
+
+def _smooth_1d_gaussian(arr, sigma: float):
+    """Pure-NumPy edge-padded 1D Gaussian filter along axis 0."""
+    np = _numpy()
+    a = np.asarray(arr, dtype=float)
+    sig = float(sigma)
+    if sig <= 1e-4 or a.shape[0] < 3:
+        return a.copy()
+    radius = max(1, int(math.ceil(sig * 3.0)))
+    xs = np.arange(-radius, radius + 1, dtype=float)
+    kernel = np.exp(-0.5 * (xs / sig) ** 2)
+    kernel /= np.sum(kernel)
+    if a.ndim == 1:
+        padded = np.pad(a, radius, mode="edge")
+        return np.convolve(padded, kernel, mode="valid")
+    out = np.empty_like(a)
+    for col in range(a.shape[1]):
+        padded = np.pad(a[:, col], radius, mode="edge")
+        out[:, col] = np.convolve(padded, kernel, mode="valid")
+    return out
+
+
+def _regularize_ribbon_heights(
+    h_raw,
+    *,
+    mode: str = "regularized",
+    smooth_frac: float = 0.22,
+    max_height_ratio: float = 1.20,
+    target_height: float | None = None,
+):
+    """Regularize local ribbon heights so cloth folds/sleeves never balloon letters."""
+    np = _numpy()
+    h = np.maximum(1.0, np.asarray(h_raw, dtype=float))
+    h_mode = str(mode or "regularized").lower()
+    if h_mode == "raw":
+        return h
+    h_med = float(target_height) if (target_height is not None and float(target_height) > 0.0) else float(np.median(h))
+    h_med = max(1.0, h_med)
+    if h_mode == "constant":
+        return np.full_like(h, h_med)
+    if h_mode != "regularized":
+        raise ValueError(f"Unsupported height_mode {mode!r} (choose regularized, constant, raw)")
+    # Clip extreme spikes before smoothing so hand/sleeve outliers don't skew the mean.
+    h_clip = np.clip(h, h_med / 2.2, h_med * 2.2)
+    sigma_idx = max(0.0, float(smooth_frac)) * max(1, h.shape[0] - 1)
+    h_sm = _smooth_1d_gaussian(h_clip, sigma_idx)
+    ratio = max(1.0, float(max_height_ratio))
+    half_log = math.sqrt(ratio)
+    return np.clip(h_sm, max(1.0, h_med / half_log), h_med * half_log)
+
+
+def _sample_polyline_catmull(pts, n_samples: int):
+    np = _numpy()
+    p = np.asarray(pts, dtype=float)
+    if p.shape[0] < 2:
+        raise ValueError("Ribbon polyline requires at least 2 points")
+    ts = np.linspace(0.0, 1.0, max(2, int(n_samples)))
+    return np.asarray([_catmull_rom_1d(p, float(t)) for t in ts], dtype=float)
+
+
+def _build_ribbon_table(
+    frame_ribbon: dict[str, Any],
+    *,
+    height_mode: str = "regularized",
+    height_smooth: float = 0.22,
+    max_height_ratio: float = 1.20,
+    target_height: float | None = None,
+    normal_mode: str = "perpendicular",
+    dense_samples: int = 256,
+) -> dict[str, Any]:
+    """Build exact arc-length parameterized ribbon lookup table from `top`+`bottom` or `centerline`+`height`."""
+    np = _numpy()
+    chord_raw = None
+    explicit_normals = None
+
+    if frame_ribbon.get("top") is not None and frame_ribbon.get("bottom") is not None:
+        top = np.asarray(frame_ribbon["top"], dtype=float)
+        bot = np.asarray(frame_ribbon["bottom"], dtype=float)
+        if top.ndim != 2 or top.shape[1] != 2 or bot.shape != top.shape or top.shape[0] < 2:
+            raise ValueError(f"Ribbon top/bottom must have matching shape (N>=2, 2); got {top.shape} and {bot.shape}")
+        center_raw = 0.5 * (top + bot)
+        chord_raw = bot - top
+        h_raw = np.linalg.norm(chord_raw, axis=1)
+    elif frame_ribbon.get("centerline") is not None:
+        center_raw = np.asarray(frame_ribbon["centerline"], dtype=float)
+        if center_raw.ndim != 2 or center_raw.shape[1] != 2 or center_raw.shape[0] < 2:
+            raise ValueError(f"Ribbon centerline must have shape (N>=2, 2); got {center_raw.shape}")
+        h_val = frame_ribbon.get("height", 80.0)
+        if np.ndim(h_val) == 0:
+            h_raw = np.full((center_raw.shape[0],), max(1.0, float(h_val)), dtype=float)
+        else:
+            h_raw = np.asarray(h_val, dtype=float)
+            if h_raw.shape != (center_raw.shape[0],):
+                raise ValueError(f"Ribbon height length {h_raw.shape} must match centerline length {center_raw.shape[0]}")
+        if frame_ribbon.get("normals") is not None:
+            explicit_normals = np.asarray(frame_ribbon["normals"], dtype=float)
+            if explicit_normals.shape != center_raw.shape:
+                raise ValueError(f"Ribbon normals shape {explicit_normals.shape} must match centerline {center_raw.shape}")
+    else:
+        raise ValueError("Ribbon frame requires ('top' and 'bottom') or 'centerline' (+ optional 'height'/'normals')")
+
+    n_dense = max(int(dense_samples), int(center_raw.shape[0]) * 12)
+    c_dense = _sample_polyline_catmull(center_raw, n_dense)
+    t_param = np.linspace(0.0, 1.0, center_raw.shape[0])
+    t_dense = np.linspace(0.0, 1.0, n_dense)
+    h_dense_raw = np.interp(t_dense, t_param, h_raw)
+
+    # Exact cumulative arc-length along the smooth centerline
+    diffs = np.diff(c_dense, axis=0)
+    seg_lens = np.linalg.norm(diffs, axis=1)
+    s_grid = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_len = float(s_grid[-1])
+    if total_len < 1e-4:
+        raise ValueError("Ribbon centerline has zero arc length")
+
+    # Unit tangents via central differences
+    tang = np.zeros_like(c_dense)
+    tang[0] = c_dense[1] - c_dense[0]
+    tang[-1] = c_dense[-1] - c_dense[-2]
+    if n_dense > 2:
+        tang[1:-1] = c_dense[2:] - c_dense[:-2]
+    t_norms = np.linalg.norm(tang, axis=1, keepdims=True)
+    tang = tang / np.maximum(1e-9, t_norms)
+
+    # Smooth unit normals (screen y-down: (-ty, tx) points "down" for left->right tangent)
+    n_mode = str(normal_mode or "perpendicular").lower()
+    if explicit_normals is not None:
+        nx = np.interp(t_dense, t_param, explicit_normals[:, 0])
+        ny = np.interp(t_dense, t_param, explicit_normals[:, 1])
+        normals = np.stack([nx, ny], axis=1)
+        normals = normals / np.maximum(1e-9, np.linalg.norm(normals, axis=1, keepdims=True))
+    elif n_mode == "vertical_chord" and chord_raw is not None:
+        cx = np.interp(t_dense, t_param, chord_raw[:, 0])
+        cy = np.interp(t_dense, t_param, chord_raw[:, 1])
+        chord_d = _smooth_1d_gaussian(np.stack([cx, cy], axis=1), max(1.0, n_dense * 0.02))
+        normals = chord_d / np.maximum(1e-9, np.linalg.norm(chord_d, axis=1, keepdims=True))
+    else:
+        if n_mode not in ("perpendicular", "vertical_chord"):
+            raise ValueError(f"Unsupported normal_mode {normal_mode!r} (choose perpendicular or vertical_chord)")
+        normals = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
+        # Lightly smooth tangents/normals so sharp S-waves stay visually organic
+        normals = _smooth_1d_gaussian(normals, max(0.0, n_dense * 0.015))
+        normals = normals / np.maximum(1e-9, np.linalg.norm(normals, axis=1, keepdims=True))
+        if chord_raw is not None:
+            chord_mid = np.stack([
+                np.interp(t_dense, t_param, chord_raw[:, 0]),
+                np.interp(t_dense, t_param, chord_raw[:, 1]),
+            ], axis=1)
+            dot_med = float(np.median(np.sum(normals * chord_mid, axis=1)))
+            if dot_med < 0.0:
+                normals = -normals
+        elif float(np.median(normals[:, 1])) < 0.0:
+            normals = -normals
+
+    # Regularize heights parameterized by uniform arc-length so smoothing is metric-consistent
+    s_uniform = np.linspace(0.0, total_len, n_dense)
+    h_u = np.interp(s_uniform, s_grid, h_dense_raw)
+    h_u_reg = _regularize_ribbon_heights(
+        h_u,
+        mode=height_mode,
+        smooth_frac=height_smooth,
+        max_height_ratio=max_height_ratio,
+        target_height=target_height,
+    )
+    h_reg = np.interp(s_grid, s_uniform, h_u_reg)
+    return {
+        "s_grid": s_grid,
+        "length": total_len,
+        "center": c_dense,
+        "tangent": tang,
+        "normal": normals,
+        "height": h_reg,
+        "height_median": float(np.median(h_reg)),
+        "height_raw_median": float(np.median(h_raw)),
+    }
+
+
+def _eval_ribbon_point(table: dict[str, Any], s_pt: float, v_off: float, h_scale: float = 1.0) -> tuple[float, float]:
+    """Evaluate a point at arc-length `s_pt` and normalized offset `v_off` (in [-0.5, 0.5]) on a ribbon table."""
+    np = _numpy()
+    s_grid = table["s_grid"]
+    total_len = table["length"]
+    if s_pt < 0.0:
+        cx, cy = table["center"][0] + s_pt * table["tangent"][0]
+        nx, ny = table["normal"][0]
+        h_loc = float(table["height"][0])
+    elif s_pt > total_len:
+        cx, cy = table["center"][-1] + (s_pt - total_len) * table["tangent"][-1]
+        nx, ny = table["normal"][-1]
+        h_loc = float(table["height"][-1])
+    else:
+        cx = float(np.interp(s_pt, s_grid, table["center"][:, 0]))
+        cy = float(np.interp(s_pt, s_grid, table["center"][:, 1]))
+        nx = float(np.interp(s_pt, s_grid, table["normal"][:, 0]))
+        ny = float(np.interp(s_pt, s_grid, table["normal"][:, 1]))
+        nlen = math.hypot(nx, ny)
+        if nlen > 1e-9:
+            nx /= nlen
+            ny /= nlen
+        h_loc = float(np.interp(s_pt, s_grid, table["height"]))
+    off = float(v_off) * h_loc * float(h_scale)
+    return cx + off * nx, cy + off * ny
+
+
+def _interp_ribbon_frame(kf_a: dict[str, Any], kf_b: dict[str, Any], u: float) -> dict[str, Any]:
+    """Linearly interpolate two ribbon keyframe dicts when vertex counts match."""
+    np = _numpy()
+    if u <= 0.0:
+        return kf_a
+    if u >= 1.0:
+        return kf_b
+    if kf_a.get("top") is not None and kf_a.get("bottom") is not None and kf_b.get("top") is not None and kf_b.get("bottom") is not None:
+        ta, tb = np.asarray(kf_a["top"], dtype=float), np.asarray(kf_b["top"], dtype=float)
+        ba, bb = np.asarray(kf_a["bottom"], dtype=float), np.asarray(kf_b["bottom"], dtype=float)
+        if ta.shape == tb.shape and ba.shape == bb.shape:
+            return {"top": ta + u * (tb - ta), "bottom": ba + u * (bb - ba)}
+    if kf_a.get("centerline") is not None and kf_b.get("centerline") is not None:
+        ca, cb = np.asarray(kf_a["centerline"], dtype=float), np.asarray(kf_b["centerline"], dtype=float)
+        if ca.shape == cb.shape:
+            ha = np.asarray(kf_a.get("height", 80.0), dtype=float)
+            hb = np.asarray(kf_b.get("height", 80.0), dtype=float)
+            if ha.ndim == 0:
+                ha = np.full((ca.shape[0],), float(ha))
+            if hb.ndim == 0:
+                hb = np.full((cb.shape[0],), float(hb))
+            out: dict[str, Any] = {"centerline": ca + u * (cb - ca), "height": ha + u * (hb - ha)}
+            if kf_a.get("normals") is not None and kf_b.get("normals") is not None:
+                na, nb = np.asarray(kf_a["normals"], dtype=float), np.asarray(kf_b["normals"], dtype=float)
+                if na.shape == nb.shape:
+                    out["normals"] = na + u * (nb - na)
+            return out
+    return kf_a if u < 0.5 else kf_b
+
+
+def _point_in_poly_even_odd(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        if (y2 > py) != (y1 > py):
+            x_int = (x1 - x2) * (py - y2) / (y1 - y2) + x2
+            if px < x_int:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
+def _split_drawing_into_components(drawing_str: str, p_scale: int = 1) -> list[dict[str, Any]]:
+    """Split an ASS drawing into hole-safe glyph components ordered left-to-right.
+
+    Uses exact even-odd point-in-polygon nesting so inner letter holes (A, D, Đ, O, R, B...)
+    ALWAYS remain grouped with their outer contour while neighboring characters stay separable
+    for balanced `max_cmds_per_frame` chunking.
+    """
+    ms = _motion_studio()
+    scale_f = float(1 << (max(1, int(p_scale)) - 1))
+    cmds = ms._expand_drawing_commands(drawing_str)
+    if not cmds:
+        return []
+
+    subpaths: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    for c in cmds:
+        if c["cmd"] in ("m", "n") and cur:
+            subpaths.append(cur)
+            cur = [c]
+        else:
+            cur.append(c)
+    if cur:
+        subpaths.append(cur)
+    if len(subpaths) == 1:
+        return [{"cmds": subpaths[0], "cmd_count": len(subpaths[0]), "x_center": 0.0}]
+
+    # Extract bbox + sampled polyline per subpath for exact nesting tests
+    meta: list[dict[str, Any]] = []
+    for sp in subpaths:
+        poly: list[tuple[float, float]] = []
+        all_pts: list[tuple[float, float]] = []
+        prev: tuple[float, float] | None = None
+        for c in sp:
+            kind = c["cmd"]
+            if kind in ("m", "n", "l"):
+                pt = (float(c["pts"][0][0]) / scale_f, float(c["pts"][0][1]) / scale_f)
+                poly.append(pt)
+                all_pts.append(pt)
+                prev = pt
+            elif kind == "b":
+                p1 = (float(c["pts"][0][0]) / scale_f, float(c["pts"][0][1]) / scale_f)
+                p2 = (float(c["pts"][1][0]) / scale_f, float(c["pts"][1][1]) / scale_f)
+                p3 = (float(c["pts"][2][0]) / scale_f, float(c["pts"][2][1]) / scale_f)
+                all_pts.extend((p1, p2, p3))
+                if prev is not None:
+                    for t in (0.25, 0.5, 0.75, 1.0):
+                        u = 1.0 - t
+                        bx = u**3 * prev[0] + 3 * u**2 * t * p1[0] + 3 * u * t**2 * p2[0] + t**3 * p3[0]
+                        by = u**3 * prev[1] + 3 * u**2 * t * p1[1] + 3 * u * t**2 * p2[1] + t**3 * p3[1]
+                        poly.append((bx, by))
+                else:
+                    poly.append(p3)
+                prev = p3
+        if not all_pts:
+            continue
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
+        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+        area = (xmax - xmin) * (ymax - ymin)
+        meta.append({
+            "cmds": sp,
+            "poly": poly,
+            "bbox": (xmin, ymin, xmax, ymax),
+            "area": area,
+            "cx": 0.5 * (xmin + xmax),
+            "cy": 0.5 * (ymin + ymax),
+        })
+
+    n = len(meta)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # Sort descending by bbox area so candidate containers are checked cleanly
+    order = sorted(range(n), key=lambda idx: meta[idx]["area"], reverse=True)
+    tol = 0.5
+    for pos, ia in enumerate(order):
+        ax0, ay0, ax1, ay1 = meta[ia]["bbox"]
+        apoly = meta[ia]["poly"]
+        if len(apoly) < 3:
+            continue
+        for ib in order[pos + 1:]:
+            if _find(ia) == _find(ib):
+                continue
+            bx0, by0, bx1, by1 = meta[ib]["bbox"]
+            if bx0 < ax0 - tol or bx1 > ax1 + tol or by0 < ay0 - tol or by1 > ay1 + tol:
+                continue
+            bpoly = meta[ib]["poly"]
+            if not bpoly:
+                continue
+            # Check a vertex (and midpoint fallback) of inner contour inside outer contour
+            px, py = bpoly[0]
+            if _point_in_poly_even_odd(px, py, apoly):
+                _union(ia, ib)
+            elif len(bpoly) >= 2:
+                mx, my = bpoly[len(bpoly) // 2]
+                if _point_in_poly_even_odd(mx, my, apoly):
+                    _union(ia, ib)
+
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for idx in range(n):
+        groups.setdefault(_find(idx), []).append(meta[idx])
+
+    components: list[dict[str, Any]] = []
+    for members in groups.values():
+        merged_cmds: list[dict[str, Any]] = []
+        xmin = min(m["bbox"][0] for m in members)
+        xmax = max(m["bbox"][2] for m in members)
+        ymin = min(m["bbox"][1] for m in members)
+        ymax = max(m["bbox"][3] for m in members)
+        for m in members:
+            merged_cmds.extend(m["cmds"])
+        components.append({
+            "cmds": merged_cmds,
+            "cmd_count": len(merged_cmds),
+            "x_center": 0.5 * (xmin + xmax),
+            "y_center": 0.5 * (ymin + ymax),
+            "bbox": (xmin, ymin, xmax, ymax),
+        })
+    components.sort(key=lambda c: (c["x_center"], c["y_center"]))
+    return components
+
+
+def _pack_balanced_chunks(comp_cmd_lists: list[list[dict[str, Any]]], max_cmds: int) -> list[list[dict[str, Any]]]:
+    """Greedily pack ordered glyph component command lists into balanced chunks <= `max_cmds`."""
+    total = sum(len(cl) for cl in comp_cmd_lists)
+    if total <= max_cmds or len(comp_cmd_lists) <= 1:
+        merged: list[dict[str, Any]] = []
+        for cl in comp_cmd_lists:
+            merged.extend(cl)
+        return [merged] if merged else []
+    n_target = max(2, int(math.ceil(total / max(1, max_cmds))))
+    target_size = total / float(n_target)
+    chunks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    for idx, cl in enumerate(comp_cmd_lists):
+        if cur and (len(cur) + len(cl) > max_cmds):
+            chunks.append(cur)
+            cur = list(cl)
+            continue
+        remaining_after = len(comp_cmd_lists) - idx - 1
+        chunks_needed_after = max(0, n_target - len(chunks) - 1)
+        if cur and chunks_needed_after > 0 and remaining_after >= chunks_needed_after:
+            # Split near balanced target if staying well within budget
+            if abs((len(cur) + len(cl)) - target_size) > abs(len(cur) - target_size) and len(cur) >= 0.45 * target_size:
+                chunks.append(cur)
+                cur = list(cl)
+                continue
+        cur.extend(cl)
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def _apply_carrier_matrix(mat: Sequence[Sequence[float]], x: float, y: float) -> tuple[float, float]:
     w = mat[2][0] * x + mat[2][1] * y + mat[2][2]
     if abs(w) < 1e-10:
@@ -1119,12 +1612,19 @@ def _resolve_base_drawing(spec: dict[str, Any], p_scale: int, precision: int) ->
 
 
 def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
-    """Project text or vector drawing onto a curved 3D surface (`cylinder`/`sphere`/`bicubic_fbf`) FBF."""
+    """Project text or vector drawing onto a curved 3D/non-rigid surface FBF.
+
+    Supported `surface` values: `cylinder`, `sphere`, `bicubic_fbf`, `dense_mesh`, `ribbon_fbf`.
+    Automatically splits vector drawings exceeding `max_cmds_per_frame` into balanced,
+    hole-safe glyph chunks that ALL warp through the exact same unified surface & UV layout.
+    """
     np = _numpy()
     ms = _motion_studio()
     surface = str(spec.get("surface", "cylinder")).lower()
-    if surface not in ("cylinder", "sphere", "bicubic_fbf"):
-        raise ValueError(f"Unsupported surface {surface!r} (choose cylinder, sphere, bicubic_fbf)")
+    if surface not in ("cylinder", "sphere", "bicubic_fbf", "dense_mesh", "ribbon_fbf"):
+        raise ValueError(
+            f"Unsupported surface {surface!r} (choose cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf)"
+        )
     render_mode = str(spec.get("render_mode", "vector")).lower()
     if render_mode not in ("vector", "per-char"):
         raise ValueError(f"Unsupported render_mode {render_mode!r} (choose vector or per-char)")
@@ -1135,6 +1635,7 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     max_curve_err = float(spec.get("max_curve_err", 0.5))
     max_depth = int(spec.get("max_depth", 5))
     max_cmds = int(spec.get("max_cmds_per_frame", 600))
+    auto_chunk = bool(spec.get("auto_chunk", True))
     camera_dist = float(spec.get("camera_dist", CAMERA_DIST_DEFAULT))
     cull_cos = float(spec.get("cull_nz_threshold", -0.05))  # nz < 0 faces camera; cull when nz > cull_cos
     enable_shading = bool(spec.get("lambert_shading", False))
@@ -1146,6 +1647,23 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     slug = _sanitize_slug(spec.get("slug") or spec.get("id") or surface)
     actor_fill = _resolve_actor(spec.get("actor"), slug, role="char" if render_mode == "per-char" else "fill")
     prefix_tags = str(spec.get("prefix_tags", ""))
+
+    # Load ribbon_json directly if provided (ass-studio.auto-ribbon.v1)
+    loaded_ribbon_doc: dict[str, Any] | None = None
+    if surface == "ribbon_fbf" and spec.get("ribbon_json"):
+        rj_path = Path(str(spec["ribbon_json"])).resolve()
+        loaded_ribbon_doc = json.loads(rj_path.read_text(encoding="utf-8"))
+        if not spec.get("frames") and loaded_ribbon_doc.get("frames"):
+            spec = dict(spec)
+            spec["frames"] = [
+                {
+                    "frame_index": int(rf["frame_index"]),
+                    "time_ms": int(rf["time_ms"]),
+                    "end_ms": int(rf["end_ms"]),
+                }
+                for rf in loaded_ribbon_doc["frames"]
+                if not rf.get("empty", False)
+            ]
 
     frames = _resolve_frame_schedule(spec)
     carrier_map = _load_carrier_track(spec.get("carrier_track_json"))
@@ -1197,14 +1715,104 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 return ga + u * (gb - ga)
         return np.asarray(bicubic_kfs[-1]["grid_4x4"], dtype=float)
 
+    # Resolve dense_mesh keyframes if needed (arbitrary Nv x Nu row-major)
+    dense_kfs: list[dict[str, Any]] = []
+    dense_interp = str(spec.get("interp", "catmull_rom")).lower()
+    if surface == "dense_mesh":
+        raw_mkfs = spec.get("mesh_keyframes")
+        if not raw_mkfs and spec.get("grid_mesh") is not None:
+            raw_mkfs = [{"time_ms": frames[0]["time_ms"], "grid_mesh": spec["grid_mesh"]}]
+        if not raw_mkfs:
+            raise ValueError("dense_mesh requires 'mesh_keyframes' or 'grid_mesh'")
+        dense_kfs = sorted(raw_mkfs, key=lambda k: float(k["time_ms"]))
+        expected_shape = None
+        for kf in dense_kfs:
+            arr = np.asarray(kf["grid_mesh"], dtype=float)
+            if arr.ndim != 3 or arr.shape[2] != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
+                raise ValueError(f"grid_mesh must have shape (Nv>=2, Nu>=2, 2), got {arr.shape}")
+            if expected_shape is None:
+                expected_shape = arr.shape
+            elif arr.shape != expected_shape:
+                raise ValueError(f"All dense_mesh keyframes must share shape {expected_shape}, got {arr.shape}")
+
+    def _interp_dense_grid(t_ms: float):
+        if len(dense_kfs) == 1 or t_ms <= float(dense_kfs[0]["time_ms"]):
+            return np.asarray(dense_kfs[0]["grid_mesh"], dtype=float)
+        if t_ms >= float(dense_kfs[-1]["time_ms"]):
+            return np.asarray(dense_kfs[-1]["grid_mesh"], dtype=float)
+        for a, b in zip(dense_kfs[:-1], dense_kfs[1:]):
+            ta, tb = float(a["time_ms"]), float(b["time_ms"])
+            if ta <= t_ms <= tb:
+                u = (t_ms - ta) / max(1e-9, tb - ta)
+                ga = np.asarray(a["grid_mesh"], dtype=float)
+                gb = np.asarray(b["grid_mesh"], dtype=float)
+                return ga + u * (gb - ga)
+        return np.asarray(dense_kfs[-1]["grid_mesh"], dtype=float)
+
+    # Resolve ribbon_fbf keyframes if needed
+    ribbon_kfs: list[dict[str, Any]] = []
+    ribbon_height_mode = str(spec.get("height_mode", "regularized")).lower()
+    ribbon_height_smooth = float(spec.get("height_smooth", 0.22))
+    ribbon_max_height_ratio = float(spec.get("max_height_ratio", 1.20))
+    ribbon_target_height = float(spec["target_height"]) if spec.get("target_height") is not None else None
+    ribbon_normal_mode = str(spec.get("normal_mode", "perpendicular")).lower()
+    ribbon_fit_mode = str(spec.get("fit_mode", "fit" if loaded_ribbon_doc else "stretch")).lower()
+    if ribbon_fit_mode not in ("fit", "stretch"):
+        raise ValueError(f"Unsupported ribbon_fbf fit_mode {ribbon_fit_mode!r} (choose fit or stretch)")
+    u_range_raw = spec.get("u_range", [0.0, 1.0])
+    if not isinstance(u_range_raw, (list, tuple)) or len(u_range_raw) != 2:
+        raise ValueError(f"u_range must be [u_min, u_max], got {u_range_raw!r}")
+    ribbon_u0, ribbon_u1 = float(u_range_raw[0]), float(u_range_raw[1])
+    if ribbon_u1 <= ribbon_u0:
+        raise ValueError(f"u_range must have u_max > u_min, got {u_range_raw!r}")
+    ribbon_v_scale = float(spec.get("v_scale", 0.78 if loaded_ribbon_doc else 1.0))
+
+    if surface == "ribbon_fbf":
+        raw_rkfs = spec.get("ribbon_keyframes")
+        if not raw_rkfs and loaded_ribbon_doc is not None:
+            raw_rkfs = [rf for rf in loaded_ribbon_doc.get("frames", []) if not rf.get("empty", False)]
+        if not raw_rkfs and (spec.get("top") is not None or spec.get("centerline") is not None):
+            single_kf: dict[str, Any] = {"time_ms": frames[0]["time_ms"]}
+            for key in ("top", "bottom", "centerline", "height", "normals"):
+                if spec.get(key) is not None:
+                    single_kf[key] = spec[key]
+            raw_rkfs = [single_kf]
+        if not raw_rkfs:
+            raise ValueError("ribbon_fbf requires 'ribbon_json', 'ribbon_keyframes', ('top'+'bottom'), or 'centerline'")
+        ribbon_kfs = sorted(raw_rkfs, key=lambda k: float(k["time_ms"]))
+
+    def _interp_ribbon_table(t_ms: float) -> dict[str, Any]:
+        if len(ribbon_kfs) == 1 or t_ms <= float(ribbon_kfs[0]["time_ms"]):
+            kf = ribbon_kfs[0]
+        elif t_ms >= float(ribbon_kfs[-1]["time_ms"]):
+            kf = ribbon_kfs[-1]
+        else:
+            kf = ribbon_kfs[-1]
+            for a, b in zip(ribbon_kfs[:-1], ribbon_kfs[1:]):
+                ta, tb = float(a["time_ms"]), float(b["time_ms"])
+                if ta <= t_ms <= tb:
+                    u = (t_ms - ta) / max(1e-9, tb - ta)
+                    kf = _interp_ribbon_frame(a, b, u)
+                    break
+        return _build_ribbon_table(
+            kf,
+            height_mode=ribbon_height_mode,
+            height_smooth=ribbon_height_smooth,
+            max_height_ratio=ribbon_max_height_ratio,
+            target_height=ribbon_target_height,
+            normal_mode=ribbon_normal_mode,
+        )
+
     events: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     max_cmd_seen = 0
+    chunked_frame_count = 0
+    max_chunk_count = 1
     culled_count = 0
 
     if render_mode == "per-char":
-        if surface == "bicubic_fbf":
-            raise ValueError("render_mode='per-char' supports 'cylinder' and 'sphere'; use 'vector' for bicubic_fbf")
+        if surface in ("bicubic_fbf", "dense_mesh", "ribbon_fbf"):
+            raise ValueError(f"render_mode='per-char' supports 'cylinder' and 'sphere'; use 'vector' for {surface}")
         if spec.get("chars"):
             char_items = [{"char": str(c["char"]), "x_center": float(c["x"]), "y_center": float(c.get("y", 0.0))} for c in spec["chars"]]
         elif spec.get("text"):
@@ -1275,7 +1883,6 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 ]
                 if abs(fax) >= 0.005:
                     tags.append(f"\\fax{_fmt_num(fax, 3)}")
-                # Subtle edge fade near limb horizon
                 if nz > -0.22:
                     vis_t = max(0.0, min(1.0, (-nz) / 0.22))
                     tags.append(f"\\alpha{_format_ass_alpha((1.0 - vis_t) * 255.0)}")
@@ -1302,6 +1909,12 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 })
     else:
         base_drawing, ref_w, ref_h = _resolve_base_drawing(spec, p_scale=p_scale, precision=precision)
+        base_components = _split_drawing_into_components(base_drawing, p_scale=p_scale) if auto_chunk else []
+        comp_drawings = [
+            ms._format_drawing_commands(comp["cmds"], precision=max(precision, 3))
+            for comp in base_components
+        ]
+
         for fr in frames:
             t0, t1, fidx = fr["time_ms"], fr["end_ms"], int(fr["frame_index"])
             params = _frame_params(t0)
@@ -1318,6 +1931,52 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     if cmat is not None:
                         sx, sy = _apply_carrier_matrix(cmat, sx, sy)
                     return [sx, sy]
+
+                center_nz = -1.0
+                center_lamb = 1.0
+            elif surface == "dense_mesh":
+                cur_dense = _interp_dense_grid(t0)
+                min_x, min_y = -0.5 * ref_w, -0.5 * ref_h
+
+                def _warp_fn(pt):
+                    u01 = (float(pt[0]) - min_x) / max(1e-6, ref_w)
+                    v01 = (float(pt[1]) - min_y) / max(1e-6, ref_h)
+                    sx, sy = _eval_dense_mesh(u01, v01, cur_dense, interp=dense_interp)
+                    if cmat is not None:
+                        sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                    return [sx, sy]
+
+                center_nz = -1.0
+                center_lamb = 1.0
+            elif surface == "ribbon_fbf":
+                rtable = _interp_ribbon_table(t0)
+                total_len = rtable["length"]
+                h_med = max(1.0, rtable["height_median"])
+                l_use = total_len * (ribbon_u1 - ribbon_u0)
+                h_use = h_med * ribbon_v_scale
+                u_mid = 0.5 * (ribbon_u0 + ribbon_u1)
+                if ribbon_fit_mode == "fit":
+                    px_scale = min(l_use / max(1e-6, ref_w), h_use / max(1e-6, ref_h))
+                    text_arc = ref_w * px_scale
+                    s_start = u_mid * total_len - 0.5 * text_arc
+                    h_scale_fit = (px_scale * ref_h) / h_med
+
+                    def _warp_fn(pt):
+                        s_pt = s_start + (float(pt[0]) + 0.5 * ref_w) * px_scale
+                        v_off = float(pt[1]) / max(1e-6, ref_h)
+                        sx, sy = _eval_ribbon_point(rtable, s_pt, v_off, h_scale=h_scale_fit)
+                        if cmat is not None:
+                            sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                        return [sx, sy]
+                else:
+                    def _warp_fn(pt):
+                        u01 = ribbon_u0 + ((float(pt[0]) + 0.5 * ref_w) / max(1e-6, ref_w)) * (ribbon_u1 - ribbon_u0)
+                        s_pt = u01 * total_len
+                        v_off = float(pt[1]) / max(1e-6, ref_h)
+                        sx, sy = _eval_ribbon_point(rtable, s_pt, v_off, h_scale=ribbon_v_scale)
+                        if cmat is not None:
+                            sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                        return [sx, sy]
 
                 center_nz = -1.0
                 center_lamb = 1.0
@@ -1339,41 +1998,89 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     culled_count += 1
                     continue
 
+            # Try single unified pass first (no splitting when <= max_cmds)
             cmds = ms.subdivide_ass_drawing(
                 base_drawing, _warp_fn,
                 max_curve_err=max_curve_err, max_depth=max_depth,
                 p_scale=p_scale, max_total_cmds=max_cmds,
             )
-            warped_cmds = []
-            for c in cmds:
-                new_pts = [
-                    [v * scale_f for v in _warp_fn([pt[0] / scale_f, pt[1] / scale_f])]
-                    for pt in c["pts"]
-                ]
-                warped_cmds.append({"cmd": c["cmd"], "pts": new_pts})
-            warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
-            cmd_count = len(warped_cmds)
-            max_cmd_seen = max(max_cmd_seen, cmd_count)
-            if cmd_count >= max_cmds:
-                warnings.append({"time_ms": t0, "issue": "cmd_budget_cap_reached", "cmd_count": cmd_count, "limit": max_cmds})
 
             extra_tags = prefix_tags
-            if enable_shading and surface != "bicubic_fbf":
+            if enable_shading and surface in ("cylinder", "sphere"):
                 gain = max(0.2, min(1.2, ambient + (1.0 - ambient) * center_lamb))
                 extra_tags = f"\\1c{_format_ass_bgr(_shade_oklab_rgb(base_rgb, gain))}{extra_tags}"
-            line = (
-                f"Dialogue: {layer},{_format_ass_time(t0)},{_format_ass_time(t1)},"
-                f"{style},{actor_fill},0,0,0,,"
-                f"{{\\an7\\pos(0,0)\\p{p_scale}{extra_tags}}}{warped_str}{{\\p0}}"
-            )
-            events.append({
-                "frame_index": fidx,
-                "time_ms": t0,
-                "end_ms": t1,
-                "cmd_count": cmd_count,
-                "center_nz_cam": round(center_nz, 4),
-                "ass_line": line,
-            })
+
+            def _warp_cmd_list(cmd_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                out_c: list[dict[str, Any]] = []
+                for c in cmd_list:
+                    new_pts = [
+                        [v * scale_f for v in _warp_fn([pt[0] / scale_f, pt[1] / scale_f])]
+                        for pt in c["pts"]
+                    ]
+                    out_c.append({"cmd": c["cmd"], "pts": new_pts})
+                return out_c
+
+            if auto_chunk and len(cmds) >= max_cmds and len(comp_drawings) >= 2:
+                # Subdivide each hole-safe component through the EXACT same unified `_warp_fn`
+                comp_warped_lists: list[list[dict[str, Any]]] = []
+                for c_draw in comp_drawings:
+                    c_sub = ms.subdivide_ass_drawing(
+                        c_draw, _warp_fn,
+                        max_curve_err=max_curve_err, max_depth=max_depth,
+                        p_scale=p_scale, max_total_cmds=max_cmds,
+                    )
+                    comp_warped_lists.append(_warp_cmd_list(c_sub))
+                chunks = _pack_balanced_chunks(comp_warped_lists, max_cmds=max_cmds)
+                if len(chunks) > 1:
+                    chunked_frame_count += 1
+                    max_chunk_count = max(max_chunk_count, len(chunks))
+                for ch_idx, ch_cmds in enumerate(chunks):
+                    warped_str = ms._format_drawing_commands(ch_cmds, precision=precision)
+                    cmd_count = len(ch_cmds)
+                    max_cmd_seen = max(max_cmd_seen, cmd_count)
+                    if cmd_count >= max_cmds:
+                        warnings.append({
+                            "time_ms": t0,
+                            "chunk_index": ch_idx,
+                            "issue": "cmd_budget_cap_reached",
+                            "cmd_count": cmd_count,
+                            "limit": max_cmds,
+                        })
+                    line = (
+                        f"Dialogue: {layer},{_format_ass_time(t0)},{_format_ass_time(t1)},"
+                        f"{style},{actor_fill},0,0,0,,"
+                        f"{{\\an7\\pos(0,0)\\p{p_scale}{extra_tags}}}{warped_str}{{\\p0}}"
+                    )
+                    events.append({
+                        "frame_index": fidx,
+                        "time_ms": t0,
+                        "end_ms": t1,
+                        "chunk_index": ch_idx,
+                        "chunk_count": len(chunks),
+                        "cmd_count": cmd_count,
+                        "center_nz_cam": round(center_nz, 4),
+                        "ass_line": line,
+                    })
+            else:
+                warped_cmds = _warp_cmd_list(cmds)
+                warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
+                cmd_count = len(warped_cmds)
+                max_cmd_seen = max(max_cmd_seen, cmd_count)
+                if cmd_count >= max_cmds:
+                    warnings.append({"time_ms": t0, "issue": "cmd_budget_cap_reached", "cmd_count": cmd_count, "limit": max_cmds})
+                line = (
+                    f"Dialogue: {layer},{_format_ass_time(t0)},{_format_ass_time(t1)},"
+                    f"{style},{actor_fill},0,0,0,,"
+                    f"{{\\an7\\pos(0,0)\\p{p_scale}{extra_tags}}}{warped_str}{{\\p0}}"
+                )
+                events.append({
+                    "frame_index": fidx,
+                    "time_ms": t0,
+                    "end_ms": t1,
+                    "cmd_count": cmd_count,
+                    "center_nz_cam": round(center_nz, 4),
+                    "ass_line": line,
+                })
 
     return {
         "schema": "ass-studio.surface-project.v1",
@@ -1383,6 +2090,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         "group_key": SURFACE_GROUP_KEY,
         "cadence_applied": max(1, int(spec.get("cadence", 1))),
         "event_count": len(events),
+        "chunked_frame_count": chunked_frame_count,
+        "max_chunk_count": max_chunk_count,
         "culled_count": culled_count,
         "max_cmd_count": max_cmd_seen,
         "max_cmds_per_frame": max_cmds,
@@ -1630,7 +2339,749 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 5. CLI Entry Point & Self-Describing Schemas
+# 5. Automated Dense Ribbon Pipeline (`auto-ribbon`: dedup + extract + QA)
+# ---------------------------------------------------------------------------
+
+def _detect_cadence_unique_indices(grays_roi: list[Any], diff_thresh: float = 2.5) -> tuple[list[int], list[float]]:
+    """Deduplicate static anime holds inside ROI via mean abs pixel diff against last unique frame.
+
+    Returns (unique_positions, step_diffs) where `unique_positions` indexes into `grays_roi`.
+    """
+    np = _numpy()
+    if not grays_roi:
+        return [], []
+    thresh = max(0.0, float(diff_thresh))
+    unique_pos = [0]
+    step_diffs: list[float] = [0.0]
+    ref = grays_roi[0].astype(np.float32)
+    for i in range(1, len(grays_roi)):
+        cur = grays_roi[i].astype(np.float32)
+        d = float(np.mean(np.abs(cur - ref)))
+        step_diffs.append(round(d, 4))
+        if d >= thresh:
+            unique_pos.append(i)
+            ref = cur
+    return unique_pos, step_diffs
+
+
+def _extract_bright_cloth_mask(
+    img_bgr,
+    roi_xywh: tuple[int, int, int, int],
+    *,
+    lum_min: float = 200.0,
+    sat_max: float = 16.0,
+):
+    """Extract bright low-saturation cloth banner mask inside ROI with internal holes filled."""
+    cv2 = _cv2()
+    np = _numpy()
+    rx, ry, rw, rh = roi_xywh
+    sub = img_bgr[ry:ry + rh, rx:rx + rw]
+    b, g, r = sub[:, :, 0].astype(np.int16), sub[:, :, 1].astype(np.int16), sub[:, :, 2].astype(np.int16)
+    lum = (b + g + r) / 3.0
+    sat = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
+    raw = ((lum >= float(lum_min)) & (sat <= float(sat_max))).astype(np.uint8)
+    # Break thin 1-2px sparkle/cloud bridges before connected component selection
+    opened = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    if num_lbl <= 1:
+        return np.zeros((rh, rw), dtype=np.uint8), {"fill_ratio": 0.0, "border_touch_ratio": 0.0, "component_count": 0}
+
+    roi_area = max(1.0, float(rw * rh))
+    rcx, rcy = 0.5 * rw, 0.5 * rh
+    diag = math.hypot(rw, rh)
+    best_lbl = 0
+    best_score = -1.0
+    for lbl in range(1, num_lbl):
+        area = float(stats[lbl, cv2.CC_STAT_AREA])
+        if area < max(40.0, roi_area * 0.01):
+            continue
+        x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y0 = int(stats[lbl, cv2.CC_STAT_TOP])
+        w0 = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        h0 = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        touches = (
+            (1 if x0 <= 1 else 0)
+            + (1 if y0 <= 1 else 0)
+            + (1 if x0 + w0 >= rw - 1 else 0)
+            + (1 if y0 + h0 >= rh - 1 else 0)
+        )
+        cx, cy = float(centroids[lbl, 0]), float(centroids[lbl, 1])
+        dist_norm = math.hypot(cx - rcx, cy - rcy) / max(1.0, diag)
+        border_pen = 0.35 if touches >= 3 else (0.75 if touches == 2 else 1.0)
+        score = area * max(0.25, 1.0 - 0.65 * dist_norm) * border_pen
+        if score > best_score:
+            best_score = score
+            best_lbl = lbl
+
+    if best_lbl == 0:
+        return np.zeros((rh, rw), dtype=np.uint8), {"fill_ratio": 0.0, "border_touch_ratio": 0.0, "component_count": num_lbl - 1}
+
+    comp = (labels == best_lbl).astype(np.uint8)
+    # Close small notches caused by ink touching cloth edge, then fill interior ink holes
+    closed = cv2.morphologyEx(comp, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros((rh, rw), dtype=np.uint8)
+    if cnts:
+        largest = max(cnts, key=cv2.contourArea)
+        cv2.drawContours(filled, [largest], -1, 1, thickness=cv2.FILLED)
+
+    perim_n = max(1, 2 * (rw + rh))
+    border_px = (
+        int(filled[0, :].sum())
+        + int(filled[-1, :].sum())
+        + int(filled[:, 0].sum())
+        + int(filled[:, -1].sum())
+    )
+    fill_ratio = float(filled.sum()) / roi_area
+    border_touch_ratio = float(border_px) / float(perim_n)
+    return filled, {
+        "fill_ratio": round(fill_ratio, 4),
+        "border_touch_ratio": round(border_touch_ratio, 4),
+        "component_count": int(num_lbl - 1),
+    }
+
+
+def _extract_ink_band_mask(
+    img_bgr,
+    roi_xywh: tuple[int, int, int, int],
+    *,
+    lum_max: float = 135.0,
+    sat_max: float = 35.0,
+    min_comp_area: int = 20,
+):
+    """Extract dark low-saturation ink stroke mask inside ROI (filters tiny isolated specks)."""
+    cv2 = _cv2()
+    np = _numpy()
+    rx, ry, rw, rh = roi_xywh
+    sub = img_bgr[ry:ry + rh, rx:rx + rw]
+    b, g, r = sub[:, :, 0].astype(np.int16), sub[:, :, 1].astype(np.int16), sub[:, :, 2].astype(np.int16)
+    lum = (b + g + r) / 3.0
+    sat = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
+    raw = ((lum < float(lum_max)) & (sat < float(sat_max))).astype(np.uint8)
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw, connectivity=8)
+    clean = np.zeros((rh, rw), dtype=np.uint8)
+    for lbl in range(1, num_lbl):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= int(min_comp_area):
+            clean[labels == lbl] = 1
+    fill_ratio = float(clean.sum()) / max(1.0, float(rw * rh))
+    return clean, {"fill_ratio": round(fill_ratio, 4), "component_count": max(0, int(num_lbl - 1))}
+
+
+def _sample_dense_ribbon_from_mask(
+    mask_roi,
+    roi_xywh: tuple[int, int, int, int],
+    *,
+    cols: int = 24,
+    q_low: float = 2.0,
+    q_high: float = 98.0,
+    spatial_smooth: float = 1.2,
+) -> tuple[Any, Any, int] | None:
+    """Sample dense `cols`-column top/bottom curves across a binary ROI mask."""
+    np = _numpy()
+    rx, ry, _, _ = roi_xywh
+    ys_all, xs_all = np.where(mask_roi > 0)
+    if xs_all.size < 20:
+        return None
+    x_min = int(np.percentile(xs_all, 0.5))
+    x_max = int(np.percentile(xs_all, 99.5))
+    if x_max - x_min < max(4, cols):
+        return None
+
+    col_xs = np.linspace(float(x_min), float(x_max), int(cols))
+    half_win = max(2.0, float(x_max - x_min) / max(1.0, float(cols) * 1.8))
+    y_top = np.full((int(cols),), np.nan, dtype=float)
+    y_bot = np.full((int(cols),), np.nan, dtype=float)
+
+    valid_count = 0
+    for i, xc in enumerate(col_xs):
+        sel = ys_all[(xs_all >= xc - half_win) & (xs_all <= xc + half_win)]
+        if sel.size >= 3:
+            y_top[i] = float(np.percentile(sel, q_low))
+            y_bot[i] = float(np.percentile(sel, q_high))
+            if y_bot[i] - y_top[i] >= 1.0:
+                valid_count += 1
+            else:
+                y_top[i] = np.nan
+                y_bot[i] = np.nan
+
+    if valid_count < max(3, int(cols) // 4):
+        return None
+
+    valid_idx = np.where(np.isfinite(y_top) & np.isfinite(y_bot))[0]
+    all_idx = np.arange(int(cols))
+    y_top = np.interp(all_idx, valid_idx, y_top[valid_idx])
+    y_bot = np.interp(all_idx, valid_idx, y_bot[valid_idx])
+
+    if float(spatial_smooth) > 0.0:
+        y_top = _smooth_1d_gaussian(y_top, float(spatial_smooth))
+        y_bot = _smooth_1d_gaussian(y_bot, float(spatial_smooth))
+
+    # Guarantee strictly ordered top < bottom
+    mid = 0.5 * (y_top + y_bot)
+    half_h = np.maximum(1.5, 0.5 * (y_bot - y_top))
+    y_top = mid - half_h
+    y_bot = mid + half_h
+
+    top_pts = np.stack([col_xs + float(rx), y_top + float(ry)], axis=1)
+    bot_pts = np.stack([col_xs + float(rx), y_bot + float(ry)], axis=1)
+    return top_pts, bot_pts, valid_count
+
+
+def _centerline_jitter_rms(centerline) -> float:
+    """RMS second-difference (px) measuring high-frequency kinkiness along a polyline."""
+    np = _numpy()
+    c = np.asarray(centerline, dtype=float)
+    if c.shape[0] < 3:
+        return 0.0
+    d2 = c[2:] - 2.0 * c[1:-1] + c[:-2]
+    mags = np.linalg.norm(d2, axis=1)
+    return float(np.sqrt(np.mean(mags * mags)))
+
+
+def _make_crease_preserving_paint_over(
+    img_bgr,
+    roi_xywh: tuple[int, int, int, int],
+    cloth_mask_roi,
+    *,
+    t0: int,
+    t1: int,
+    actor: str,
+    style: str = "TS_Patch",
+    layer: int = 1,
+    ink_lum_max: float = 145.0,
+    ink_sat_max: float = 35.0,
+    dilate_px: int = 4,
+    blur: float = 1.8,
+) -> tuple[list[str], int, list[Any]]:
+    """Detect dark ink strictly inside eroded cloth mask and emit ring-median paint-over ASS lines.
+
+    Preserves neutral grey cloth crease shadows and surrounding hands/hair untouched.
+    """
+    cv2 = _cv2()
+    np = _numpy()
+    rx, ry, rw, rh = roi_xywh
+    H, W = img_bgr.shape[:2]
+    sub = img_bgr[ry:ry + rh, rx:rx + rw]
+    b, g, r = sub[:, :, 0].astype(np.int16), sub[:, :, 1].astype(np.int16), sub[:, :, 2].astype(np.int16)
+    lum = (b + g + r) / 3.0
+    sat = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
+
+    # Erode cloth mask slightly so outer cloth outline/hands/sleeves are never painted over
+    if cloth_mask_roi is not None and int(cloth_mask_roi.sum()) > 50:
+        inner = cv2.erode(cloth_mask_roi.astype(np.uint8), np.ones((5, 5), np.uint8))
+        cloth_bg = (lum >= 185) & (sat <= 14) & (cloth_mask_roi > 0)
+    else:
+        inner = np.ones((rh, rw), dtype=np.uint8)
+        cloth_bg = (lum >= 185) & (sat <= 14)
+
+    ink_raw = ((lum < float(ink_lum_max)) & (sat < float(ink_sat_max)) & (inner > 0)).astype(np.uint8)
+    # Remove tiny isolated specks
+    k_dil = max(3, int(dilate_px) * 2 + 1)
+    ink_dil = cv2.dilate(ink_raw, np.ones((k_dil, k_dil), np.uint8))
+    # Preserve grey crease shadows away from ink core
+    ink_core = cv2.dilate(ink_raw, np.ones((5, 5), np.uint8)).astype(bool)
+    crease_shadow = (lum >= 185) & (lum <= 243) & (sat <= 12) & (~ink_core)
+    ink_dil[crease_shadow] = 0
+
+    cnts, _ = cv2.findContours(ink_dil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    buckets: dict[tuple[int, int, int], list[str]] = {}
+    polys_screen: list[Any] = []
+    poly_count = 0
+
+    for c in cnts:
+        if cv2.contourArea(c) < 35.0:
+            continue
+        approx = cv2.approxPolyDP(c, 2.0, True).reshape(-1, 2)
+        if len(approx) < 3:
+            continue
+        x, y, w, h = cv2.boundingRect(approx)
+        pad = 14
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(rw, x + w + pad), min(rh, y + h + pad)
+        sub_m = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        cv2.fillPoly(sub_m, [approx - np.array([x0, y0])], 1)
+        ring = cv2.dilate(sub_m, np.ones((11, 11), np.uint8)) - cv2.dilate(sub_m, np.ones((3, 3), np.uint8))
+        valid = (ring == 1) & cloth_bg[y0:y1, x0:x1]
+        if int(valid.sum()) >= 16:
+            med = np.median(sub[y0:y1, x0:x1][valid], axis=0)
+        else:
+            valid_global = cloth_bg
+            med = np.median(sub[valid_global], axis=0) if int(valid_global.sum()) >= 20 else np.array([252.0, 251.0, 253.0])
+
+        key = (
+            min(255, int(round(float(med[0]) / 12.0) * 12)),
+            min(255, int(round(float(med[1]) / 12.0) * 12)),
+            min(255, int(round(float(med[2]) / 12.0) * 12)),
+        )
+        if sum(key) / 3.0 >= 242.0:
+            key = (252, 251, 253)
+
+        pts_scr = approx.astype(np.int32) + np.array([rx, ry], dtype=np.int32)
+        pts_scr[:, 0] = np.clip(pts_scr[:, 0], 0, W)
+        pts_scr[:, 1] = np.clip(pts_scr[:, 1], 0, H)
+        polys_screen.append(pts_scr)
+        draw_parts = [f"m {int(pts_scr[0, 0])} {int(pts_scr[0, 1])} l"]
+        for px, py in pts_scr[1:]:
+            draw_parts.append(f"{int(px)} {int(py)}")
+        buckets.setdefault(key, []).append(" ".join(draw_parts))
+        poly_count += 1
+
+    lines: list[str] = []
+    for (bb, gg, rr), parts in buckets.items():
+        # ASS BGR format: &HBBGGRR&
+        c_tag = f"&H{bb:02X}{gg:02X}{rr:02X}&"
+        lines.append(
+            f"Dialogue: {int(layer)},{_format_ass_time(t0)},{_format_ass_time(t1)},"
+            f"{style},{actor},0,0,0,,"
+            f"{{\\an7\\pos(0,0)\\1c{c_tag}\\bord0\\shad0\\blur{float(blur):.1f}\\p1}}"
+            f"{' '.join(parts)}{{\\p0}}"
+        )
+    return lines, poly_count, polys_screen
+
+
+def _render_auto_ribbon_qa_sheet(
+    unique_frames: list[dict[str, Any]],
+    out_png: Path,
+    *,
+    tile_w: int = 320,
+    max_cols: int = 6,
+) -> dict[str, Any]:
+    """Render an all-unique-frames QA contact sheet PNG showing extracted ribbon curves & metrics."""
+    cv2 = _cv2()
+    np = _numpy()
+    if not unique_frames:
+        raise ValueError("No unique frames to render QA sheet")
+
+    n = len(unique_frames)
+    ncols = min(max(1, int(max_cols)), n)
+    nrows = int(math.ceil(n / float(ncols)))
+
+    # Read first frame to determine aspect ratio
+    sample_img = cv2.imread(unique_frames[0]["_file"])
+    if sample_img is None:
+        raise ValueError(f"Failed to read frame for QA sheet: {unique_frames[0]['_file']}")
+    sh, sw = sample_img.shape[:2]
+    tw = max(160, int(tile_w))
+    th = max(90, int(round(tw * sh / max(1.0, float(sw)))))
+    sx = tw / float(sw)
+    sy = th / float(sh)
+
+    sheet = np.full((nrows * th, ncols * tw, 3), 24, dtype=np.uint8)
+    for idx, uf in enumerate(unique_frames):
+        r, c = divmod(idx, ncols)
+        img = cv2.imread(uf["_file"])
+        if img is None:
+            continue
+        tile = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+
+        if not uf.get("empty", False):
+            # Optional faint magenta overlay for paint-over contours
+            if uf.get("_paint_polys"):
+                ov = tile.copy()
+                scaled_polys = [np.round(p * np.array([sx, sy])).astype(np.int32) for p in uf["_paint_polys"]]
+                cv2.fillPoly(ov, scaled_polys, (220, 60, 220))
+                tile = cv2.addWeighted(ov, 0.25, tile, 0.75, 0)
+
+            top_pts = np.round(np.asarray(uf["top"], dtype=float) * np.array([sx, sy])).astype(np.int32)
+            bot_pts = np.round(np.asarray(uf["bottom"], dtype=float) * np.array([sx, sy])).astype(np.int32)
+            ctr_pts = np.round(np.asarray(uf["centerline"], dtype=float) * np.array([sx, sy])).astype(np.int32)
+            cv2.polylines(tile, [top_pts], False, (0, 230, 80), 2, cv2.LINE_AA)
+            cv2.polylines(tile, [bot_pts], False, (255, 200, 0), 2, cv2.LINE_AA)
+            cv2.polylines(tile, [ctr_pts], False, (0, 240, 255), 1, cv2.LINE_AA)
+            for k in range(0, len(ctr_pts), max(1, len(ctr_pts) // 6)):
+                cv2.circle(tile, tuple(int(v) for v in ctr_pts[k]), 2, (0, 240, 255), -1)
+
+        label = f"f{uf['frame_index']} [{uf['time_ms']}ms +{uf['hold_frames']}f]"
+        if uf.get("empty", False):
+            sub_label = "EMPTY"
+        else:
+            sub_label = f"{uf['mask_mode_used']} h={uf['height_median']:.0f} r={uf['height_ratio_reg']:.2f}"
+        cv2.rectangle(tile, (0, 0), (tw, 36), (12, 12, 16), -1)
+        cv2.putText(tile, label, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+        color_sub = (0, 80, 255) if uf.get("empty", False) else (120, 255, 160)
+        cv2.putText(tile, sub_label, (6, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color_sub, 1, cv2.LINE_AA)
+
+        sheet[r * th:(r + 1) * th, c * tw:(c + 1) * tw] = tile
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_png), sheet)
+    return {"path": str(out_png), "tiles": n, "grid": [nrows, ncols], "size_px": [ncols * tw, nrows * th]}
+
+
+def run_auto_ribbon(
+    *,
+    frames_dir: str | Path,
+    frames_json: str | Path | None = None,
+    frame_range: tuple[int, int] | None = None,
+    roi: str | Sequence[float] | None = None,
+    mask_mode: str = "auto",
+    cols: int = 24,
+    diff_thresh: float = 2.5,
+    height_mode: str = "regularized",
+    height_smooth: float = 0.22,
+    max_height_ratio: float = 1.20,
+    spatial_smooth: float = 1.2,
+    temporal_smooth: int = 1,
+    max_temporal_disp_px: float = 14.0,
+    cloth_lum_min: float = 205.0,
+    cloth_sat_max: float = 12.0,
+    ink_lum_max: float = 135.0,
+    ink_sat_max: float = 35.0,
+    paint_over: bool = False,
+    paint_dilate: int = 4,
+    paint_blur: float = 1.8,
+    paint_layer: int = 1,
+    paint_style: str = "TS_Patch",
+    slug: str = "ribbon",
+    paint_over_ass: str | Path | None = None,
+    qa_sheet: str | Path | None = None,
+    out_json: str | Path | None = None,
+    template_ass: str | Path | None = None,
+    fold_title: str | None = None,
+    expanded: bool = False,
+    fps: float = 24000.0 / 1001.0,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run deterministic auto-ribbon extraction: cadence dedup + dense ribbon + metrics + optional paint-over/QA."""
+    cv2 = _cv2()
+    np = _numpy()
+    if mask_mode not in ("auto", "bright-cloth", "ink-band"):
+        raise ValueError(f"Unsupported mask_mode {mask_mode!r} (choose auto, bright-cloth, ink-band)")
+    n_cols = int(cols)
+    if n_cols < 4:
+        raise ValueError(f"cols must be >= 4, got {cols}")
+
+    source_manifest = frames_json if frames_json is not None else frames_dir
+    records = _load_frame_records(source_manifest, fps=fps)
+    # If frames_json lived elsewhere and gave relative paths not found next to it, fallback to frames_dir
+    if frames_json is not None:
+        base_dir = Path(frames_dir).resolve()
+        fixed_recs = []
+        for r in records:
+            fp = Path(r["file"])
+            if not fp.is_file() and base_dir.is_dir():
+                alt = base_dir / fp.name
+                if alt.is_file():
+                    r = dict(r)
+                    r["file"] = str(alt.resolve())
+            fixed_recs.append(r)
+        records = fixed_recs
+
+    range_out: list[int] | None = None
+    if frame_range is not None:
+        r_start, r_end = int(frame_range[0]), int(frame_range[1])
+        if r_end < r_start:
+            raise ValueError(f"Invalid --range {r_start} {r_end}: END must be >= START")
+        records = [r for r in records if r_start <= int(r["frame_index"]) <= r_end]
+        if not records:
+            raise ValueError(f"No frames matched inclusive range [{r_start}..{r_end}]")
+        range_out = [r_start, r_end]
+
+    # Probe image dimensions from first frame
+    first_img = cv2.imread(records[0]["file"])
+    if first_img is None:
+        raise ValueError(f"Failed to read frame image: {records[0]['file']}")
+    img_h, img_w = first_img.shape[:2]
+
+    if roi is not None:
+        rx_f, ry_f, rw_f, rh_f = _parse_roi(roi)
+        rx = max(0, min(img_w - 2, int(round(rx_f))))
+        ry = max(0, min(img_h - 2, int(round(ry_f))))
+        rw = max(2, min(img_w - rx, int(round(rw_f))))
+        rh = max(2, min(img_h - ry, int(round(rh_f))))
+    else:
+        rx, ry, rw, rh = 0, 0, img_w, img_h
+    roi_xywh = (rx, ry, rw, rh)
+
+    # Phase 1: fast cadence deduplication across ROI
+    grays_roi: list[Any] = []
+    for rec in records:
+        g = cv2.imread(rec["file"], cv2.IMREAD_GRAYSCALE)
+        if g is None:
+            raise ValueError(f"Failed to read frame image: {rec['file']}")
+        if g.shape[:2] != (img_h, img_w):
+            raise ValueError(f"Mixed frame dimensions: expected {(img_w, img_h)}, got {(g.shape[1], g.shape[0])} at {rec['file']}")
+        grays_roi.append(g[ry:ry + rh, rx:rx + rw])
+
+    unique_pos, step_diffs = _detect_cadence_unique_indices(grays_roi, diff_thresh=diff_thresh)
+    default_step = max(1, int(round(1000.0 / max(1e-6, float(fps)))))
+    seq_end_ms = int(records[-1]["time_ms"]) + default_step
+
+    # Phase 2: dense ribbon extraction per unique frame
+    safe_slug = _sanitize_slug(slug)
+    patch_actor = _resolve_actor(None, safe_slug, role="patch")
+    unique_frames: list[dict[str, Any]] = []
+    paint_ass_lines: list[str] = []
+    all_raw_h: list[float] = []
+    all_reg_h: list[float] = []
+    max_ratio_raw = 1.0
+    max_ratio_reg = 1.0
+    jitter_raw_list: list[float] = []
+    jitter_reg_list: list[float] = []
+    empty_indices: list[int] = []
+    total_paint_polys = 0
+
+    for u_idx, pos in enumerate(unique_pos):
+        rec = records[pos]
+        t0 = int(rec["time_ms"])
+        if u_idx + 1 < len(unique_pos):
+            next_pos = unique_pos[u_idx + 1]
+            t1 = int(records[next_pos]["time_ms"])
+            hold_frames = next_pos - pos
+        else:
+            t1 = seq_end_ms
+            hold_frames = len(records) - pos
+        if t1 <= t0:
+            t1 = t0 + default_step
+
+        img = cv2.imread(rec["file"])
+        if img is None:
+            raise ValueError(f"Failed to read frame image: {rec['file']}")
+
+        mode_used = mask_mode
+        mask_roi = None
+        diag: dict[str, Any] = {}
+        cloth_mask_for_paint = None
+
+        if mask_mode in ("auto", "bright-cloth"):
+            cm, c_diag = _extract_bright_cloth_mask(
+                img, roi_xywh, lum_min=cloth_lum_min, sat_max=cloth_sat_max
+            )
+            cloth_mask_for_paint = cm
+            sane = (
+                0.03 <= c_diag["fill_ratio"] <= 0.80
+                and c_diag["border_touch_ratio"] < 0.45
+                and int(cm.sum()) >= 80
+            )
+            if mask_mode == "bright-cloth" or sane:
+                mask_roi = cm
+                diag = c_diag
+                mode_used = "bright-cloth"
+
+        if mask_roi is None:
+            im, i_diag = _extract_ink_band_mask(
+                img, roi_xywh, lum_max=ink_lum_max, sat_max=ink_sat_max
+            )
+            mask_roi = im
+            diag = i_diag
+            mode_used = "ink-band"
+
+        q_lo, q_hi = (2.0, 98.0) if mode_used == "bright-cloth" else (1.0, 99.0)
+        sampled = _sample_dense_ribbon_from_mask(
+            mask_roi, roi_xywh, cols=n_cols, q_low=q_lo, q_high=q_hi, spatial_smooth=spatial_smooth
+        )
+
+        # Fallback from bright-cloth -> ink-band in auto mode if sampling failed
+        if sampled is None and mask_mode == "auto" and mode_used == "bright-cloth":
+            im, i_diag = _extract_ink_band_mask(
+                img, roi_xywh, lum_max=ink_lum_max, sat_max=ink_sat_max
+            )
+            sampled = _sample_dense_ribbon_from_mask(
+                im, roi_xywh, cols=n_cols, q_low=1.0, q_high=99.0, spatial_smooth=spatial_smooth
+            )
+            if sampled is not None:
+                mask_roi = im
+                diag = i_diag
+                mode_used = "ink-band"
+
+        if sampled is None:
+            empty_indices.append(int(rec["frame_index"]))
+            unique_frames.append({
+                "frame_index": int(rec["frame_index"]),
+                "time_ms": t0,
+                "end_ms": t1,
+                "hold_frames": int(hold_frames),
+                "empty": True,
+                "mask_mode_used": mode_used,
+                "diagnostics": diag,
+                "_file": rec["file"],
+            })
+            continue
+
+        top_raw, bot_raw, valid_cols = sampled
+        ctr_raw = 0.5 * (top_raw + bot_raw)
+        h_raw = np.linalg.norm(bot_raw - top_raw, axis=1)
+        h_reg = _regularize_ribbon_heights(
+            h_raw,
+            mode=height_mode,
+            smooth_frac=height_smooth,
+            max_height_ratio=max_height_ratio,
+        )
+
+        # Compute unsmoothed jitter for comparison (when spatial_smooth > 0)
+        if float(spatial_smooth) > 0.0:
+            unsampled = _sample_dense_ribbon_from_mask(
+                mask_roi, roi_xywh, cols=n_cols, q_low=q_lo, q_high=q_hi, spatial_smooth=0.0
+            )
+            if unsampled is not None:
+                jitter_raw_list.append(_centerline_jitter_rms(0.5 * (unsampled[0] + unsampled[1])))
+        jitter_reg_list.append(_centerline_jitter_rms(ctr_raw))
+
+        # Reconstruct regularized top/bottom along perpendicular unit normals so ribbons are kink-free
+        rtable = _build_ribbon_table(
+            {"centerline": ctr_raw, "height": h_reg},
+            height_mode="raw",  # already regularized
+            normal_mode="perpendicular",
+            dense_samples=max(128, n_cols * 8),
+        )
+        s_even = np.linspace(0.0, rtable["length"], n_cols)
+        ctr_even = np.stack([
+            np.interp(s_even, rtable["s_grid"], rtable["center"][:, 0]),
+            np.interp(s_even, rtable["s_grid"], rtable["center"][:, 1]),
+        ], axis=1)
+        nrm_even = np.stack([
+            np.interp(s_even, rtable["s_grid"], rtable["normal"][:, 0]),
+            np.interp(s_even, rtable["s_grid"], rtable["normal"][:, 1]),
+        ], axis=1)
+        nrm_even = nrm_even / np.maximum(1e-9, np.linalg.norm(nrm_even, axis=1, keepdims=True))
+        h_even = np.interp(s_even, rtable["s_grid"], rtable["height"])
+        top_reg = ctr_even - 0.5 * h_even[:, None] * nrm_even
+        bot_reg = ctr_even + 0.5 * h_even[:, None] * nrm_even
+
+        r_raw = float(np.max(h_raw) / max(1e-6, float(np.min(h_raw))))
+        r_reg = float(np.max(h_even) / max(1e-6, float(np.min(h_even))))
+        max_ratio_raw = max(max_ratio_raw, r_raw)
+        max_ratio_reg = max(max_ratio_reg, r_reg)
+        all_raw_h.extend(float(v) for v in h_raw)
+        all_reg_h.extend(float(v) for v in h_even)
+
+        paint_polys_scr: list[Any] = []
+        paint_poly_count = 0
+        if paint_over:
+            p_lines, paint_poly_count, paint_polys_scr = _make_crease_preserving_paint_over(
+                img, roi_xywh, cloth_mask_for_paint if mode_used == "bright-cloth" else None,
+                t0=t0, t1=t1, actor=patch_actor, style=paint_style, layer=paint_layer,
+                ink_lum_max=max(ink_lum_max, 145.0), ink_sat_max=ink_sat_max,
+                dilate_px=paint_dilate, blur=paint_blur,
+            )
+            paint_ass_lines.extend(p_lines)
+            total_paint_polys += paint_poly_count
+
+        unique_frames.append({
+            "frame_index": int(rec["frame_index"]),
+            "time_ms": t0,
+            "end_ms": t1,
+            "hold_frames": int(hold_frames),
+            "empty": False,
+            "mask_mode_used": mode_used,
+            "valid_cols": int(valid_cols),
+            "arc_length_px": round(float(rtable["length"]), 2),
+            "height_median": round(float(np.median(h_even)), 2),
+            "height_ratio_raw": round(r_raw, 4),
+            "height_ratio_reg": round(r_reg, 4),
+            "top": [[round(float(x), 2), round(float(y), 2)] for x, y in top_reg],
+            "bottom": [[round(float(x), 2), round(float(y), 2)] for x, y in bot_reg],
+            "centerline": [[round(float(x), 2), round(float(y), 2)] for x, y in ctr_even],
+            "height": [round(float(v), 2) for v in h_even],
+            "paint_poly_count": int(paint_poly_count),
+            "diagnostics": diag,
+            "_file": rec["file"],
+            "_paint_polys": paint_polys_scr,
+        })
+
+    # Optional motion-adaptive temporal smoothing (only blends when frame-to-frame shift is small!)
+    ts_win = int(temporal_smooth)
+    valid_uf = [uf for uf in unique_frames if not uf.get("empty", False)]
+    if ts_win > 1 and len(valid_uf) >= 3:
+        half = max(1, ts_win // 2)
+        orig_top = [np.asarray(uf["top"], dtype=float) for uf in valid_uf]
+        orig_bot = [np.asarray(uf["bottom"], dtype=float) for uf in valid_uf]
+        orig_ctr = [np.asarray(uf["centerline"], dtype=float) for uf in valid_uf]
+        for i, uf in enumerate(valid_uf):
+            acc_t = [orig_top[i]]
+            acc_b = [orig_bot[i]]
+            for off in range(-half, half + 1):
+                j = i + off
+                if off == 0 or j < 0 or j >= len(valid_uf):
+                    continue
+                shift = float(np.median(np.linalg.norm(orig_ctr[j] - orig_ctr[i], axis=1)))
+                if shift <= float(max_temporal_disp_px):
+                    acc_t.append(orig_top[j])
+                    acc_b.append(orig_bot[j])
+            if len(acc_t) > 1:
+                nt = np.mean(acc_t, axis=0)
+                nb = np.mean(acc_b, axis=0)
+                nc = 0.5 * (nt + nb)
+                nh = np.linalg.norm(nb - nt, axis=1)
+                uf["top"] = [[round(float(x), 2), round(float(y), 2)] for x, y in nt]
+                uf["bottom"] = [[round(float(x), 2), round(float(y), 2)] for x, y in nb]
+                uf["centerline"] = [[round(float(x), 2), round(float(y), 2)] for x, y in nc]
+                uf["height"] = [round(float(v), 2) for v in nh]
+
+    hold_counts = [int(uf["hold_frames"]) for uf in unique_frames]
+    h_cv_raw = float(np.std(all_raw_h) / max(1e-6, float(np.mean(all_raw_h)))) if all_raw_h else 0.0
+    h_cv_reg = float(np.std(all_reg_h) / max(1e-6, float(np.mean(all_reg_h)))) if all_reg_h else 0.0
+
+    qa_info = None
+    if qa_sheet:
+        qa_p = _preflight_write(qa_sheet, [frames_json, template_ass], force=force)
+        qa_info = _render_auto_ribbon_qa_sheet(unique_frames, qa_p)
+
+    paint_ass_info = None
+    if paint_over and paint_over_ass:
+        p_ass = _preflight_write(paint_over_ass, [frames_json, template_ass], force=force)
+        paint_ass_info = _write_ass_output(
+            p_ass,
+            paint_ass_lines,
+            template_ass=template_ass,
+            fold_title=fold_title or f"{safe_slug} patch",
+            group_key=SURFACE_GROUP_KEY,
+            collapsed=not expanded,
+        )
+
+    # Strip internal image paths/numpy arrays before serializing JSON
+    clean_frames = [{k: v for k, v in uf.items() if not k.startswith("_")} for uf in unique_frames]
+    metrics = {
+        "raw_frame_count": len(records),
+        "unique_frame_count": len(unique_frames),
+        "dedup_ratio": round(len(unique_frames) / max(1.0, float(len(records))), 4),
+        "detected_cadence_median": round(float(np.median(hold_counts)), 2) if hold_counts else 0.0,
+        "height_cv_raw": round(h_cv_raw, 4),
+        "height_cv_reg": round(h_cv_reg, 4),
+        "max_height_ratio_raw": round(max_ratio_raw, 4),
+        "max_height_ratio_reg": round(max_ratio_reg, 4),
+        "centerline_jitter_raw_px": round(float(np.mean(jitter_raw_list)), 3) if jitter_raw_list else None,
+        "centerline_jitter_px": round(float(np.mean(jitter_reg_list)), 3) if jitter_reg_list else 0.0,
+        "empty_frame_count": len(empty_indices),
+        "empty_frames": empty_indices,
+    }
+    doc: dict[str, Any] = {
+        "schema": "ass-studio.auto-ribbon.v1",
+        "slug": safe_slug,
+        "image_size": [img_w, img_h],
+        "roi": [rx, ry, rw, rh],
+        "mask_mode": mask_mode,
+        "cols": n_cols,
+        "diff_thresh": float(diff_thresh),
+        "height_mode": height_mode,
+        "height_smooth": float(height_smooth),
+        "max_height_ratio": float(max_height_ratio),
+        "spatial_smooth": float(spatial_smooth),
+        "temporal_smooth": ts_win,
+        "metrics": metrics,
+        "frames": clean_frames,
+    }
+    if range_out is not None:
+        doc["range"] = range_out
+    if paint_over:
+        doc["paint_over"] = {
+            "enabled": True,
+            "actor": patch_actor,
+            "line_count": len(paint_ass_lines),
+            "poly_count": total_paint_polys,
+            "ass_output": paint_ass_info,
+        }
+    if qa_info is not None:
+        doc["qa_sheet"] = qa_info
+    if out_json:
+        out_p = _preflight_write(out_json, [frames_json, template_ass], force=force)
+        out_p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        doc["output"] = str(out_p)
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI Entry Point & Self-Describing Schemas
 # ---------------------------------------------------------------------------
 
 COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -1655,6 +3106,40 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "cadence": "Tracks all consecutive frames internally for flow stability, then emits every Nth frame with end_ms stretched to next emitted frame or clip end.",
         },
     },
+    "auto-ribbon": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "surface_warp.py auto-ribbon",
+        "output_schema": "ass-studio.auto-ribbon.v1",
+        "required_args": ["--frames-dir"],
+        "optional_flags": [
+            "--frames-json", "--range", "--roi", "--mask-mode", "--cols", "--diff-thresh",
+            "--height-mode", "--height-smooth", "--max-height-ratio", "--spatial-smooth",
+            "--temporal-smooth", "--max-temporal-disp", "--cloth-lum-min", "--cloth-sat-max",
+            "--ink-lum-max", "--ink-sat-max", "--paint-over", "--paint-over-ass",
+            "--paint-dilate", "--paint-blur", "--paint-layer", "--paint-style",
+            "--slug", "--template-ass", "--fold-title", "--expanded", "--qa-sheet",
+            "--fps", "--output", "--force", "--compact",
+        ],
+        "minimal_example": {
+            "frames_dir": "frames/",
+            "frames_json": "frames/frames.json",
+            "range": [39, 128],
+            "roi": "220,10,1300,1010",
+            "mask_mode": "auto",
+            "cols": 24,
+            "height_mode": "regularized",
+            "max_height_ratio": 1.2,
+            "paint_over": True,
+            "paint_over_ass": "patch.ass",
+            "qa_sheet": "auto_ribbon_qa.png",
+            "output": "auto_ribbon.json",
+        },
+        "notes": {
+            "cadence": "Deduplicates static anime holds inside ROI via mean abs pixel diff >= --diff-thresh; preserves exact hold durations start_ms..end_ms.",
+            "height_regularization": "Guarantees max(h)/min(h) <= --max-height-ratio per frame so sleeves/hands/folds never balloon letters.",
+            "temporal_smooth": "Default 1 (off) for snappy 3s anime jumps; when >1, motion-adaptive blending only merges frames shifting <= --max-temporal-disp px.",
+        },
+    },
     "project": {
         "schema": "ass-studio.cli-schema.v1",
         "command": "surface_warp.py project",
@@ -1662,22 +3147,35 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
-            "surface": "cylinder | sphere | bicubic_fbf",
-            "render_mode": "vector | per-char (bicubic_fbf requires vector)",
+            "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf",
+            "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector)",
             "drawing": "ASS drawing string (alternative to text+font)",
             "text": "UTF-8 sign text (used with font)",
             "font": "Path to .ttf/.otf/.ttc font",
             "fontsize": "Font size in px (default 64.0)",
-            "grid_4x4": "Shape (4,4,2) in row-major [row=v_idx][col=u_idx]: [0][3]=top-right (u=1,v=0), [3][0]=bottom-left (u=0,v=1)",
-            "grid_keyframes": "List of {time_ms, grid_4x4} keyframes in row-major [row=v_idx][col=u_idx]",
+            "grid_4x4": "bicubic_fbf: shape (4,4,2) in row-major [row=v_idx][col=u_idx]",
+            "grid_keyframes": "bicubic_fbf: list of {time_ms, grid_4x4} keyframes in row-major [row=v_idx][col=u_idx]",
+            "grid_mesh": "dense_mesh: shape (Nv>=2, Nu>=2, 2) row-major [row=v_idx][col=u_idx]",
+            "mesh_keyframes": "dense_mesh: list of {time_ms, grid_mesh} keyframes",
+            "interp": "dense_mesh: catmull_rom (default) | bilinear",
+            "ribbon_json": "ribbon_fbf: path to ass-studio.auto-ribbon.v1 JSON (loads schedule + geometry)",
+            "ribbon_keyframes": "ribbon_fbf: list of {time_ms, top, bottom} or {time_ms, centerline, height, normals?}",
+            "height_mode": "ribbon_fbf: regularized (default) | constant | raw",
+            "height_smooth": "ribbon_fbf: normalized Gaussian sigma along arc-length (default 0.22)",
+            "max_height_ratio": "ribbon_fbf: max/min local height cap per frame (default 1.20)",
+            "normal_mode": "ribbon_fbf: perpendicular (default) | vertical_chord",
+            "fit_mode": "ribbon_fbf: fit (default with ribbon_json) | stretch (default otherwise)",
+            "u_range": "ribbon_fbf: [u_min, u_max] arc-length fraction (default [0, 1])",
+            "v_scale": "ribbon_fbf: vertical height fraction around centerline (default 0.78 w/ ribbon_json, else 1.0)",
+            "auto_chunk": "Boolean (default true); splits drawings >= max_cmds_per_frame into hole-safe unified-surface chunks",
             "prefix_tags": "Extra ASS override tags appended to each emitted event (e.g. '\\\\blur0.6\\\\bord0')",
             "lambert_shading": "Boolean; enables analytical OKLab shading on cylinder/sphere",
             "base_color_rgb": "[R, G, B] 0..255 base fill color for OKLab shading (default [255, 255, 255])",
             "ambient": "Ambient shading floor in [0, 1] (default 0.45)",
             "light_dir": "[lx, ly, lz] light direction vector (or keyframe list; default [0, -0.25, -1])",
-            "max_curve_err": "Adaptive Bezier flatness tolerance in px (default 0.5; raise to 0.8-1.5 or split words for complex Vietnamese brush fonts)",
+            "max_curve_err": "Adaptive Bezier flatness tolerance in px (default 0.5; raise to 0.8-1.5 for brush fonts)",
             "max_depth": "Max recursive subdivision depth (default 5)",
-            "max_cmds_per_frame": "Hard per-frame command budget cap (default 600)",
+            "max_cmds_per_frame": "Hard per-event command budget cap (default 600)",
             "layer": "ASS Layer integer (default 0)",
             "style": "ASS Style name (default 'Default')",
             "actor": "Optional Actor override (default SURF:<slug>.fill or .char)",
@@ -1790,8 +3288,41 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--output", help="Output mesh_track.json path")
     p_mt.add_argument("--force", action="store_true")
 
+    p_ar = sub.add_parser("auto-ribbon", help="Deterministic cadence dedup + dense ribbon extraction + paint-over + QA sheet")
+    p_ar.add_argument("--frames-dir", help="Directory of PNG frames or frames.json manifest")
+    p_ar.add_argument("--frames-json", default=None, help="Optional explicit frames.json manifest override")
+    p_ar.add_argument("--range", nargs=2, type=int, metavar=("START", "END"), default=None, help="Inclusive frame_index range START END")
+    p_ar.add_argument("--roi", default=None, help="Target ROI as x,y,w,h (default: full frame)")
+    p_ar.add_argument("--mask-mode", choices=("auto", "bright-cloth", "ink-band"), default="auto")
+    p_ar.add_argument("--cols", type=int, default=24, help="Number of ribbon sample columns (default: 24)")
+    p_ar.add_argument("--diff-thresh", type=float, default=2.5, help="Mean abs pixel diff threshold for unique cadence frames (default: 2.5)")
+    p_ar.add_argument("--height-mode", choices=("regularized", "constant", "raw"), default="regularized")
+    p_ar.add_argument("--height-smooth", type=float, default=0.22, help="Normalized Gaussian sigma for height regularization")
+    p_ar.add_argument("--max-height-ratio", type=float, default=1.20, help="Hard cap on max/min local ribbon height ratio per frame")
+    p_ar.add_argument("--spatial-smooth", type=float, default=1.2, help="Gaussian sigma (in columns) for per-frame top/bottom smoothing")
+    p_ar.add_argument("--temporal-smooth", type=int, default=1, help="Motion-adaptive temporal smoothing window (default: 1 = off)")
+    p_ar.add_argument("--max-temporal-disp", type=float, default=14.0, help="Max centerline shift (px) eligible for temporal blending")
+    p_ar.add_argument("--cloth-lum-min", type=float, default=205.0)
+    p_ar.add_argument("--cloth-sat-max", type=float, default=12.0)
+    p_ar.add_argument("--ink-lum-max", type=float, default=135.0)
+    p_ar.add_argument("--ink-sat-max", type=float, default=35.0)
+    p_ar.add_argument("--paint-over", action="store_true", help="Auto-detect cloth ink strokes and emit crease-preserving ring-median paint-over lines")
+    p_ar.add_argument("--paint-over-ass", default=None, help="Output ASS file for paint-over patch events")
+    p_ar.add_argument("--paint-dilate", type=int, default=4)
+    p_ar.add_argument("--paint-blur", type=float, default=1.8)
+    p_ar.add_argument("--paint-layer", type=int, default=1)
+    p_ar.add_argument("--paint-style", default="TS_Patch")
+    p_ar.add_argument("--slug", default="ribbon")
+    p_ar.add_argument("--template-ass", default=None, help="Optional master .ass when emitting --paint-over-ass")
+    p_ar.add_argument("--fold-title", "--fold", dest="fold_title", default=None)
+    p_ar.add_argument("--expanded", action="store_true")
+    p_ar.add_argument("--qa-sheet", default=None, help="Output PNG contact sheet showing ALL unique frames with ribbon overlays")
+    p_ar.add_argument("--fps", type=float, default=24000.0 / 1001.0)
+    p_ar.add_argument("--output", default=None, help="Output auto_ribbon.json path")
+    p_ar.add_argument("--force", action="store_true")
+
     for cname, chelp in (
-        ("project", "Project text/vector onto FBF 3D curved surface (cylinder, sphere, bicubic_fbf)"),
+        ("project", "Project text/vector onto FBF surface (cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf)"),
         ("adhere", "End-to-end non-rigid mesh adhesion with ROI/UV glyph alignment"),
         ("shade-fbf", "Generate multi-frame FBF OKLab fold luminance strips or shadow-layer"),
     ):
@@ -1846,6 +3377,66 @@ def main(argv: list[str] | None = None) -> int:
                 "output": res.get("output"),
             }
             agent_io.emit_json(summary if args.output else res, compact=args.compact, report_path=args.output)
+            return 0
+
+        if cmd == "auto-ribbon":
+            if not args.frames_dir and not args.frames_json:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    "auto-ribbon requires --frames-dir (or --frames-json)",
+                    field_path="$",
+                    schema_cmd="python3 scripts/surface_warp.py auto-ribbon --schema",
+                )
+            res = run_auto_ribbon(
+                frames_dir=args.frames_dir or Path(args.frames_json).resolve().parent,
+                frames_json=args.frames_json,
+                frame_range=tuple(args.range) if args.range is not None else None,
+                roi=args.roi,
+                mask_mode=args.mask_mode,
+                cols=args.cols,
+                diff_thresh=args.diff_thresh,
+                height_mode=args.height_mode,
+                height_smooth=args.height_smooth,
+                max_height_ratio=args.max_height_ratio,
+                spatial_smooth=args.spatial_smooth,
+                temporal_smooth=args.temporal_smooth,
+                max_temporal_disp_px=args.max_temporal_disp,
+                cloth_lum_min=args.cloth_lum_min,
+                cloth_sat_max=args.cloth_sat_max,
+                ink_lum_max=args.ink_lum_max,
+                ink_sat_max=args.ink_sat_max,
+                paint_over=args.paint_over,
+                paint_dilate=args.paint_dilate,
+                paint_blur=args.paint_blur,
+                paint_layer=args.paint_layer,
+                paint_style=args.paint_style,
+                slug=args.slug,
+                paint_over_ass=args.paint_over_ass,
+                qa_sheet=args.qa_sheet,
+                out_json=args.output,
+                template_ass=args.template_ass,
+                fold_title=args.fold_title,
+                expanded=args.expanded,
+                fps=args.fps,
+                force=args.force,
+            )
+            if args.output or agent_io.is_compact(args.compact):
+                summary = {
+                    "schema": res["schema"],
+                    "slug": res["slug"],
+                    "roi": res["roi"],
+                    "cols": res["cols"],
+                    "height_mode": res["height_mode"],
+                    "metrics": res["metrics"],
+                    "output": res.get("output"),
+                }
+                if "paint_over" in res:
+                    summary["paint_over"] = res["paint_over"]
+                if "qa_sheet" in res:
+                    summary["qa_sheet"] = res["qa_sheet"]
+                agent_io.emit_json(summary, compact=args.compact, report_path=args.output)
+            else:
+                agent_io.emit_json(res, compact=args.compact, report_path=args.output)
             return 0
 
         if not args.spec_json:

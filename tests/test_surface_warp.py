@@ -647,5 +647,232 @@ class TestSurfaceWarpCLIAndPreservation(unittest.TestCase):
             self.assertLess(data_pos, fonts_pos)
 
 
+class TestDenseMeshRibbonAndAutoRibbon(unittest.TestCase):
+    def test_dense_mesh_catmull_rom_and_bilinear_accuracy(self):
+        # 3x16 S-wave dense mesh in row-major [row=v][col=u]
+        nu, nv = 16, 3
+        grid = np.zeros((nv, nu, 2), dtype=float)
+        for iv in range(nv):
+            for iu in range(nu):
+                x = 100.0 + iu * 40.0
+                y = 200.0 + iv * 35.0 + 30.0 * math.sin(2.0 * math.pi * iu / (nu - 1))
+                grid[iv, iu] = [x, y]
+
+        # Exact node interpolation for both catmull_rom and bilinear
+        for mode in ("catmull_rom", "bilinear"):
+            for iv in (0, 1, 2):
+                for iu in (0, 5, 10, 15):
+                    px, py = surface_warp._eval_dense_mesh(iu / (nu - 1), iv / (nv - 1), grid, interp=mode)
+                    self.assertAlmostEqual(px, grid[iv, iu, 0], delta=1e-6)
+                    self.assertAlmostEqual(py, grid[iv, iu, 1], delta=1e-6)
+
+        # Catmull-Rom mid-segment should smoothly follow S-wave peak better than flat linear chord
+        spec = {
+            "surface": "dense_mesh",
+            "render_mode": "vector",
+            "slug": "swave_banner",
+            "drawing": "m 0 0 l 600 0 600 70 0 70 c",
+            "grid_mesh": grid.tolist(),
+            "interp": "catmull_rom",
+            "max_curve_err": 0.8,
+            "start_ms": 0,
+            "end_ms": 80,
+            "fps": 25.0,
+        }
+        res = surface_warp.project_surface_sequence(spec)
+        self.assertEqual(res["surface"], "dense_mesh")
+        self.assertEqual(res["event_count"], 2)
+        self.assertIn(" b ", res["lines"][0])
+        self.assertLessEqual(res["max_cmd_count"], 600)
+
+    def test_ribbon_fbf_arc_length_and_height_regularization(self):
+        # Deep U-curve with wild 2.5x height spike on right half (like Cut B sleeve/fold bug)
+        nu = 25
+        xs = np.linspace(200.0, 1000.0, nu)
+        ys_c = 400.0 + 180.0 * np.sin(np.linspace(0.0, math.pi, nu))
+        heights = np.full((nu,), 100.0, dtype=float)
+        heights[15:20] = 250.0  # 2.5x balloon spike!
+        top = np.stack([xs, ys_c - 0.5 * heights], axis=1)
+        bot = np.stack([xs, ys_c + 0.5 * heights], axis=1)
+
+        rtable = surface_warp._build_ribbon_table(
+            {"top": top, "bottom": bot},
+            height_mode="regularized",
+            height_smooth=0.22,
+            max_height_ratio=1.20,
+            normal_mode="perpendicular",
+        )
+        # Strict height ratio cap guaranteed!
+        h_ratio = float(np.max(rtable["height"]) / np.min(rtable["height"]))
+        self.assertLessEqual(h_ratio, 1.20 + 1e-6)
+
+        # Arc-length uniformity: equal Δs steps yield equal Euclidean arc-chord spacing
+        L = rtable["length"]
+        pts = [surface_warp._eval_ribbon_point(rtable, u * L, 0.0) for u in np.linspace(0.0, 1.0, 9)]
+        dists = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(8)]
+        cv_step = float(np.std(dists) / np.mean(dists))
+        self.assertLess(cv_step, 0.03)
+
+        # Test projection via ribbon_fbf preserves smooth non-ballooned height across a wide bar
+        spec = {
+            "surface": "ribbon_fbf",
+            "render_mode": "vector",
+            "drawing": "m 0 0 l 700 0 700 80 0 80 c",
+            "ribbon_keyframes": [{"time_ms": 0, "top": top.tolist(), "bottom": bot.tolist()}],
+            "height_mode": "regularized",
+            "max_height_ratio": 1.20,
+            "fit_mode": "stretch",
+            "max_curve_err": 1.0,
+            "frames": [{"frame_index": 0, "time_ms": 0, "end_ms": 42}],
+        }
+        res = surface_warp.project_surface_sequence(spec)
+        self.assertEqual(res["event_count"], 1)
+        self.assertIn(" b ", res["lines"][0])
+
+    def test_unified_auto_chunking_preserves_holes_and_zero_uv_seam(self):
+        # Build 6 synthetic letter-like squares along x=0..600 where letters 0 & 3 contain INNER HOLES!
+        # Using a tight max_cmds_per_frame forces splitting across multiple events while keeping
+        # each hole bound to its outer contour and every chunk warped by the exact same surface.
+        parts = []
+        for idx in range(6):
+            x0 = idx * 110
+            # Outer CW square
+            parts.append(f"m {x0} 0 l {x0 + 80} 0 {x0 + 80} 80 {x0} 80 c")
+            if idx in (0, 3):
+                # Inner CCW hole inside outer square
+                parts.append(f"m {x0 + 20} 20 l {x0 + 20} 60 {x0 + 60} 60 {x0 + 60} 20 c")
+        drawing = " ".join(parts)
+
+        comps = surface_warp._split_drawing_into_components(drawing, p_scale=1)
+        # Must yield EXACTLY 6 components (holes merged with letters 0 & 3, NOT split into 8!)
+        self.assertEqual(len(comps), 6)
+        self.assertEqual(len([c for c in comps[0]["cmds"] if c["cmd"] == "m"]), 2)
+        self.assertEqual(len([c for c in comps[3]["cmds"] if c["cmd"] == "m"]), 2)
+
+        # Curved ribbon that forces adaptive subdivision > max_cmds_per_frame=35
+        nu = 17
+        xs = np.linspace(100.0, 900.0, nu)
+        ys = 350.0 + 90.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, nu))
+        top = np.stack([xs, ys - 45.0], axis=1)
+        bot = np.stack([xs, ys + 45.0], axis=1)
+
+        spec_chunked = {
+            "surface": "ribbon_fbf",
+            "render_mode": "vector",
+            "drawing": drawing,
+            "ribbon_keyframes": [{"time_ms": 0, "top": top.tolist(), "bottom": bot.tolist()}],
+            "height_mode": "constant",
+            "fit_mode": "stretch",
+            "max_curve_err": 0.4,
+            "max_cmds_per_frame": 45,
+            "auto_chunk": True,
+            "frames": [{"frame_index": 0, "time_ms": 0, "end_ms": 100}],
+        }
+        spec_unified = dict(spec_chunked, max_cmds_per_frame=2000, auto_chunk=False)
+        res_c = surface_warp.project_surface_sequence(spec_chunked)
+        res_u = surface_warp.project_surface_sequence(spec_unified)
+
+        self.assertGreater(res_c["event_count"], 1)
+        self.assertEqual(res_c["chunked_frame_count"], 1)
+        self.assertTrue(all(ev["cmd_count"] <= 45 for ev in res_c["events"]))
+        # Every chunk's bounding box must sit inside the unified drawing's bounding box (zero UV jump/seam!)
+        u_draw = res_u["lines"][0].split("}", 1)[1].split("{\\p0}", 1)[0]
+        ub = surface_warp._compute_drawing_bbox(u_draw, p_scale=1)
+        assert ub is not None
+        for ev in res_c["events"]:
+            c_draw = ev["ass_line"].split("}", 1)[1].split("{\\p0}", 1)[0]
+            cb = surface_warp._compute_drawing_bbox(c_draw, p_scale=1)
+            assert cb is not None
+            self.assertGreaterEqual(cb[0], ub[0] - 0.5)
+            self.assertGreaterEqual(cb[1], ub[1] - 0.5)
+            self.assertLessEqual(cb[2], ub[2] + 0.5)
+            self.assertLessEqual(cb[3], ub[3] + 0.5)
+
+    def test_auto_ribbon_synthetic_cadence_dedup_paint_over_and_project_roundtrip(self):
+        import cv2
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fdir = td_p / "frames"
+            fdir.mkdir()
+            W, H = 640, 360
+            records = []
+            # 9 frames with 3s anime cadence: 3 unique cloth shapes, each held 3 frames!
+            for idx in range(9):
+                shape_id = idx // 3
+                img = np.full((H, W, 3), (120, 175, 220), dtype=np.uint8)  # warm sky background
+                xs = np.linspace(80, 560, 40)
+                phase = shape_id * 0.9
+                ys_c = 180.0 + 35.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, 40) + phase)
+                half_h = np.full((40,), 42.0)
+                half_h[28:34] = 72.0  # local sleeve/fold bump
+                top_pts = np.stack([xs, ys_c - half_h], axis=1)
+                bot_pts = np.stack([xs, ys_c + half_h], axis=1)
+                poly = np.vstack([top_pts, bot_pts[::-1]]).astype(np.int32)
+                cv2.fillPoly(img, [poly], (250, 250, 252))
+                # Draw dark ink strokes strictly inside cloth
+                for k in range(5, 35, 5):
+                    pt1 = (int(xs[k]), int(ys_c[k] - 12))
+                    pt2 = (int(xs[k] + 10), int(ys_c[k] + 12))
+                    cv2.line(img, pt1, pt2, (40, 40, 45), 4)
+                fp = fdir / f"f_{idx:03d}.png"
+                cv2.imwrite(str(fp), img)
+                records.append({"frame_index_0based": idx, "pts_ms_rounded": idx * 42, "file": fp.name})
+
+            manifest = fdir / "frames.json"
+            manifest.write_text(json.dumps({"frames": records}), encoding="utf-8")
+
+            out_json = td_p / "auto_ribbon.json"
+            qa_png = td_p / "qa_sheet.png"
+            patch_ass = td_p / "patch.ass"
+            script = str(SCRIPTS_DIR / "surface_warp.py")
+
+            # Verify --schema works for auto-ribbon
+            ps = subprocess.run([sys.executable, script, "auto-ribbon", "--schema", "--compact"], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(ps.stdout)["output_schema"], "ass-studio.auto-ribbon.v1")
+
+            proc = subprocess.run(
+                [
+                    sys.executable, script, "auto-ribbon",
+                    "--frames-dir", str(fdir), "--frames-json", str(manifest),
+                    "--range", "0", "8", "--roi", "40,40,560,280",
+                    "--mask-mode", "auto", "--cols", "20",
+                    "--height-mode", "regularized", "--max-height-ratio", "1.20",
+                    "--paint-over", "--paint-over-ass", str(patch_ass),
+                    "--qa-sheet", str(qa_png),
+                    "--output", str(out_json),
+                    "--slug", "synth_towel", "--force", "--compact",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            summary = json.loads(proc.stdout.strip())
+            self.assertEqual(summary["schema"], "ass-studio.auto-ribbon.v1")
+            self.assertEqual(summary["metrics"]["raw_frame_count"], 9)
+            self.assertEqual(summary["metrics"]["unique_frame_count"], 3)
+            self.assertEqual(summary["metrics"]["detected_cadence_median"], 3.0)
+            self.assertLessEqual(summary["metrics"]["max_height_ratio_reg"], 1.20 + 1e-3)
+            self.assertEqual(summary["metrics"]["empty_frame_count"], 0)
+            self.assertTrue(out_json.is_file())
+            self.assertTrue(qa_png.is_file())
+            self.assertTrue(patch_ass.is_file())
+            self.assertGreater(summary["paint_over"]["line_count"], 0)
+
+            # Verify direct round-trip into project --surface ribbon_fbf via ribbon_json
+            proj_spec = {
+                "surface": "ribbon_fbf",
+                "render_mode": "vector",
+                "slug": "synth_towel",
+                "drawing": "m 0 0 l 400 0 400 40 0 40 c",
+                "ribbon_json": str(out_json),
+                "fit_mode": "fit",
+                "max_curve_err": 1.0,
+            }
+            proj_res = surface_warp.project_surface_sequence(proj_spec)
+            self.assertEqual(proj_res["event_count"], 3)
+            self.assertEqual(proj_res["events"][0]["time_ms"], 0)
+            self.assertEqual(proj_res["events"][0]["end_ms"], 126)
+            self.assertEqual(proj_res["events"][2]["time_ms"], 252)
+            self.assertEqual(proj_res["events"][2]["end_ms"], 378)
+
+
 if __name__ == "__main__":
     unittest.main()
