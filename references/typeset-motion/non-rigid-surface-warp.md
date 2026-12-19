@@ -16,8 +16,8 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 | Biến dạng 4×4 Bézier có keyframe tay (banner uốn, nhãn cong đổi dáng) | `bicubic_fbf` | `surface_warp.py project` (`"surface": "bicubic_fbf"`) | Nội suy lưới 4×4 **row-major `[row=v_idx][col=u_idx]`** (`[0][3]` = góc trên phải `u=1,v=0`, `[3][0]` = góc dưới trái `u=0,v=1`) + tự chẻ đoạn Bézier thích ứng |
 | Lưới dày tùy ý $N_v \times N_u$ (khăn/cờ có sóng S-wave cục bộ, nếp gập nhiều đỉnh) | `dense_mesh` | `surface_warp.py project` (`"surface": "dense_mesh"`) | Nội suy `catmull_rom` C1 $O(1)$ hoặc `bilinear` qua lưới row-major `[v][u]` bất kỳ ($N_u=16\text{–}32, N_v=2\text{–}5$); không bị giới hạn 4×4 |
 | Băng rôn / khăn / ruy-băng vẫy FBF (cần đều chiều cao & khoảng cách chữ) | `ribbon_fbf` | `surface_warp.py auto-ribbon` → `surface_warp.py project` (`"surface": "ribbon_fbf"`) | Tự tham số hóa **độ dài cung chính xác** (arc-length) + **khóa đều chiều cao** (`max_height_ratio`) + tự chia chunk thống nhất không gãy khớp giữa các từ |
-| Da / vai / áo ít nhăn, không có nếp gấp sắc cắt ngang nét chữ | `mild_nonrigid` | `surface_warp.py mesh-track` → `surface_warp.py adhere` (`"mode": "per-char"`) | Jacobian cục bộ từng grapheme + advance thật từ `fontTools`; nhẹ hơn 5–10× `\p1` |
-| Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "tps"`) | Thin-Plate Spline + tự căn glyph vào ROI + tự chẻ `l` thành `b` qua nếp gấp |
+| Da / vai / áo ít nhăn, không có nếp gấp sắc cắt ngang nét chữ | `mild_nonrigid` | `surface_warp.py mesh-track` → `surface_warp.py adhere` (`"mode": "per-char"` hoặc `"mls_rigid"`) | Jacobian cục bộ từng grapheme + advance thật từ `fontTools` (hoặc MLS rigid bảo toàn góc/tỷ lệ chữ không méo xiên); nhẹ hơn 5–10× `\p1` |
+| Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "tps"` hoặc `"mls_rigid"`) | Thin-Plate Spline / Schaefer 2006 Moving Least Squares Rigid/Similarity + tự căn glyph vào ROI + tự chẻ `l` thành `b` qua nếp gấp |
 
 > **Ưu tiên tự động hóa để tiết kiệm token AI**: toàn bộ bước cơ khí (loại frame giữ nhịp `1s/2s/3s`, trích ribbon dày $N_u$ cột, chuẩn hóa chiều cao, paint-over bảo toàn nếp nhăn, xuất QA contact sheet toàn bộ unique frame) chạy bằng CLI tất định `surface_warp.py auto-ribbon`. AI chỉ quyết định phần sáng tạo/ngữ nghĩa (text, font, màu, chiến lược) và soi 1 tấm ảnh QA sheet gọn thay vì viết script ad-hoc hay mở lẻ từng frame.
 
@@ -39,13 +39,16 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   ```bash
   python3 scripts/surface_warp.py auto-ribbon \
     --frames-dir frames/ --frames-json frames/frames.json \
-    --range 39 128 --roi 220,0,1300,1020 \
-    --mask-mode auto --cols 24 \
-    --cloth-lum-min 205 --cloth-sat-max 10 \
-    --height-mode regularized --max-height-ratio 1.18 \
+    --range 39 128 --roi 170,0,1520,1040 \
+    --mask-mode auto --extract-mode medial --trim-ends 0.06 --timing-mode midpoint --cols 24 \
+    --cloth-lum-min 205 --cloth-sat-max 12 \
+    --height-mode regularized --max-height-ratio 1.20 \
     --paint-over --paint-over-ass patch.ass --slug towel_s2 \
     --qa-sheet auto_ribbon_qa.png --output auto_ribbon.json --force --compact
   ```
+  - `--extract-mode medial` (mặc định): trích trục giữa nội tại (Zhang-Suen thinning + đường trắc địa 2-pass Dijkstra + cắt nhánh gập góc corner-Y/tay áo + tia pháp tuyến full-res) nên bám đúng khăn cong chữ U/nghiêng sâu mà không bắn ngang ra ngoài khoảng trống như cắt cột dọc; dùng `--extract-mode columns` khi cần fallback cho banner nằm ngang thẳng trục.
+  - `--trim-ends <frac>` (mặc định `0.06`): gọt nhẹ hai đầu trục giữa để tránh chóp tay nhọn / góc gập mép vải.
+  - `--timing-mode midpoint` (mặc định): chốt ranh giới chuyển frame tại trung điểm centisecond `round(0.5 * (pts[i-1] + pts[i]) / 10) * 10` để tránh lỗi làm tròn 23.976fps khiến `libass` trễ 10ms và hiện nhầm frame trước (`f111`, `f117`); giữ nguyên PTS gốc ở trường `pts_ms` hoặc truyền `--timing-mode raw`.
   - Tự động loại frame giữ nhịp anime (`1s/2s/3s`, giữ đúng `time_ms..end_ms`), trích `cols` cột dày, **chuẩn hóa chiều cao** (`max(h)/min(h) <= --max-height-ratio`), **chỉ làm mượt thời gian thích ứng** (mặc định `--temporal-smooth 1` để không kéo trễ ở cảnh vải vẫy mạnh 50–100 px/drawing), và xuất 1 tấm QA sheet chứa **toàn bộ unique frames**.
   - Với khăn/vải trắng nằm cạnh tay áo sáng màu hoặc tia sáng sparkle, hạ `--cloth-sat-max 10 --cloth-lum-min 205` để chống loang mask sang tay áo; dùng `--mask-mode ink-band` nếu vải hòa lẫn nền trắng.
   - `--paint-over` tự tách nét mực tối bên trong mặt nạ vải đã thu vào, loại bóng nếp nhăn xám trung tính, lấy màu trung vị vành đai quanh từng nét và xuất file `.ass` patch gọn (`Actor=SURF:<slug>.patch`).
@@ -86,12 +89,13 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   - Với `surface: "bicubic_fbf"`, `grid_4x4` và `grid_keyframes[].grid_4x4` **bắt buộc dùng bố cục row-major `[row=v_idx][col=u_idx]`** (khớp `mesh_track` `reshape(ny, nx, 2)`, NumPy và OpenCV): `grid[0][0]` = trên-trái (`u=0, v=0`), `grid[0][3]` = trên-phải (`u=1, v=0`), `grid[3][0]` = dưới-trái (`u=0, v=1`), `grid[3][3]` = dưới-phải (`u=1, v=1`).
   - Với `cadence > 1`, frame được lấy mẫu cuối cùng tự kéo `end_ms` tới hết độ dài chuỗi/clip thay vì nháy 1 frame (42 ms).
   - `render_mode: "per-char"`: giữ font native, tính Jacobian cục bộ từng grapheme (advance thật qua `fontTools`), tự fade `\alpha` khi tiến sát viền limb và cull khi `nz_cam > cull_nz_threshold`.
-- **Bề mặt phi tuyến (`tps` / `per-char`)**:
+- **Bề mặt phi tuyến (`tps` / `mls_rigid` / `mls_similarity` / `per-char`)**:
   ```bash
   python3 scripts/surface_warp.py adhere spec_adhere.json \
     --template-ass master.ass --output-ass candidate.ass \
     --fold-title "Áo bay cảnh 03" --output report_adhere.json --compact
   ```
+  - `mode: "mls_rigid"` (Schaefer et al., SIGGRAPH 2006) bảo toàn tuyệt đối khoảng cách và góc cục bộ trên lưới điểm CoTracker3/Mocha/Lockdown/`mesh-track` mà không làm kéo xiên/méo nét chữ; `"mls_similarity"` cho phép phóng/thu đồng đều cục bộ (`mls_alpha`, mặc định `1.0`).
 - Tra schema đầy đủ trước khi viết spec:
   - `python3 scripts/surface_warp.py auto-ribbon --schema --compact`
   - `python3 scripts/surface_warp.py mesh-track --schema --compact`

@@ -868,10 +868,189 @@ class TestDenseMeshRibbonAndAutoRibbon(unittest.TestCase):
             }
             proj_res = surface_warp.project_surface_sequence(proj_spec)
             self.assertEqual(proj_res["event_count"], 3)
+            # Default timing_mode="midpoint": frame transitions snap to 10ms centisecond midpoints
             self.assertEqual(proj_res["events"][0]["time_ms"], 0)
-            self.assertEqual(proj_res["events"][0]["end_ms"], 126)
-            self.assertEqual(proj_res["events"][2]["time_ms"], 252)
-            self.assertEqual(proj_res["events"][2]["end_ms"], 378)
+            self.assertEqual(proj_res["events"][0]["end_ms"], 100)  # round(0.5*(84+126)/10)*10
+            self.assertEqual(proj_res["events"][1]["time_ms"], 100)
+            self.assertEqual(proj_res["events"][2]["time_ms"], 230)  # round(0.5*(210+252)/10)*10
+            self.assertEqual(proj_res["events"][2]["end_ms"], 380)   # round((336+42)/10)*10
+            ar_doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(ar_doc["extract_mode"], "medial")
+            self.assertEqual(ar_doc["timing_mode"], "midpoint")
+            self.assertEqual(ar_doc["frames"][0]["pts_ms"], 0)
+            self.assertEqual(ar_doc["frames"][1]["pts_ms"], 126)
+            self.assertEqual(ar_doc["frames"][2]["pts_ms"], 252)
+
+    def test_auto_ribbon_medial_deep_u_shape_vs_columns(self):
+        import cv2
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fdir = td_p / "frames"
+            fdir.mkdir()
+            W, H = 800, 600
+            # Synthetic deep U-shaped cloth banner: semicircle arc from -80° to +80°
+            # Outer radius 300, inner radius 210 (thickness 90px) -> vertical columns near
+            # the two upward arms slice the tilted ends and shoot outside the U-mask!
+            cx, cy = 400.0, 170.0
+            r_in, r_out = 210.0, 300.0
+            angles = np.linspace(math.radians(170.0), math.radians(10.0), 80)  # left arm -> belly -> right arm
+            outer = np.stack([cx + r_out * np.cos(angles), cy + r_out * np.sin(angles)], axis=1)
+            inner = np.stack([cx + r_in * np.cos(angles[::-1]), cy + r_in * np.sin(angles[::-1])], axis=1)
+            poly = np.vstack([outer, inner]).astype(np.int32)
+            img = np.full((H, W, 3), (120, 180, 230), dtype=np.uint8)
+            cv2.fillPoly(img, [poly], (252, 252, 253))
+            mask = np.zeros((H, W), dtype=np.uint8)
+            cv2.fillPoly(mask, [poly], 1)
+            fp = fdir / "f_000.png"
+            cv2.imwrite(str(fp), img)
+            (fdir / "frames.json").write_text(
+                json.dumps({"frames": [{"frame_index_0based": 0, "pts_ms_rounded": 0, "file": fp.name}]}),
+                encoding="utf-8",
+            )
+
+            res_med = surface_warp.run_auto_ribbon(
+                frames_dir=fdir, roi=(40, 60, 720, 480),
+                mask_mode="bright-cloth", extract_mode="medial",
+                trim_ends=0.05, cols=24, max_height_ratio=1.20,
+            )
+            self.assertEqual(res_med["metrics"]["empty_frame_count"], 0)
+            ctr = np.asarray(res_med["frames"][0]["centerline"], dtype=float)
+            top = np.asarray(res_med["frames"][0]["top"], dtype=float)
+            bot = np.asarray(res_med["frames"][0]["bottom"], dtype=float)
+            # 100% of medial centerline points must lie strictly inside the U-mask
+            inside = [
+                bool(mask[max(0, min(H - 1, int(round(y)))), max(0, min(W - 1, int(round(x))))] > 0)
+                for x, y in ctr
+            ]
+            self.assertTrue(all(inside), f"Medial centerline left U-mask: {sum(inside)}/{len(inside)} inside")
+            # Must curve UP toward both arms (endpoints markedly higher than belly center)
+            y_left, y_mid, y_right = float(ctr[0, 1]), float(ctr[len(ctr) // 2, 1]), float(ctr[-1, 1])
+            self.assertLess(y_left, y_mid - 120.0)
+            self.assertLess(y_right, y_mid - 120.0)
+            # Left arm must be to the left of right arm (L->R oriented)
+            self.assertLess(float(ctr[0, 0]), float(ctr[-1, 0]) - 300.0)
+            # Top curve lies inside inner concavity (closer to arc center than bottom curve)
+            r_top_mid = math.hypot(float(top[len(top) // 2, 0] - cx), float(top[len(top) // 2, 1] - cy))
+            r_bot_mid = math.hypot(float(bot[len(bot) // 2, 0] - cx), float(bot[len(bot) // 2, 1] - cy))
+            self.assertLess(r_top_mid, r_bot_mid - 50.0)
+
+            # Compare radial accuracy against true concentric arc radii (r_in=210, r_out=300)
+            r_top_err_med = float(np.max(np.abs(np.linalg.norm(top - [cx, cy], axis=1) - r_in)))
+            r_bot_err_med = float(np.max(np.abs(np.linalg.norm(bot - [cx, cy], axis=1) - r_out)))
+            self.assertLess(r_top_err_med, 6.0)
+            self.assertLess(r_bot_err_med, 6.0)
+            self.assertLess(res_med["metrics"]["max_height_ratio_raw"], 1.10)
+
+            # Contrast with legacy columns mode: vertical slicing blows out radial & thickness accuracy
+            res_col = surface_warp.run_auto_ribbon(
+                frames_dir=fdir, roi=(40, 60, 720, 480),
+                mask_mode="bright-cloth", extract_mode="columns",
+                cols=24, max_height_ratio=1.20,
+            )
+            top_col = np.asarray(res_col["frames"][0]["top"], dtype=float)
+            r_top_err_col = float(np.max(np.abs(np.linalg.norm(top_col - [cx, cy], axis=1) - r_in)))
+            self.assertGreater(r_top_err_col, 25.0)
+            self.assertGreater(res_col["metrics"]["max_height_ratio_raw"], 1.50)
+
+    def test_auto_ribbon_midpoint_timing_23976fps(self):
+        # Exact 24000/1001 fps PTS where floor(pts_ms/10) landed 10ms late on f111 & f117
+        fps = 24000.0 / 1001.0
+        recs = [
+            {"frame_index": i, "time_ms": int(round(i * 1000.0 / fps)), "end_ms": int(round((i + 1) * 1000.0 / fps))}
+            for i in range(120)
+        ]
+        # Verify raw rounded PTS for f111=4630 (>4629.625) and f117=4880 (>4879.875)
+        self.assertEqual(recs[111]["time_ms"], 4630)
+        self.assertEqual(recs[117]["time_ms"], 4880)
+        b111 = surface_warp._midpoint_boundary_ms(recs[110]["time_ms"], recs[111]["time_ms"])
+        b117 = surface_warp._midpoint_boundary_ms(recs[116]["time_ms"], recs[117]["time_ms"])
+        self.assertEqual(b111, 4610)
+        self.assertEqual(b117, 4860)
+        self.assertEqual(surface_warp._format_ass_time(b111), "0:00:04.61")
+        self.assertEqual(surface_warp._format_ass_time(b117), "0:00:04.86")
+        # Boundary must sit strictly between prev real PTS and current real PTS
+        for fi, bnd in ((39, surface_warp._midpoint_boundary_ms(recs[38]["time_ms"], recs[39]["time_ms"])), (111, b111), (117, b117)):
+            self.assertGreater(float(bnd), (fi - 1) * 1000.0 / fps)
+            self.assertLessEqual(float(bnd), fi * 1000.0 / fps)
+
+        # Verify _resolve_frame_schedule(timing_mode="midpoint") with a frames.json manifest
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            manifest = td_p / "frames.json"
+            manifest.write_text(
+                json.dumps({
+                    "frames": [
+                        {"frame_index_0based": i, "pts_ms_rounded": int(round(i * 1000.0 / fps)), "file": f"f_{i:03d}.png"}
+                        for i in range(119)
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            sched = surface_warp._resolve_frame_schedule({"frames_manifest": str(manifest), "fps": fps, "timing_mode": "midpoint"})
+            self.assertEqual(sched[0]["time_ms"], 0)
+            self.assertEqual(sched[111]["time_ms"], 4610)
+            self.assertEqual(sched[117]["time_ms"], 4860)
+
+    def test_adhere_mls_rigid_preserves_distances_and_angles(self):
+        # 1. Exact rigid transform invariance: R(35 deg) * p + t
+        src = np.array([[100.0, 100.0], [300.0, 100.0], [300.0, 200.0], [100.0, 200.0]])
+        theta = math.radians(35.0)
+        rot = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
+        trans = np.array([150.0, -40.0])
+        dst_rigid = (src @ rot.T) + trans
+        for qpt in ([150.0, 130.0], [220.0, 170.0], [200.0, 150.0]):
+            expected = (np.asarray(qpt) @ rot.T) + trans
+            got = np.asarray(surface_warp._mls_warp_point(qpt, src, dst_rigid, mode="rigid"))
+            np.testing.assert_allclose(got, expected, atol=1e-6)
+
+        # 2. Control-point interpolation accuracy
+        dst_stretch = np.array([[100.0, 100.0], [500.0, 100.0], [500.0, 200.0], [100.0, 200.0]])
+        for pi, qi in zip(src, dst_stretch):
+            got_i = np.asarray(surface_warp._mls_warp_point(pi, src, dst_stretch, mode="rigid"))
+            np.testing.assert_allclose(got_i, qi, atol=1e-6)
+
+        # 3. Rigid vs Similarity under uniform 2x scale + rotation:
+        #    Rigid keeps distance from weighted centroid ||f_r(v) - q*|| == ||v - p*||;
+        #    Similarity scales it by exact factor 2.0.
+        dst_sim = (src @ (2.0 * rot.T)) + trans
+        v_test = np.array([210.0, 145.0])
+        diff = src - v_test
+        w = 1.0 / (np.sum(diff * diff, axis=1) + 1e-12)
+        p_star = np.sum(w[:, None] * src, axis=0) / np.sum(w)
+        q_star_sim = np.sum(w[:, None] * dst_sim, axis=0) / np.sum(w)
+        fr_pt = np.asarray(surface_warp._mls_warp_point(v_test, src, dst_sim, mode="rigid"))
+        fs_pt = np.asarray(surface_warp._mls_warp_point(v_test, src, dst_sim, mode="similarity"))
+        self.assertAlmostEqual(
+            float(np.linalg.norm(fr_pt - q_star_sim)),
+            float(np.linalg.norm(v_test - p_star)),
+            places=5,
+        )
+        self.assertAlmostEqual(
+            float(np.linalg.norm(fs_pt - q_star_sim)),
+            2.0 * float(np.linalg.norm(v_test - p_star)),
+            places=5,
+        )
+
+        # 4. End-to-end adhere_surface_sequence(mode="mls_rigid")
+        spec = {
+            "mode": "mls_rigid",
+            "slug": "mls_cloth",
+            "drawing": "m 0 0 l 100 0 100 40 0 40 c",
+            "roi": [100, 100, 200, 100],
+            "src_points": src.tolist(),
+            "frames": [
+                {"frame_index": 0, "time_ms": 0, "end_ms": 42, "dst_points": src.tolist()},
+                {"frame_index": 1, "time_ms": 42, "end_ms": 84, "dst_points": dst_rigid.tolist()},
+            ],
+            "fit_mode": "fit",
+            "max_curve_err": 1.0,
+        }
+        res = surface_warp.adhere_surface_sequence(spec)
+        self.assertEqual(res["schema"], "ass-studio.surface-adhere.v1")
+        self.assertEqual(res["mode"], "mls_rigid")
+        self.assertEqual(res["event_count"], 2)
+        self.assertNotEqual(res["lines"][0], res["lines"][1])
+        self.assertIn("SURF:mls_cloth.fill", res["lines"][0])
 
 
 if __name__ == "__main__":

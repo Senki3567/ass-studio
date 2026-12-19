@@ -1521,17 +1521,45 @@ def _shade_oklab_rgb(base_rgb: Sequence[float], gain: float) -> list[float]:
     return ms._oklab_to_srgb8((max(0.0, min(1.0, L * gain)), a, b))
 
 
+def _midpoint_boundary_ms(prev_pts_ms: float | None, cur_pts_ms: float, *, is_first_clip_frame: bool = False) -> int:
+    """Snap a frame transition boundary to the nearest 10ms ASS centisecond midpoint.
+
+    Avoids the 23.976fps `floor(pts_ms / 10)` bug where e.g. `f111` (`4629.625ms`,
+    rounded `4630`) landed at `0:00:04.63` (10ms late so libass rendered `f108`).
+    Midpoint `round(0.5 * (prev + cur) / 10) * 10` yields `4610ms` (`0:00:04.61`).
+    """
+    if is_first_clip_frame or prev_pts_ms is None:
+        return max(0, int(round(float(cur_pts_ms) / 10.0) * 10))
+    mid = 0.5 * (float(prev_pts_ms) + float(cur_pts_ms))
+    return max(0, int(round(mid / 10.0) * 10))
+
+
 def _resolve_frame_schedule(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Build frame schedule [{frame_index, time_ms, end_ms}, ...] from spec."""
     cadence = max(1, int(spec.get("cadence", 1)))
+    timing_mode = str(spec.get("timing_mode", "raw")).lower()
     if spec.get("frames"):
         raw = list(spec["frames"])
     elif spec.get("frames_manifest"):
         recs = _load_frame_records(spec["frames_manifest"], fps=float(spec.get("fps", 24000.0 / 1001.0)))
+        fps_f = float(spec.get("fps", 24000.0 / 1001.0))
+        step_default = max(1, int(round(1000.0 / max(1e-6, fps_f))))
         raw = []
         for i, r in enumerate(recs):
-            end_ms = recs[i + 1]["time_ms"] if i + 1 < len(recs) else r["time_ms"] + int(round(1000.0 / float(spec.get("fps", 24000.0 / 1001.0))))
-            raw.append({"frame_index": r["frame_index"], "time_ms": r["time_ms"], "end_ms": end_ms, "file": r["file"]})
+            if timing_mode == "midpoint":
+                t0 = 0 if (i == 0 and int(r["frame_index"]) == 0) else _midpoint_boundary_ms(
+                    recs[i - 1]["time_ms"] if i > 0 else float(r["time_ms"]) - step_default,
+                    r["time_ms"],
+                )
+                end_ms = (
+                    _midpoint_boundary_ms(r["time_ms"], recs[i + 1]["time_ms"])
+                    if i + 1 < len(recs)
+                    else int(round((float(r["time_ms"]) + step_default) / 10.0) * 10)
+                )
+            else:
+                t0 = r["time_ms"]
+                end_ms = recs[i + 1]["time_ms"] if i + 1 < len(recs) else r["time_ms"] + step_default
+            raw.append({"frame_index": r["frame_index"], "time_ms": t0, "end_ms": end_ms, "file": r["file"]})
     else:
         fps = float(spec.get("fps", 24000.0 / 1001.0))
         start_ms = float(spec.get("start_ms", 0))
@@ -2187,12 +2215,61 @@ def generate_fold_shading_fbf(spec: dict[str, Any]) -> dict[str, Any]:
 # 4. End-to-End Non-Rigid Mesh Adhesion (`adhere`: TPS / Per-Char + ROI Align)
 # ---------------------------------------------------------------------------
 
+def _mls_warp_point(pt: Sequence[float], src_pts, dst_pts, *, mode: str = "rigid", alpha: float = 1.0) -> list[float]:
+    """Closed-form Moving Least Squares deformation (Schaefer et al., SIGGRAPH 2006).
+
+    Supports `rigid` (preserves local distances & angles — ideal for non-rigid cloth/skin
+    meshes without shearing letters) and `similarity` (allows uniform local scaling).
+    """
+    np = _numpy()
+    v = np.asarray(pt, dtype=float)
+    p = np.asarray(src_pts, dtype=float)
+    q = np.asarray(dst_pts, dtype=float)
+    diff = p - v
+    d2 = np.sum(diff * diff, axis=1)
+    hit = int(np.argmin(d2))
+    if float(d2[hit]) < 1e-12:
+        return [float(q[hit, 0]), float(q[hit, 1])]
+    w = 1.0 / np.power(d2 + 1e-12, float(alpha))
+    w_sum = float(np.sum(w))
+    if w_sum <= 1e-18:
+        return [float(v[0]), float(v[1])]
+    p_star = np.sum(w[:, None] * p, axis=0) / w_sum
+    q_star = np.sum(w[:, None] * q, axis=0) / w_sum
+    p_hat = p - p_star
+    q_hat = q - q_star
+    vp = v - p_star
+    # Scalar dot products for 2x2 similarity/rotation matrix (O(N), zero matrix inversion)
+    a_coef = float(np.sum(w * (p_hat[:, 0] * q_hat[:, 0] + p_hat[:, 1] * q_hat[:, 1])))
+    b_coef = float(np.sum(w * (-p_hat[:, 1] * q_hat[:, 0] + p_hat[:, 0] * q_hat[:, 1])))
+    if mode == "similarity":
+        mu_s = float(np.sum(w * (p_hat[:, 0] * p_hat[:, 0] + p_hat[:, 1] * p_hat[:, 1])))
+        if mu_s <= 1e-12:
+            return [float(vp[0] + q_star[0]), float(vp[1] + q_star[1])]
+        c_s = a_coef / mu_s
+        s_s = b_coef / mu_s
+        return [
+            float(q_star[0] + c_s * vp[0] - s_s * vp[1]),
+            float(q_star[1] + s_s * vp[0] + c_s * vp[1]),
+        ]
+    # Rigid mode: normalize (A, B) so local Jacobian is strictly SO(2) (pure rotation)
+    r_len = math.hypot(a_coef, b_coef)
+    if r_len <= 1e-12:
+        return [float(vp[0] + q_star[0]), float(vp[1] + q_star[1])]
+    c_r = a_coef / r_len
+    s_r = b_coef / r_len
+    return [
+        float(q_star[0] + c_r * vp[0] - s_r * vp[1]),
+        float(q_star[1] + s_r * vp[0] + c_r * vp[1]),
+    ]
+
+
 def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     """End-to-end non-rigid mesh adhesion fixing glyph-to-ROI alignment & font advances."""
     ms = _motion_studio()
     mode = str(spec.get("mode", "tps")).lower()
-    if mode not in ("tps", "per-char"):
-        raise ValueError(f"Unsupported adhere mode: {mode!r} (choose tps or per-char)")
+    if mode not in ("tps", "per-char", "mls_rigid", "mls_similarity"):
+        raise ValueError(f"Unsupported adhere mode: {mode!r} (choose tps, mls_rigid, mls_similarity, or per-char)")
 
     mesh_doc: dict[str, Any] = {}
     if spec.get("mesh_track_json"):
@@ -2267,6 +2344,107 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         tps_spec["p_scale"] = p_scale
         tps_spec["precision"] = precision
         warp_res = ms.generate_tps_warp_sequence(tps_spec)
+    elif mode in ("mls_rigid", "mls_similarity"):
+        np = _numpy()
+        if spec.get("drawing"):
+            base_drawing = str(spec["drawing"])
+        elif spec.get("text") and spec.get("font"):
+            t2s = ms.text_to_ass_shape(
+                str(spec["text"]),
+                str(spec["font"]),
+                fontsize=float(spec.get("fontsize", 64.0)),
+                spacing=float(spec.get("spacing", 0.0)),
+                p_scale=p_scale,
+                precision=precision,
+                kern=bool(spec.get("kern", True)),
+                normalize_origin=True,
+                anchor="an7",
+                shaper=str(spec.get("shaper", "auto")),
+                language=str(spec.get("language", "vi")),
+            )
+            base_drawing = t2s["drawing"]
+        else:
+            raise ValueError(f"adhere mode={mode!r} requires 'drawing' or ('text' and 'font')")
+
+        alignment_info = align_drawing_to_roi(
+            base_drawing, target_roi, fit_mode=fit_mode, p_scale=p_scale, precision=precision, padding_px=padding_px
+        )
+        aligned_draw = alignment_info["drawing"]
+        src_arr = np.asarray(src_pts, dtype=float)
+        mls_alpha = float(spec.get("mls_alpha", 1.0))
+        mls_kind = "similarity" if mode == "mls_similarity" else "rigid"
+        max_curve_err = float(spec.get("max_curve_err", 0.5))
+        max_depth = int(spec.get("max_depth", 5))
+        max_cmds = int(spec.get("max_cmds_per_frame", 600))
+        layer = int(spec.get("layer", 0))
+        style = str(spec.get("style", "Default"))
+        prefix_tags = str(spec.get("prefix_tags", ""))
+        scale_f = float(1 << (max(1, p_scale) - 1))
+
+        sched = _resolve_frame_schedule({
+            "frames": raw_frames,
+            "cadence": cadence,
+            "fps": float(spec.get("fps", 24000.0 / 1001.0)),
+        })
+        mls_events: list[dict[str, Any]] = []
+        mls_lines: list[str] = []
+        mls_warnings: list[dict[str, Any]] = []
+        max_cmd_seen = 0
+        for fr in sched:
+            t0 = int(fr["time_ms"])
+            t1 = int(fr["end_ms"])
+            dst_arr = np.asarray(fr["dst_points"], dtype=float)
+            vis = fr.get("visibility")
+            if vis is not None and len(vis) == len(src_arr):
+                keep = np.asarray(vis, dtype=float) >= 0.5
+                if int(keep.sum()) >= 3:
+                    p_use, q_use = src_arr[keep], dst_arr[keep]
+                else:
+                    p_use, q_use = src_arr, dst_arr
+            else:
+                p_use, q_use = src_arr, dst_arr
+
+            def _mls_fn(pt, _p=p_use, _q=q_use):
+                return _mls_warp_point(pt, _p, _q, mode=mls_kind, alpha=mls_alpha)
+
+            cmds = ms.subdivide_ass_drawing(
+                aligned_draw, _mls_fn,
+                max_curve_err=max_curve_err, max_depth=max_depth,
+                p_scale=p_scale, max_total_cmds=max_cmds,
+            )
+            warped_cmds = [
+                {
+                    "cmd": c["cmd"],
+                    "pts": [[v * scale_f for v in _mls_fn([pt[0] / scale_f, pt[1] / scale_f])] for pt in c["pts"]],
+                }
+                for c in cmds
+            ]
+            cmd_count = len(warped_cmds)
+            max_cmd_seen = max(max_cmd_seen, cmd_count)
+            if cmd_count >= max_cmds:
+                mls_warnings.append({"time_ms": t0, "issue": "cmd_budget_cap_reached", "cmd_count": cmd_count, "limit": max_cmds})
+            warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
+            line = (
+                f"Dialogue: {layer},{_format_ass_time(t0)},{_format_ass_time(t1)},"
+                f"{style},{actor_main},0,0,0,,"
+                f"{{\\an7\\pos(0,0)\\p{p_scale}{prefix_tags}}}{warped_str}{{\\p0}}"
+            )
+            mls_lines.append(line)
+            mls_events.append({
+                "frame_index": int(fr.get("frame_index", len(mls_events))),
+                "time_ms": t0,
+                "end_ms": t1,
+                "cmd_count": cmd_count,
+                "ass_line": line,
+            })
+        warp_res = {
+            "event_count": len(mls_events),
+            "max_cmd_count": max_cmd_seen,
+            "budget_exceeded": any(w.get("issue") == "cmd_budget_cap_reached" for w in mls_warnings),
+            "warnings": mls_warnings,
+            "events": mls_events,
+            "lines": mls_lines,
+        }
     else:
         pcw_spec = dict(spec)
         pcw_spec.pop("mesh_track_json", None)
@@ -2465,6 +2643,482 @@ def _extract_ink_band_mask(
             clean[labels == lbl] = 1
     fill_ratio = float(clean.sum()) / max(1.0, float(rw * rh))
     return clean, {"fill_ratio": round(fill_ratio, 4), "component_count": max(0, int(num_lbl - 1))}
+
+
+def _zhang_suen_thin(binary_mask):
+    """Pure-NumPy vectorized Zhang-Suen thinning returning 0/1 uint8 8-connected skeleton."""
+    np = _numpy()
+    skel = np.pad((binary_mask > 0).astype(np.uint8), 1, mode="constant", constant_values=0)
+    for _ in range(256):
+        changed = False
+        for step in (0, 1):
+            p2 = skel[:-2, 1:-1]
+            p3 = skel[:-2, 2:]
+            p4 = skel[1:-1, 2:]
+            p5 = skel[2:, 2:]
+            p6 = skel[2:, 1:-1]
+            p7 = skel[2:, :-2]
+            p8 = skel[1:-1, :-2]
+            p9 = skel[:-2, :-2]
+            p1 = skel[1:-1, 1:-1]
+            b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+            a = (
+                ((p2 == 0) & (p3 == 1)).astype(np.uint8)
+                + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
+                + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
+                + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
+                + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
+                + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
+                + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
+                + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
+            )
+            if step == 0:
+                cond = (
+                    (p1 == 1) & (b >= 2) & (b <= 6) & (a == 1)
+                    & ((p2 * p4 * p6) == 0) & ((p4 * p6 * p8) == 0)
+                )
+            else:
+                cond = (
+                    (p1 == 1) & (b >= 2) & (b <= 6) & (a == 1)
+                    & ((p2 * p4 * p8) == 0) & ((p2 * p6 * p8) == 0)
+                )
+            if bool(np.any(cond)):
+                p1[cond] = 0
+                changed = True
+        if not changed:
+            break
+    return skel[1:-1, 1:-1]
+
+
+def _skeleton_geodesic_path(
+    skel,
+    *,
+    scale: float = 1.0,
+    roi_origin: tuple[float, float] = (0.0, 0.0),
+    prev_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None,
+):
+    """Find weighted 8-connected geodesic spine on a binary skeleton (2-pass Dijkstra diameter).
+
+    When `prev_endpoints` is provided (screen coords of previous valid frame's start/end),
+    chooses among significant skeleton endpoint pairs (`length >= 0.70 * diameter`) to prevent
+    jumping onto transient T-junction leaks (e.g. sky sparkles merging into cloth top edge)
+    and prevents 180-degree start/end flips across frames.
+    """
+    import heapq
+
+    cv2 = _cv2()
+    np = _numpy()
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats((skel > 0).astype(np.uint8), connectivity=8)
+    if num_lbl <= 1:
+        return None
+    # Pick largest skeleton connected component
+    best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    ys, xs = np.where(labels == best_lbl)
+    k = int(ys.size)
+    if k < 2:
+        return None
+
+    h, w = skel.shape
+    idx_grid = np.full((h, w), -1, dtype=np.int32)
+    idx_grid[ys, xs] = np.arange(k, dtype=np.int32)
+    sqrt2 = math.sqrt(2.0)
+    nbrs = (
+        (-1, -1, sqrt2), (-1, 0, 1.0), (-1, 1, sqrt2),
+        (0, -1, 1.0),                  (0, 1, 1.0),
+        (1, -1, sqrt2),  (1, 0, 1.0),  (1, 1, sqrt2),
+    )
+
+    def _dijkstra(src: int):
+        dist = np.full((k,), np.inf, dtype=float)
+        prev = np.full((k,), -1, dtype=np.int32)
+        dist[src] = 0.0
+        pq: list[tuple[float, int]] = [(0.0, src)]
+        while pq:
+            d, u = heapq.heappop(pq)
+            if d > dist[u]:
+                continue
+            uy, ux = int(ys[u]), int(xs[u])
+            for dy, dx, wt in nbrs:
+                ny, nx = uy + dy, ux + dx
+                if 0 <= ny < h and 0 <= nx < w:
+                    v = int(idx_grid[ny, nx])
+                    if v >= 0:
+                        nd = d + wt
+                        if nd < dist[v]:
+                            dist[v] = nd
+                            prev[v] = u
+                            heapq.heappush(pq, (nd, v))
+        far = int(np.argmax(dist))
+        return far, dist, prev
+
+    def _reconstruct(prev_arr, dst: int):
+        seq = []
+        cur = int(dst)
+        while cur != -1:
+            seq.append([float(xs[cur]), float(ys[cur])])
+            cur = int(prev_arr[cur])
+        return np.asarray(seq[::-1], dtype=float)
+
+    def _to_scr(pt_xy: tuple[float, float]) -> tuple[float, float]:
+        return (
+            (float(pt_xy[0]) + 0.5) / scale - 0.5 + roi_origin[0],
+            (float(pt_xy[1]) + 0.5) / scale - 0.5 + roi_origin[1],
+        )
+
+    # 2-pass Dijkstra for exact weighted geodesic diameter
+    u0, _, _ = _dijkstra(0)
+    v0, dist_u0, prev_u0 = _dijkstra(u0)
+    diam = float(dist_u0[v0])
+    if diam < 1.0:
+        return None
+    best_path = _reconstruct(prev_u0, v0)
+
+    if prev_endpoints is not None:
+        # Collect degree-1 skeleton leaf tips (plus diameter endpoints)
+        deg = np.zeros((k,), dtype=np.int32)
+        for i in range(k):
+            uy, ux = int(ys[i]), int(xs[i])
+            cnt = 0
+            for dy, dx, _ in nbrs:
+                ny, nx = uy + dy, ux + dx
+                if 0 <= ny < h and 0 <= nx < w and idx_grid[ny, nx] >= 0:
+                    cnt += 1
+            deg[i] = cnt
+        tips = set(int(i) for i in np.where(deg == 1)[0])
+        tips.add(u0)
+        tips.add(v0)
+        # Bound Dijkstra fan-out if a noisy skeleton has many tiny leaves
+        tip_list = sorted(tips, key=lambda idx: float(dist_u0[idx]), reverse=True)
+        if len(tip_list) > 12:
+            # Keep diameter ends + evenly spread/furthest extreme tips
+            selected = {u0, v0}
+            for t in tip_list:
+                selected.add(t)
+                if len(selected) >= 8:
+                    break
+            for fn in (np.argmin, np.argmax):
+                selected.add(int(tip_list[int(fn(xs[tip_list]))]))
+                selected.add(int(tip_list[int(fn(ys[tip_list]))]))
+            tip_list = sorted(selected)
+
+        if len(tip_list) >= 2:
+            ps, pe = prev_endpoints
+            min_len = 0.70 * diam
+            best_score = float("inf")
+            best_pair: tuple[int, int] | None = None
+            dcache: dict[int, tuple[Any, Any]] = {u0: (dist_u0, prev_u0)}
+            for ti in range(len(tip_list)):
+                a = tip_list[ti]
+                if a not in dcache:
+                    _, da, pa = _dijkstra(a)
+                    dcache[a] = (da, pa)
+                da, _ = dcache[a]
+                sa = _to_scr((float(xs[a]), float(ys[a])))
+                for tj in range(ti + 1, len(tip_list)):
+                    b = tip_list[tj]
+                    length = float(da[b])
+                    if length < min_len:
+                        continue
+                    sb = _to_scr((float(xs[b]), float(ys[b])))
+                    # Evaluate both orientations a->b and b->a against previous frame endpoints
+                    c_ab = math.hypot(sa[0] - ps[0], sa[1] - ps[1]) + math.hypot(sb[0] - pe[0], sb[1] - pe[1])
+                    c_ba = math.hypot(sb[0] - ps[0], sb[1] - ps[1]) + math.hypot(sa[0] - pe[0], sa[1] - pe[1])
+                    if c_ab <= c_ba:
+                        score = c_ab - 0.15 * length
+                        pair = (a, b)
+                    else:
+                        score = c_ba - 0.15 * length
+                        pair = (b, a)
+                    if score < best_score:
+                        best_score = score
+                        best_pair = pair
+            if best_pair is not None:
+                a, b = best_pair
+                _, pa = dcache[a]
+                best_path = _reconstruct(pa, b)
+
+    # Orient consistently
+    s_scr = _to_scr((best_path[0, 0], best_path[0, 1]))
+    e_scr = _to_scr((best_path[-1, 0], best_path[-1, 1]))
+    if prev_endpoints is not None:
+        ps, pe = prev_endpoints
+        keep = math.hypot(s_scr[0] - ps[0], s_scr[1] - ps[1]) + math.hypot(e_scr[0] - pe[0], e_scr[1] - pe[1])
+        flip = math.hypot(e_scr[0] - ps[0], e_scr[1] - ps[1]) + math.hypot(s_scr[0] - pe[0], s_scr[1] - pe[1])
+        if flip < keep:
+            best_path = best_path[::-1].copy()
+    else:
+        if (s_scr[0] > e_scr[0]) or (abs(s_scr[0] - e_scr[0]) < 1e-6 and s_scr[1] > e_scr[1]):
+            best_path = best_path[::-1].copy()
+    return best_path
+
+
+def _extract_ribbon_medial(
+    mask_roi,
+    roi_xywh: tuple[int, int, int, int],
+    *,
+    cols: int = 24,
+    spatial_smooth: float = 1.2,
+    trim_ends: float = 0.06,
+    prev_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    max_skel_dim: int = 240,
+) -> tuple[Any, Any, int, tuple[tuple[float, float], tuple[float, float]], float] | None:
+    """Extract curved ribbon via intrinsic medial axis (Zhang-Suen skeleton + geodesic spine + normal rays).
+
+    Handles deeply curved U-shaped cloths, vertical arms, and tilted banners where vertical
+    column slicing (`x = const`) shoots horizontally off the ribbon ends.
+    Returns `(top_pts_scr, bot_pts_scr, valid_cols, (start_scr, end_scr), raw_jitter_rms)` or `None`.
+    """
+    cv2 = _cv2()
+    np = _numpy()
+    rx, ry, rw, rh = roi_xywh
+    m_bin = (mask_roi > 0).astype(np.uint8)
+    total_px = int(m_bin.sum())
+    if total_px < 20 or rw < 4 or rh < 4:
+        return None
+
+    # Distance transform on full-res mask (for noise-safe ray fallback & adaptive smoothing guard)
+    dist_full = cv2.distanceTransform(m_bin, cv2.DIST_L2, 5)
+    max_dist = float(dist_full.max())
+    if max_dist < 1.0:
+        return None
+
+    # Downsample mask for fast, smooth Zhang-Suen skeletonization (~10-25ms per 1520x1040 ROI)
+    scale = min(1.0, float(max_skel_dim) / float(max(rw, rh)))
+    cw = max(8, int(round(rw * scale)))
+    ch = max(8, int(round(rh * scale)))
+    eff_scale = 0.5 * (cw / float(rw) + ch / float(rh))
+    small_f = cv2.resize(m_bin.astype(np.float32), (cw, ch), interpolation=cv2.INTER_AREA)
+    # Light blur suppresses boundary staircase spurs on thick masks without erasing thin ribbons
+    if max_dist * eff_scale >= 3.0:
+        small_f = cv2.GaussianBlur(small_f, (0, 0), 1.4)
+    small_bin = (small_f >= 0.35 if max_dist * eff_scale < 3.0 else small_f >= 0.5).astype(np.uint8)
+
+    # Bridge disconnected components (e.g. ink-band characters) so skeleton spans the whole ribbon
+    ray_mask = m_bin
+    num_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(small_bin, connectivity=8)
+    if num_cc > 2:
+        tot_s = max(1, int(small_bin.sum()))
+        largest_s = int(np.max(cc_stats[1:, cv2.CC_STAT_AREA]))
+        if largest_s < 0.75 * tot_s:
+            for k_rad in (5, 9, 15, 21):
+                kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_rad, k_rad))
+                bridged = cv2.morphologyEx(small_bin, cv2.MORPH_CLOSE, kern)
+                nc2, _, st2, _ = cv2.connectedComponentsWithStats(bridged, connectivity=8)
+                if nc2 >= 2 and int(np.max(st2[1:, cv2.CC_STAT_AREA])) >= 0.75 * max(1, int(bridged.sum())):
+                    small_bin = bridged
+                    # Also bridge full-res ray mask so rays hit outer band edges rather than inter-glyph gaps
+                    rk = max(3, int(round(k_rad / max(1e-3, eff_scale))) | 1)
+                    rk = min(rk, 61)
+                    ray_mask = cv2.morphologyEx(
+                        m_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rk, rk))
+                    )
+                    break
+                small_bin = bridged
+
+    skel = _zhang_suen_thin(small_bin)
+    path_c = _skeleton_geodesic_path(
+        skel, scale=eff_scale, roi_origin=(float(rx), float(ry)), prev_endpoints=prev_endpoints
+    )
+    if path_c is None or path_c.shape[0] < 2:
+        return None
+
+    # Map coarse pixel centers back to full ROI coordinates
+    path_roi = (path_c + 0.5) / eff_scale - 0.5
+    path_roi[:, 0] = np.clip(path_roi[:, 0], 0.0, float(rw - 1))
+    path_roi[:, 1] = np.clip(path_roi[:, 1], 0.0, float(rh - 1))
+
+    # Smooth raw centerline path before arc-length resampling (removes pixel stair-stepping)
+    n_path = path_roi.shape[0]
+    if n_path >= 5:
+        sigma_pre = max(1.0, 0.025 * n_path)
+        path_sm = _smooth_1d_gaussian(path_roi, sigma_pre)
+    else:
+        path_sm = path_roi.copy()
+
+    # Prune sharp corner-Y / sleeve-branch kinks (>52 deg bend while thickness drops) and
+    # extend straight along the clean interior tangent inside `ray_mask`. Smooth U-curves
+    # turn gently (<30 deg per 0.35*r window) and are preserved untouched.
+    if path_sm.shape[0] >= 14:
+        segs_pre = np.linalg.norm(np.diff(path_sm, axis=0), axis=1)
+        mean_seg = max(0.5, float(np.mean(segs_pre)))
+        ix_p = np.clip(np.round(path_sm[:, 0]).astype(np.int32), 0, rw - 1)
+        iy_p = np.clip(np.round(path_sm[:, 1]).astype(np.int32), 0, rh - 1)
+        d_along = dist_full[iy_p, ix_p]
+        p60_dist = max(4.0, float(np.percentile(d_along, 60)))
+        win = max(3, min(path_sm.shape[0] // 5, int(round(0.35 * p60_dist / mean_seg))))
+        if path_sm.shape[0] >= 3 * win + 2:
+            mid_lo = path_sm.shape[0] // 4
+            mid_hi = max(mid_lo + 1, (3 * path_sm.shape[0]) // 4)
+            anchor = mid_lo + int(np.argmax(d_along[mid_lo:mid_hi]))
+
+            def _turn_deg(v_in, v_out) -> float:
+                n1 = float(np.linalg.norm(v_in))
+                n2 = float(np.linalg.norm(v_out))
+                if n1 < 1e-6 or n2 < 1e-6:
+                    return 0.0
+                cos_a = max(-1.0, min(1.0, float(np.dot(v_in, v_out)) / (n1 * n2)))
+                return math.degrees(math.acos(cos_a))
+
+            def _extend_along_tangent(origin_xy, unit_dir_xy, max_ext: float):
+                ext_pts = []
+                step_px = max(2.0, mean_seg)
+                dist_traveled = 0.0
+                cur = np.asarray(origin_xy, dtype=float)
+                while dist_traveled + step_px <= max_ext:
+                    nxt = cur + unit_dir_xy * step_px
+                    px, py = int(round(float(nxt[0]))), int(round(float(nxt[1])))
+                    if px < 0 or px >= rw or py < 0 or py >= rh or ray_mask[py, px] == 0:
+                        break
+                    ext_pts.append(nxt)
+                    cur = nxt
+                    dist_traveled += step_px
+                return ext_pts
+
+            left_cut = 0
+            for i in range(max(win, anchor - win), win - 1, -1):
+                v_in = path_sm[i] - path_sm[min(path_sm.shape[0] - 1, i + win)]
+                v_out = path_sm[i - win] - path_sm[i]
+                if _turn_deg(v_in, v_out) > 52.0 and float(np.min(d_along[i - win:i + 1])) < 0.90 * p60_dist:
+                    left_cut = i
+                    break
+
+            right_cut = path_sm.shape[0] - 1
+            for i in range(min(path_sm.shape[0] - 1 - win, anchor + win), path_sm.shape[0] - win):
+                v_in = path_sm[i] - path_sm[max(0, i - win)]
+                v_out = path_sm[i + win] - path_sm[i]
+                if _turn_deg(v_in, v_out) > 52.0 and float(np.min(d_along[i:i + win + 1])) < 0.90 * p60_dist:
+                    right_cut = i
+                    break
+
+            if left_cut < right_cut - 2 and (left_cut > 0 or right_cut < path_sm.shape[0] - 1):
+                core = path_sm[left_cut:right_cut + 1]
+                pieces = [core]
+                max_ext_len = max(p60_dist * 2.2, 20.0)
+                if left_cut > 0:
+                    ti = min(core.shape[0] - 1, win)
+                    td = core[0] - core[ti]
+                    tn = float(np.linalg.norm(td))
+                    if tn > 1e-6:
+                        l_ext = _extend_along_tangent(core[0], td / tn, max_ext_len)
+                        if l_ext:
+                            pieces.insert(0, np.asarray(l_ext[::-1], dtype=float))
+                if right_cut < path_sm.shape[0] - 1:
+                    ti = max(0, core.shape[0] - 1 - win)
+                    td = core[-1] - core[ti]
+                    tn = float(np.linalg.norm(td))
+                    if tn > 1e-6:
+                        r_ext = _extend_along_tangent(core[-1], td / tn, max_ext_len)
+                        if r_ext:
+                            pieces.append(np.asarray(r_ext, dtype=float))
+                path_sm = np.vstack(pieces)
+
+    # Exact cumulative arc-length along smoothed spine
+    seg = np.linalg.norm(np.diff(path_sm, axis=0), axis=1)
+    s_cum = np.concatenate([[0.0], np.cumsum(seg)])
+    total_len = float(s_cum[-1])
+    if total_len < max(4.0, float(cols) * 0.5):
+        return None
+
+    # Trim ends to stay inside usable banner body (avoids corner-Y forks & pinched hand tips)
+    trim = max(0.0, min(0.35, float(trim_ends)))
+    s_lo = trim * total_len
+    s_hi = (1.0 - trim) * total_len
+    if s_hi - s_lo < max(4.0, float(cols) * 0.5):
+        s_lo, s_hi = 0.0, total_len
+
+    n_cols = int(cols)
+    s_sample = np.linspace(s_lo, s_hi, n_cols)
+    ctr_roi = np.stack([
+        np.interp(s_sample, s_cum, path_sm[:, 0]),
+        np.interp(s_sample, s_cum, path_sm[:, 1]),
+    ], axis=1)
+
+    # Record raw unsmoothed centerline jitter RMS (in px) before optional spatial_smooth
+    raw_s_sample = np.linspace(s_lo, s_hi, n_cols)
+    raw_seg = np.linalg.norm(np.diff(path_roi, axis=0), axis=1)
+    raw_scum = np.concatenate([[0.0], np.cumsum(raw_seg)])
+    if float(raw_scum[-1]) > 1e-4:
+        r_lo = trim * float(raw_scum[-1])
+        r_hi = (1.0 - trim) * float(raw_scum[-1])
+        rs = np.linspace(r_lo, r_hi, n_cols) if r_hi > r_lo else raw_s_sample
+        ctr_unsm = np.stack([
+            np.interp(rs, raw_scum, path_roi[:, 0]),
+            np.interp(rs, raw_scum, path_roi[:, 1]),
+        ], axis=1)
+        raw_jitter_rms = _centerline_jitter_rms(ctr_unsm)
+    else:
+        raw_jitter_rms = 0.0
+
+    # Record endpoints BEFORE ray recentering for stable next-frame tracking
+    endpoints_scr = (
+        (float(ctr_roi[0, 0] + rx), float(ctr_roi[0, 1] + ry)),
+        (float(ctr_roi[-1, 0] + rx), float(ctr_roi[-1, 1] + ry)),
+    )
+
+    # Compute smooth unit tangents and "up" normals (screen coords y-down: (ty, -tx) points up for L->R)
+    tang = np.zeros_like(ctr_roi)
+    tang[0] = ctr_roi[1] - ctr_roi[0]
+    tang[-1] = ctr_roi[-1] - ctr_roi[-2]
+    if n_cols > 2:
+        tang[1:-1] = ctr_roi[2:] - ctr_roi[:-2]
+    tang = tang / np.maximum(1e-9, np.linalg.norm(tang, axis=1, keepdims=True))
+    n_up = np.stack([tang[:, 1], -tang[:, 0]], axis=1)
+    n_up = _smooth_1d_gaussian(n_up, max(0.0, float(spatial_smooth) * 0.8))
+    n_up = n_up / np.maximum(1e-9, np.linalg.norm(n_up, axis=1, keepdims=True))
+    if float(np.median(n_up[:, 1])) > 0.0:
+        n_up = -n_up
+
+    # Cast perpendicular rays along +n_up and -n_up inside full-res ray_mask
+    max_ray = int(math.ceil(math.hypot(rw, rh)))
+    d_top = np.zeros((n_cols,), dtype=float)
+    d_bot = np.zeros((n_cols,), dtype=float)
+    valid_cols = 0
+
+    def _cast_ray(ox: float, oy: float, dx: float, dy: float) -> float:
+        # Step 1px until leaving mask; stop at first outside pixel
+        prev_in = 0.0
+        for step in range(1, max_ray + 1):
+            px = int(round(ox + dx * step))
+            py = int(round(oy + dy * step))
+            if px < 0 or px >= rw or py < 0 or py >= rh or ray_mask[py, px] == 0:
+                return prev_in
+            prev_in = float(step)
+        return prev_in
+
+    for i in range(n_cols):
+        cx, cy = float(ctr_roi[i, 0]), float(ctr_roi[i, 1])
+        ix = max(0, min(rw - 1, int(round(cx))))
+        iy = max(0, min(rh - 1, int(round(cy))))
+        dt = _cast_ray(cx, cy, float(n_up[i, 0]), float(n_up[i, 1]))
+        db = _cast_ray(cx, cy, -float(n_up[i, 0]), -float(n_up[i, 1]))
+        d_local = max(1.5, float(dist_full[iy, ix]))
+        if dt < 1.0 or db < 1.0:
+            # Fallback to local distance transform if centerline nudged near mask edge
+            if dt < 1.0:
+                dt = d_local
+            if db < 1.0:
+                db = d_local
+        else:
+            valid_cols += 1
+        d_top[i] = max(1.0, dt)
+        d_bot[i] = max(1.0, db)
+
+    # Guard against one-sided mask leaks (e.g. bright sky sparkle merging into top cloth edge)
+    # On clean ribbons, d_top ~= d_bot so min(d_top, d_bot) matches the true half-thickness.
+    med_clean = max(1.5, float(np.median(np.minimum(d_top, d_bot))))
+    d_top_c = np.minimum(d_top, np.maximum(med_clean * 1.40, d_bot * 1.40))
+    d_bot_c = np.minimum(d_bot, np.maximum(med_clean * 1.40, d_top * 1.40))
+
+    top_roi = ctr_roi + d_top_c[:, None] * n_up
+    bot_roi = ctr_roi - d_bot_c[:, None] * n_up
+
+    if float(spatial_smooth) > 0.0:
+        top_roi = _smooth_1d_gaussian(top_roi, float(spatial_smooth))
+        bot_roi = _smooth_1d_gaussian(bot_roi, float(spatial_smooth))
+
+    top_pts = top_roi + np.array([float(rx), float(ry)], dtype=float)
+    bot_pts = bot_roi + np.array([float(rx), float(ry)], dtype=float)
+    return top_pts, bot_pts, max(valid_cols, 1), endpoints_scr, raw_jitter_rms
 
 
 def _sample_dense_ribbon_from_mask(
@@ -2715,6 +3369,9 @@ def run_auto_ribbon(
     frame_range: tuple[int, int] | None = None,
     roi: str | Sequence[float] | None = None,
     mask_mode: str = "auto",
+    extract_mode: str = "medial",
+    trim_ends: float = 0.06,
+    timing_mode: str = "midpoint",
     cols: int = 24,
     diff_thresh: float = 2.5,
     height_mode: str = "regularized",
@@ -2747,17 +3404,22 @@ def run_auto_ribbon(
     np = _numpy()
     if mask_mode not in ("auto", "bright-cloth", "ink-band"):
         raise ValueError(f"Unsupported mask_mode {mask_mode!r} (choose auto, bright-cloth, ink-band)")
+    if extract_mode not in ("medial", "columns"):
+        raise ValueError(f"Unsupported extract_mode {extract_mode!r} (choose medial, columns)")
+    if timing_mode not in ("midpoint", "raw"):
+        raise ValueError(f"Unsupported timing_mode {timing_mode!r} (choose midpoint, raw)")
+    trim_f = max(0.0, min(0.35, float(trim_ends)))
     n_cols = int(cols)
     if n_cols < 4:
         raise ValueError(f"cols must be >= 4, got {cols}")
 
     source_manifest = frames_json if frames_json is not None else frames_dir
-    records = _load_frame_records(source_manifest, fps=fps)
+    all_records = _load_frame_records(source_manifest, fps=fps)
     # If frames_json lived elsewhere and gave relative paths not found next to it, fallback to frames_dir
     if frames_json is not None:
         base_dir = Path(frames_dir).resolve()
         fixed_recs = []
-        for r in records:
+        for r in all_records:
             fp = Path(r["file"])
             if not fp.is_file() and base_dir.is_dir():
                 alt = base_dir / fp.name
@@ -2765,14 +3427,17 @@ def run_auto_ribbon(
                     r = dict(r)
                     r["file"] = str(alt.resolve())
             fixed_recs.append(r)
-        records = fixed_recs
+        all_records = fixed_recs
 
+    # Build lookup of preceding frame PTS from unfiltered manifest for exact midpoint boundaries
+    pts_by_idx = {int(r["frame_index"]): int(r["time_ms"]) for r in all_records}
+    records = all_records
     range_out: list[int] | None = None
     if frame_range is not None:
         r_start, r_end = int(frame_range[0]), int(frame_range[1])
         if r_end < r_start:
             raise ValueError(f"Invalid --range {r_start} {r_end}: END must be >= START")
-        records = [r for r in records if r_start <= int(r["frame_index"]) <= r_end]
+        records = [r for r in all_records if r_start <= int(r["frame_index"]) <= r_end]
         if not records:
             raise ValueError(f"No frames matched inclusive range [{r_start}..{r_end}]")
         range_out = [r_start, r_end]
@@ -2805,7 +3470,30 @@ def run_auto_ribbon(
 
     unique_pos, step_diffs = _detect_cadence_unique_indices(grays_roi, diff_thresh=diff_thresh)
     default_step = max(1, int(round(1000.0 / max(1e-6, float(fps)))))
-    seq_end_ms = int(records[-1]["time_ms"]) + default_step
+    last_fi = int(records[-1]["frame_index"])
+    if timing_mode == "midpoint":
+        if (last_fi + 1) in pts_by_idx:
+            seq_end_ms = _midpoint_boundary_ms(records[-1]["time_ms"], pts_by_idx[last_fi + 1])
+        else:
+            seq_end_ms = int(round((float(records[-1]["time_ms"]) + default_step) / 10.0) * 10)
+    else:
+        seq_end_ms = int(records[-1]["time_ms"]) + default_step
+
+    def _frame_start_ms(pos_i: int) -> int:
+        rec_i = records[pos_i]
+        cur_pts = int(rec_i["time_ms"])
+        if timing_mode != "midpoint":
+            return cur_pts
+        fi = int(rec_i["frame_index"])
+        if fi == 0:
+            return 0
+        if pos_i > 0:
+            prev_pts = int(records[pos_i - 1]["time_ms"])
+        elif (fi - 1) in pts_by_idx:
+            prev_pts = int(pts_by_idx[fi - 1])
+        else:
+            prev_pts = cur_pts - default_step
+        return _midpoint_boundary_ms(prev_pts, cur_pts)
 
     # Phase 2: dense ribbon extraction per unique frame
     safe_slug = _sanitize_slug(slug)
@@ -2820,19 +3508,21 @@ def run_auto_ribbon(
     jitter_reg_list: list[float] = []
     empty_indices: list[int] = []
     total_paint_polys = 0
+    prev_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None
 
     for u_idx, pos in enumerate(unique_pos):
         rec = records[pos]
-        t0 = int(rec["time_ms"])
+        raw_pts_ms = int(rec["time_ms"])
+        t0 = _frame_start_ms(pos)
         if u_idx + 1 < len(unique_pos):
             next_pos = unique_pos[u_idx + 1]
-            t1 = int(records[next_pos]["time_ms"])
+            t1 = _frame_start_ms(next_pos)
             hold_frames = next_pos - pos
         else:
             t1 = seq_end_ms
             hold_frames = len(records) - pos
         if t1 <= t0:
-            t1 = t0 + default_step
+            t1 = t0 + (10 if timing_mode == "midpoint" else default_step)
 
         img = cv2.imread(rec["file"])
         if img is None:
@@ -2867,18 +3557,42 @@ def run_auto_ribbon(
             mode_used = "ink-band"
 
         q_lo, q_hi = (2.0, 98.0) if mode_used == "bright-cloth" else (1.0, 99.0)
-        sampled = _sample_dense_ribbon_from_mask(
-            mask_roi, roi_xywh, cols=n_cols, q_low=q_lo, q_high=q_hi, spatial_smooth=spatial_smooth
-        )
+        med_jitter_raw: float | None = None
+        new_endpoints = prev_endpoints
+        if extract_mode == "medial":
+            m_res = _extract_ribbon_medial(
+                mask_roi, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
+                trim_ends=trim_f, prev_endpoints=prev_endpoints,
+            )
+            if m_res is not None:
+                sampled = (m_res[0], m_res[1], m_res[2])
+                new_endpoints = m_res[3]
+                med_jitter_raw = m_res[4]
+            else:
+                sampled = None
+        else:
+            sampled = _sample_dense_ribbon_from_mask(
+                mask_roi, roi_xywh, cols=n_cols, q_low=q_lo, q_high=q_hi, spatial_smooth=spatial_smooth
+            )
 
         # Fallback from bright-cloth -> ink-band in auto mode if sampling failed
         if sampled is None and mask_mode == "auto" and mode_used == "bright-cloth":
             im, i_diag = _extract_ink_band_mask(
                 img, roi_xywh, lum_max=ink_lum_max, sat_max=ink_sat_max
             )
-            sampled = _sample_dense_ribbon_from_mask(
-                im, roi_xywh, cols=n_cols, q_low=1.0, q_high=99.0, spatial_smooth=spatial_smooth
-            )
+            if extract_mode == "medial":
+                m_res = _extract_ribbon_medial(
+                    im, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
+                    trim_ends=trim_f, prev_endpoints=prev_endpoints,
+                )
+                if m_res is not None:
+                    sampled = (m_res[0], m_res[1], m_res[2])
+                    new_endpoints = m_res[3]
+                    med_jitter_raw = m_res[4]
+            else:
+                sampled = _sample_dense_ribbon_from_mask(
+                    im, roi_xywh, cols=n_cols, q_low=1.0, q_high=99.0, spatial_smooth=spatial_smooth
+                )
             if sampled is not None:
                 mask_roi = im
                 diag = i_diag
@@ -2888,6 +3602,7 @@ def run_auto_ribbon(
             empty_indices.append(int(rec["frame_index"]))
             unique_frames.append({
                 "frame_index": int(rec["frame_index"]),
+                "pts_ms": raw_pts_ms,
                 "time_ms": t0,
                 "end_ms": t1,
                 "hold_frames": int(hold_frames),
@@ -2898,6 +3613,7 @@ def run_auto_ribbon(
             })
             continue
 
+        prev_endpoints = new_endpoints
         top_raw, bot_raw, valid_cols = sampled
         ctr_raw = 0.5 * (top_raw + bot_raw)
         h_raw = np.linalg.norm(bot_raw - top_raw, axis=1)
@@ -2909,7 +3625,10 @@ def run_auto_ribbon(
         )
 
         # Compute unsmoothed jitter for comparison (when spatial_smooth > 0)
-        if float(spatial_smooth) > 0.0:
+        if extract_mode == "medial":
+            if med_jitter_raw is not None:
+                jitter_raw_list.append(med_jitter_raw)
+        elif float(spatial_smooth) > 0.0:
             unsampled = _sample_dense_ribbon_from_mask(
                 mask_roi, roi_xywh, cols=n_cols, q_low=q_lo, q_high=q_hi, spatial_smooth=0.0
             )
@@ -2959,6 +3678,7 @@ def run_auto_ribbon(
 
         unique_frames.append({
             "frame_index": int(rec["frame_index"]),
+            "pts_ms": raw_pts_ms,
             "time_ms": t0,
             "end_ms": t1,
             "hold_frames": int(hold_frames),
@@ -3051,6 +3771,9 @@ def run_auto_ribbon(
         "image_size": [img_w, img_h],
         "roi": [rx, ry, rw, rh],
         "mask_mode": mask_mode,
+        "extract_mode": extract_mode,
+        "trim_ends": round(trim_f, 4),
+        "timing_mode": timing_mode,
         "cols": n_cols,
         "diff_thresh": float(diff_thresh),
         "height_mode": height_mode,
@@ -3112,7 +3835,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.auto-ribbon.v1",
         "required_args": ["--frames-dir"],
         "optional_flags": [
-            "--frames-json", "--range", "--roi", "--mask-mode", "--cols", "--diff-thresh",
+            "--frames-json", "--range", "--roi", "--mask-mode", "--extract-mode", "--trim-ends", "--timing-mode", "--cols", "--diff-thresh",
             "--height-mode", "--height-smooth", "--max-height-ratio", "--spatial-smooth",
             "--temporal-smooth", "--max-temporal-disp", "--cloth-lum-min", "--cloth-sat-max",
             "--ink-lum-max", "--ink-sat-max", "--paint-over", "--paint-over-ass",
@@ -3126,6 +3849,9 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "range": [39, 128],
             "roi": "220,10,1300,1010",
             "mask_mode": "auto",
+            "extract_mode": "medial",
+            "trim_ends": 0.06,
+            "timing_mode": "midpoint",
             "cols": 24,
             "height_mode": "regularized",
             "max_height_ratio": 1.2,
@@ -3135,6 +3861,8 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "output": "auto_ribbon.json",
         },
         "notes": {
+            "extract_mode": "Default 'medial' extracts the intrinsic curved skeleton spine (Zhang-Suen + weighted geodesic path + corner-Y pruning + perpendicular ray-cast) for U-shaped/tilted ribbons; 'columns' keeps legacy vertical x-slicing for axis-aligned horizontal banners.",
+            "timing_mode": "Default 'midpoint' snaps interior frame transitions to round(0.5*(prev_pts+cur_pts)/10)*10 ms so 23.976fps transitions never land 10ms late on libass (pass 'raw' for exact integer PTS).",
             "cadence": "Deduplicates static anime holds inside ROI via mean abs pixel diff >= --diff-thresh; preserves exact hold durations start_ms..end_ms.",
             "height_regularization": "Guarantees max(h)/min(h) <= --max-height-ratio per frame so sleeves/hands/folds never balloon letters.",
             "temporal_smooth": "Default 1 (off) for snappy 3s anime jumps; when >1, motion-adaptive blending only merges frames shifting <= --max-temporal-disp px.",
@@ -3209,7 +3937,8 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
-            "mode": "tps | per-char",
+            "mode": "tps | mls_rigid | mls_similarity | per-char",
+            "mls_alpha": "Weight exponent for mls_rigid/mls_similarity (Schaefer 2006, default 1.0)",
             "mesh_track_json": "Path to ass-studio.mesh-track.v1 JSON",
             "fit_mode": "fit | center | stretch | none (default fit)",
             "grid_keyframes": "N/A (use mesh_track_json or src_points+frames)",
@@ -3294,6 +4023,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--range", nargs=2, type=int, metavar=("START", "END"), default=None, help="Inclusive frame_index range START END")
     p_ar.add_argument("--roi", default=None, help="Target ROI as x,y,w,h (default: full frame)")
     p_ar.add_argument("--mask-mode", choices=("auto", "bright-cloth", "ink-band"), default="auto")
+    p_ar.add_argument("--extract-mode", choices=("medial", "columns"), default="medial", help="Ribbon extraction geometry: intrinsic medial-axis spine (default) or vertical columns")
+    p_ar.add_argument("--trim-ends", type=float, default=0.06, help="Fraction of arc-length trimmed from each end in medial mode (default: 0.06)")
+    p_ar.add_argument("--timing-mode", choices=("midpoint", "raw"), default="midpoint", help="Snap interior transitions to centisecond midpoints (default: midpoint, fixes 23.976fps late switch)")
     p_ar.add_argument("--cols", type=int, default=24, help="Number of ribbon sample columns (default: 24)")
     p_ar.add_argument("--diff-thresh", type=float, default=2.5, help="Mean abs pixel diff threshold for unique cadence frames (default: 2.5)")
     p_ar.add_argument("--height-mode", choices=("regularized", "constant", "raw"), default="regularized")
@@ -3393,6 +4125,9 @@ def main(argv: list[str] | None = None) -> int:
                 frame_range=tuple(args.range) if args.range is not None else None,
                 roi=args.roi,
                 mask_mode=args.mask_mode,
+                extract_mode=args.extract_mode,
+                trim_ends=args.trim_ends,
+                timing_mode=args.timing_mode,
                 cols=args.cols,
                 diff_thresh=args.diff_thresh,
                 height_mode=args.height_mode,
@@ -3425,6 +4160,9 @@ def main(argv: list[str] | None = None) -> int:
                     "schema": res["schema"],
                     "slug": res["slug"],
                     "roi": res["roi"],
+                    "extract_mode": res["extract_mode"],
+                    "trim_ends": res["trim_ends"],
+                    "timing_mode": res["timing_mode"],
                     "cols": res["cols"],
                     "height_mode": res["height_mode"],
                     "metrics": res["metrics"],
