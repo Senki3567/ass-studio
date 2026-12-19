@@ -1639,19 +1639,169 @@ def _resolve_base_drawing(spec: dict[str, Any], p_scale: int, precision: int) ->
     raise ValueError("Spec requires 'drawing' or ('text' and 'font')")
 
 
+# ---------------------------------------------------------------------------
+# 2b. 3D Depth + Normal-Map Surface Helpers (`depth_mesh`)
+# ---------------------------------------------------------------------------
+
+def _normal_map_from_depth(depth, fx: float, fy: float, smooth_sigma: float = 1.0):
+    """Compute unit surface normals from depth map Z(y, x) with `nz > 0` toward camera.
+
+    Uses right-handed screen-aligned camera frame (`+x` right, `+y` down, `+z` toward camera
+    so `z_cam = -Z`, front-facing normals satisfy `"normal_convention": "toward_camera_pos_z"`).
+    """
+    np = _numpy()
+    cv2 = _cv2()
+    z = np.asarray(depth, dtype=np.float64)
+    if smooth_sigma > 0.0:
+        z = cv2.GaussianBlur(z, (0, 0), float(smooth_sigma))
+    h, w = z.shape
+    cx, cy = 0.5 * (w - 1), 0.5 * (h - 1)
+    fx_s = max(1e-6, float(fx))
+    fy_s = max(1e-6, float(fy))
+    z_safe = np.maximum(1e-3, z)
+    dz_dy, dz_dx = np.gradient(z_safe)
+    xs = (np.arange(w, dtype=np.float64)[None, :] - cx) / fx_s
+    ys = (np.arange(h, dtype=np.float64)[:, None] - cy) / fy_s
+    # Pinhole 3D point p = (xs * Z, ys * Z, -Z) -> tangent dp/du x dp/dv points toward +Z
+    dpdu_x = z_safe / fx_s + xs * dz_dx
+    dpdu_y = ys * dz_dx
+    dpdu_z = -dz_dx
+    dpdv_x = xs * dz_dy
+    dpdv_y = z_safe / fy_s + ys * dz_dy
+    dpdv_z = -dz_dy
+    nx = dpdu_y * dpdv_z - dpdu_z * dpdv_y
+    ny = dpdu_z * dpdv_x - dpdu_x * dpdv_z
+    nz = dpdu_x * dpdv_y - dpdu_y * dpdv_x
+    # Ensure front-facing convention nz > 0 toward camera
+    flip = nz < 0.0
+    if np.any(flip):
+        nx = np.where(flip, -nx, nx)
+        ny = np.where(flip, -ny, ny)
+        nz = np.where(flip, -nz, nz)
+    norm = np.sqrt(nx * nx + ny * ny + nz * nz)
+    norm = np.maximum(1e-9, norm)
+    return np.stack([nx / norm, ny / norm, nz / norm], axis=-1)
+
+
+def _load_depth_png_frame(
+    png_path: str | Path,
+    *,
+    roi: Sequence[float] | None = None,
+    fx: float | None = None,
+    fy: float | None = None,
+    grid_shape: tuple[int, int] = (24, 24),
+    smooth_sigma: float = 1.0,
+    depth_scale: float = 1.0,
+    invert_depth: bool = False,
+    play_res: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Load an 8-bit or 16-bit depth PNG directly into a `depth_mesh` frame dict."""
+    cv2 = _cv2()
+    np = _numpy()
+    p = Path(png_path)
+    raw = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise ValueError(f"Failed to read depth_png: {p}")
+    if raw.ndim == 3:
+        raw = raw[:, :, 0]
+    h, w = raw.shape[:2]
+    max_val = 65535.0 if raw.dtype == np.uint16 else (255.0 if raw.dtype == np.uint8 else float(np.max(raw) or 1.0))
+    d_norm = raw.astype(np.float64) / max(1e-6, max_val)
+    if invert_depth:
+        d_norm = 1.0 - d_norm
+    # Convert to positive depth Z matching pixel units when depth_scale is provided
+    z_map = np.maximum(1e-3, d_norm * float(depth_scale) + 1e-3)
+    fx_val = float(fx) if fx is not None else float(max(w, h))
+    fy_val = float(fy) if fy is not None else float(max(w, h))
+    normals_full = _normal_map_from_depth(z_map, fx_val, fy_val, smooth_sigma=smooth_sigma)
+
+    if roi is not None:
+        rx, ry, rw, rh = _parse_roi(roi)
+    else:
+        rx, ry, rw, rh = 0.0, 0.0, float(w), float(h)
+    rx = max(0.0, min(float(w - 1), rx))
+    ry = max(0.0, min(float(h - 1), ry))
+    rw = max(1.0, min(float(w) - rx, rw))
+    rh = max(1.0, min(float(h) - ry, rh))
+
+    nv, nu = max(2, int(grid_shape[0])), max(2, int(grid_shape[1]))
+    us = np.linspace(rx, rx + rw - 1.0, nu)
+    vs = np.linspace(ry, ry + rh - 1.0, nv)
+    ug, vg = np.meshgrid(us, vs)
+    sx_res = (float(play_res[0]) / float(w)) if play_res is not None else 1.0
+    sy_res = (float(play_res[1]) / float(h)) if play_res is not None else 1.0
+    pts_2d = np.stack([ug * sx_res, vg * sy_res], axis=-1)
+
+    map_x = ug.astype(np.float32)
+    map_y = vg.astype(np.float32)
+    n_grid = cv2.remap(normals_full.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR).astype(np.float64)
+    n_len = np.maximum(1e-9, np.linalg.norm(n_grid, axis=-1, keepdims=True))
+    n_grid = n_grid / n_len
+    d_grid = cv2.remap(z_map.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR).astype(np.float64)
+    vis_grid = np.ones((nv, nu), dtype=np.float64)
+    return {
+        "pts_2d": pts_2d,
+        "normals": n_grid,
+        "depth_grid": d_grid,
+        "visibility": vis_grid,
+    }
+
+
+def _eval_depth_mesh(
+    u01: float,
+    v01: float,
+    pts_2d,
+    normals,
+    visibility=None,
+    interp: str = "catmull_rom",
+) -> tuple[float, float, float, float, float, float]:
+    """Interpolate `(x, y, nx, ny, nz, vis)` on a dense row-major `(Nv, Nu)` depth surface grid.
+
+    Normals use `"toward_camera_pos_z"` convention (`nz > 0` faces camera) and are renormalized
+    to unit length after interpolation.
+    """
+    np = _numpy()
+    u = max(0.0, min(1.0, float(u01)))
+    v = max(0.0, min(1.0, float(v01)))
+    sx, sy = _eval_dense_mesh(u, v, pts_2d, interp=interp)
+
+    nv, nu = normals.shape[0], normals.shape[1]
+    uf = u * (nu - 1)
+    vf = v * (nv - 1)
+    j0 = min(nu - 2, max(0, int(math.floor(uf))))
+    i0 = min(nv - 2, max(0, int(math.floor(vf))))
+    fu = uf - j0
+    fv = vf - i0
+    n_top = (1.0 - fu) * normals[i0, j0] + fu * normals[i0, j0 + 1]
+    n_bot = (1.0 - fu) * normals[i0 + 1, j0] + fu * normals[i0 + 1, j0 + 1]
+    n_vec = (1.0 - fv) * n_top + fv * n_bot
+    n_len = float(np.linalg.norm(n_vec))
+    if n_len > 1e-9:
+        n_vec = n_vec / n_len
+    else:
+        n_vec = np.array([0.0, 0.0, 1.0], dtype=float)
+
+    vis = 1.0
+    if visibility is not None:
+        vt = (1.0 - fu) * float(visibility[i0, j0]) + fu * float(visibility[i0, j0 + 1])
+        vb = (1.0 - fu) * float(visibility[i0 + 1, j0]) + fu * float(visibility[i0 + 1, j0 + 1])
+        vis = (1.0 - fv) * vt + fv * vb
+    return sx, sy, float(n_vec[0]), float(n_vec[1]), float(n_vec[2]), float(vis)
+
+
 def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     """Project text or vector drawing onto a curved 3D/non-rigid surface FBF.
 
-    Supported `surface` values: `cylinder`, `sphere`, `bicubic_fbf`, `dense_mesh`, `ribbon_fbf`.
+    Supported `surface` values: `cylinder`, `sphere`, `bicubic_fbf`, `dense_mesh`, `ribbon_fbf`, `depth_mesh`.
     Automatically splits vector drawings exceeding `max_cmds_per_frame` into balanced,
     hole-safe glyph chunks that ALL warp through the exact same unified surface & UV layout.
     """
     np = _numpy()
     ms = _motion_studio()
     surface = str(spec.get("surface", "cylinder")).lower()
-    if surface not in ("cylinder", "sphere", "bicubic_fbf", "dense_mesh", "ribbon_fbf"):
+    if surface not in ("cylinder", "sphere", "bicubic_fbf", "dense_mesh", "ribbon_fbf", "depth_mesh"):
         raise ValueError(
-            f"Unsupported surface {surface!r} (choose cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf)"
+            f"Unsupported surface {surface!r} (choose cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, depth_mesh)"
         )
     render_mode = str(spec.get("render_mode", "vector")).lower()
     if render_mode not in ("vector", "per-char"):
@@ -1665,8 +1815,9 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     max_cmds = int(spec.get("max_cmds_per_frame", 600))
     auto_chunk = bool(spec.get("auto_chunk", True))
     camera_dist = float(spec.get("camera_dist", CAMERA_DIST_DEFAULT))
-    cull_cos = float(spec.get("cull_nz_threshold", -0.05))  # nz < 0 faces camera; cull when nz > cull_cos
-    enable_shading = bool(spec.get("lambert_shading", False))
+    cull_cos = float(spec.get("cull_nz_threshold", -0.05))  # cylinder/sphere: nz < 0 faces camera; cull when nz > cull_cos
+    normal_cull_cos = float(spec.get("normal_cull_cos", 0.10))  # depth_mesh: nz > 0 faces camera; cull when nz < normal_cull_cos
+    enable_shading = bool(spec.get("shading", spec.get("lambert_shading", False)))
     ambient = float(spec.get("ambient", 0.45))
     base_rgb = [float(c) for c in spec.get("base_color_rgb", [255, 255, 255])]
 
@@ -1693,10 +1844,125 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 if not rf.get("empty", False)
             ]
 
+    # Load depth_json / depth_frames / depth_png directly if surface == "depth_mesh"
+    loaded_depth_doc: dict[str, Any] | None = None
+    depth_kfs: list[dict[str, Any]] = []
+    if surface == "depth_mesh":
+        if spec.get("depth_json"):
+            dj_path = Path(str(spec["depth_json"])).resolve()
+            loaded_depth_doc = json.loads(dj_path.read_text(encoding="utf-8"))
+            conv = str(loaded_depth_doc.get("normal_convention", "toward_camera_pos_z"))
+            if conv != "toward_camera_pos_z":
+                raise ValueError(f"Unsupported normal_convention {conv!r} (expected 'toward_camera_pos_z')")
+            raw_dkfs = loaded_depth_doc.get("frames", [])
+            if not raw_dkfs:
+                raise ValueError("depth_json contains no frames")
+            if not spec.get("frames"):
+                spec = dict(spec)
+                spec["frames"] = [
+                    {
+                        "frame_index": int(df.get("frame_index", i)),
+                        "time_ms": int(df.get("time_ms", 0)),
+                        "end_ms": int(df.get("end_ms", int(df.get("time_ms", 0)) + 42)),
+                    }
+                    for i, df in enumerate(raw_dkfs)
+                ]
+            for i, df in enumerate(raw_dkfs):
+                pts2 = np.asarray(df["pts_2d"], dtype=float)
+                nrm = np.asarray(df["normals"], dtype=float)
+                if pts2.ndim != 3 or pts2.shape[2] != 2 or pts2.shape[0] < 2 or pts2.shape[1] < 2:
+                    raise ValueError(f"depth_mesh pts_2d must have shape (Nv>=2, Nu>=2, 2), got {pts2.shape}")
+                if nrm.shape != (pts2.shape[0], pts2.shape[1], 3):
+                    raise ValueError(f"depth_mesh normals must have shape {(pts2.shape[0], pts2.shape[1], 3)}, got {nrm.shape}")
+                n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
+                vis = np.asarray(df["visibility"], dtype=float) if df.get("visibility") is not None else np.ones(pts2.shape[:2], dtype=float)
+                depth_kfs.append({
+                    "time_ms": float(df.get("time_ms", 0)),
+                    "pts_2d": pts2,
+                    "normals": nrm / n_len,
+                    "visibility": vis,
+                })
+        elif spec.get("depth_frames"):
+            raw_dkfs = spec["depth_frames"]
+            if not spec.get("frames"):
+                spec = dict(spec)
+                spec["frames"] = [
+                    {
+                        "frame_index": int(df.get("frame_index", i)),
+                        "time_ms": int(df.get("time_ms", 0)),
+                        "end_ms": int(df.get("end_ms", int(df.get("time_ms", 0)) + 42)),
+                    }
+                    for i, df in enumerate(raw_dkfs)
+                ]
+            for i, df in enumerate(raw_dkfs):
+                pts2 = np.asarray(df["pts_2d"], dtype=float)
+                nrm = np.asarray(df["normals"], dtype=float)
+                if pts2.ndim != 3 or pts2.shape[2] != 2 or pts2.shape[0] < 2 or pts2.shape[1] < 2:
+                    raise ValueError(f"depth_mesh pts_2d must have shape (Nv>=2, Nu>=2, 2), got {pts2.shape}")
+                if nrm.shape != (pts2.shape[0], pts2.shape[1], 3):
+                    raise ValueError(f"depth_mesh normals must have shape {(pts2.shape[0], pts2.shape[1], 3)}, got {nrm.shape}")
+                n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
+                vis = np.asarray(df["visibility"], dtype=float) if df.get("visibility") is not None else np.ones(pts2.shape[:2], dtype=float)
+                depth_kfs.append({
+                    "time_ms": float(df.get("time_ms", 0)),
+                    "pts_2d": pts2,
+                    "normals": nrm / n_len,
+                    "visibility": vis,
+                })
+        elif spec.get("depth_png"):
+            dp_raw = spec["depth_png"]
+            d_grid_raw = spec.get("depth_grid_size", [24, 24])
+            d_grid_shape = (int(d_grid_raw[0]), int(d_grid_raw[1]))
+            d_play_res = (float(spec["play_res"][0]), float(spec["play_res"][1])) if spec.get("play_res") else None
+            d_roi = spec.get("roi")
+            d_fx = float(spec["fx"]) if spec.get("fx") is not None else None
+            d_fy = float(spec["fy"]) if spec.get("fy") is not None else None
+            d_sigma = float(spec.get("depth_smooth_sigma", 1.0))
+            d_scale = float(spec.get("depth_scale", 1.0))
+            d_invert = bool(spec.get("invert_depth", spec.get("depth_is_disparity", False)))
+            if isinstance(dp_raw, (str, Path)):
+                tmp_sched = _resolve_frame_schedule(spec)
+                loaded = _load_depth_png_frame(
+                    dp_raw, roi=d_roi, fx=d_fx, fy=d_fy, grid_shape=d_grid_shape,
+                    smooth_sigma=d_sigma, depth_scale=d_scale, invert_depth=d_invert, play_res=d_play_res,
+                )
+                depth_kfs.append({"time_ms": float(tmp_sched[0]["time_ms"]), **loaded})
+            elif isinstance(dp_raw, list):
+                if not dp_raw:
+                    raise ValueError("depth_png list must not be empty")
+                synth_frames = []
+                for i, entry in enumerate(dp_raw):
+                    if isinstance(entry, dict):
+                        ep = entry["path"]
+                        t0 = int(entry.get("time_ms", i * 42))
+                        t1 = int(entry.get("end_ms", t0 + 42))
+                        fidx = int(entry.get("frame_index", i))
+                    else:
+                        ep = entry
+                        t0 = i * 42
+                        t1 = (i + 1) * 42
+                        fidx = i
+                    loaded = _load_depth_png_frame(
+                        ep, roi=d_roi, fx=d_fx, fy=d_fy, grid_shape=d_grid_shape,
+                        smooth_sigma=d_sigma, depth_scale=d_scale, invert_depth=d_invert, play_res=d_play_res,
+                    )
+                    depth_kfs.append({"time_ms": float(t0), **loaded})
+                    synth_frames.append({"frame_index": fidx, "time_ms": t0, "end_ms": t1})
+                if not spec.get("frames"):
+                    spec = dict(spec)
+                    spec["frames"] = synth_frames
+            else:
+                raise ValueError("depth_png must be a file path string or list of paths/dicts")
+        else:
+            raise ValueError("depth_mesh requires 'depth_json', 'depth_frames', or 'depth_png'")
+        depth_kfs.sort(key=lambda k: float(k["time_ms"]))
+
     frames = _resolve_frame_schedule(spec)
     carrier_map = _load_carrier_track(spec.get("carrier_track_json"))
 
     # Resolve parametric controls (either static values or keyframe lists)
+    default_light = [0.0, -0.25, 1.0] if surface == "depth_mesh" else [0.0, -0.25, -1.0]
+
     def _frame_params(t_ms: float) -> dict[str, Any]:
         return {
             "center": _interp_param(t_ms, spec.get("center"), [960.0, 540.0]),
@@ -1712,8 +1978,26 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
             "scale_x": _interp_param(t_ms, spec.get("scale_x"), 1.0),
             "scale_y": _interp_param(t_ms, spec.get("scale_y"), 1.0),
             "z_offset": _interp_param(t_ms, spec.get("z_offset"), 0.0),
-            "light_dir": _interp_param(t_ms, spec.get("light_dir"), [0.0, -0.25, -1.0]),
+            "light_dir": _interp_param(t_ms, spec.get("light_dir"), default_light),
         }
+
+    def _interp_depth_frame(t_ms: float) -> dict[str, Any]:
+        if len(depth_kfs) == 1 or t_ms <= float(depth_kfs[0]["time_ms"]):
+            return depth_kfs[0]
+        if t_ms >= float(depth_kfs[-1]["time_ms"]):
+            return depth_kfs[-1]
+        for a, b in zip(depth_kfs[:-1], depth_kfs[1:]):
+            ta, tb = float(a["time_ms"]), float(b["time_ms"])
+            if ta <= t_ms <= tb:
+                u = (t_ms - ta) / max(1e-9, tb - ta)
+                if a["pts_2d"].shape == b["pts_2d"].shape:
+                    pts2 = a["pts_2d"] + u * (b["pts_2d"] - a["pts_2d"])
+                    nrm = a["normals"] + u * (b["normals"] - a["normals"])
+                    n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
+                    vis = a["visibility"] + u * (b["visibility"] - a["visibility"])
+                    return {"pts_2d": pts2, "normals": nrm / n_len, "visibility": vis}
+                return a if u < 0.5 else b
+        return depth_kfs[-1]
 
     # Resolve bicubic_fbf keyframes if needed
     bicubic_kfs: list[dict[str, Any]] = []
@@ -1840,7 +2124,7 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
 
     if render_mode == "per-char":
         if surface in ("bicubic_fbf", "dense_mesh", "ribbon_fbf"):
-            raise ValueError(f"render_mode='per-char' supports 'cylinder' and 'sphere'; use 'vector' for {surface}")
+            raise ValueError(f"render_mode='per-char' supports 'cylinder', 'sphere', and 'depth_mesh'; use 'vector' for {surface}")
         if spec.get("chars"):
             char_items = [{"char": str(c["char"]), "x_center": float(c["x"]), "y_center": float(c.get("y", 0.0))} for c in spec["chars"]]
         elif spec.get("text"):
@@ -1867,8 +2151,29 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
             t0, t1, fidx = fr["time_ms"], fr["end_ms"], int(fr["frame_index"])
             params = _frame_params(t0)
             cmat = carrier_map.get(fidx)
+            lvec = np.asarray(params["light_dir"], dtype=float)
+            l_len = float(np.linalg.norm(lvec))
+            lvec = lvec / max(1e-9, l_len)
+            cur_depth = _interp_depth_frame(t0) if surface == "depth_mesh" else None
+            dm_u_range = spec.get("u_range", [0.05, 0.95]) if surface == "depth_mesh" else [0.0, 1.0]
+            dm_v_range = spec.get("v_range", [0.25, 0.75]) if surface == "depth_mesh" else [0.0, 1.0]
+            dm_u0, dm_u1 = float(dm_u_range[0]), float(dm_u_range[1])
+            dm_v0, dm_v1 = float(dm_v_range[0]), float(dm_v_range[1])
 
             def _map_xy(ux: float, vy: float) -> tuple[float, float, float, float]:
+                if surface == "depth_mesh" and cur_depth is not None:
+                    u01 = dm_u0 + ((ux + 0.5 * ref_w) / max(1e-6, ref_w)) * (dm_u1 - dm_u0)
+                    v01 = dm_v0 + ((vy + 0.5 * ref_h) / max(1e-6, ref_h)) * (dm_v1 - dm_v0)
+                    sx, sy, nx, ny, nz, vis = _eval_depth_mesh(
+                        u01, v01, cur_depth["pts_2d"], cur_depth["normals"],
+                        cur_depth["visibility"], interp=dense_interp,
+                    )
+                    if cmat is not None:
+                        sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                    lamb = max(0.0, float(nx * lvec[0] + ny * lvec[1] + nz * lvec[2]))
+                    if vis < 0.5:
+                        return sx, sy, -1.0, lamb  # mark occluded for depth_mesh (nz < normal_cull_cos)
+                    return sx, sy, nz, lamb
                 sx, sy, nz, lamb = _project_curved_point(
                     ux, vy, surface=surface, params=params, ref_size=(ref_w, ref_h), camera_dist=camera_dist
                 )
@@ -1882,7 +2187,11 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     continue
                 ux, vy = ch_obj["x_center"], ch_obj["y_center"]
                 sx, sy, nz, lamb = _map_xy(ux, vy)
-                if nz > cull_cos:
+                if surface == "depth_mesh":
+                    if nz < normal_cull_cos:
+                        culled_count += 1
+                        continue
+                elif nz > cull_cos:
                     culled_count += 1
                     continue
                 px_p = _map_xy(ux + eps, vy)
@@ -1911,7 +2220,12 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 ]
                 if abs(fax) >= 0.005:
                     tags.append(f"\\fax{_fmt_num(fax, 3)}")
-                if nz > -0.22:
+                if surface == "depth_mesh":
+                    fade_band = normal_cull_cos + 0.20
+                    if nz < fade_band:
+                        vis_t = max(0.0, min(1.0, (nz - normal_cull_cos) / max(1e-6, fade_band - normal_cull_cos)))
+                        tags.append(f"\\alpha{_format_ass_alpha((1.0 - vis_t) * 255.0)}")
+                elif nz > -0.22:
                     vis_t = max(0.0, min(1.0, (-nz) / 0.22))
                     tags.append(f"\\alpha{_format_ass_alpha((1.0 - vis_t) * 255.0)}")
                 if enable_shading:
@@ -1933,15 +2247,28 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     "fscx": round(fscx, 1),
                     "fscy": round(fscy, 1),
                     "nz_cam": round(nz, 4),
+                    "lambert": round(lamb, 4),
                     "ass_line": line,
                 })
     else:
         base_drawing, ref_w, ref_h = _resolve_base_drawing(spec, p_scale=p_scale, precision=precision)
-        base_components = _split_drawing_into_components(base_drawing, p_scale=p_scale) if auto_chunk else []
+        need_components = auto_chunk or surface == "depth_mesh"
+        base_components = _split_drawing_into_components(base_drawing, p_scale=p_scale) if need_components else []
         comp_drawings = [
             ms._format_drawing_commands(comp["cmds"], precision=max(precision, 3))
             for comp in base_components
         ]
+        comp_uv_centers: list[tuple[float, float]] = []
+        for comp in base_components:
+            xs_c = [float(pt[0]) / scale_f for c in comp["cmds"] for pt in c["pts"]]
+            ys_c = [float(pt[1]) / scale_f for c in comp["cmds"] for pt in c["pts"]]
+            if xs_c and ys_c:
+                comp_uv_centers.append((
+                    (0.5 * (min(xs_c) + max(xs_c)) + 0.5 * ref_w) / max(1e-6, ref_w),
+                    (0.5 * (min(ys_c) + max(ys_c)) + 0.5 * ref_h) / max(1e-6, ref_h),
+                ))
+            else:
+                comp_uv_centers.append((0.5, 0.5))
 
         for fr in frames:
             t0, t1, fidx = fr["time_ms"], fr["end_ms"], int(fr["frame_index"])
@@ -1976,6 +2303,93 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
 
                 center_nz = -1.0
                 center_lamb = 1.0
+            elif surface == "depth_mesh":
+                cur_depth = _interp_depth_frame(t0)
+                min_x, min_y = -0.5 * ref_w, -0.5 * ref_h
+                dm_u_range = spec.get("u_range", [0.0, 1.0])
+                dm_v_range = spec.get("v_range", [0.0, 1.0])
+                dm_u0, dm_u1 = float(dm_u_range[0]), float(dm_u_range[1])
+                dm_v0, dm_v1 = float(dm_v_range[0]), float(dm_v_range[1])
+                lvec = np.asarray(params["light_dir"], dtype=float)
+                lvec = lvec / max(1e-9, float(np.linalg.norm(lvec)))
+
+                def _warp_fn(pt):
+                    u_rel = (float(pt[0]) - min_x) / max(1e-6, ref_w)
+                    v_rel = (float(pt[1]) - min_y) / max(1e-6, ref_h)
+                    u01 = dm_u0 + u_rel * (dm_u1 - dm_u0)
+                    v01 = dm_v0 + v_rel * (dm_v1 - dm_v0)
+                    sx, sy, _, _, _, _ = _eval_depth_mesh(
+                        u01, v01, cur_depth["pts_2d"], cur_depth["normals"],
+                        cur_depth["visibility"], interp=dense_interp,
+                    )
+                    if cmat is not None:
+                        sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                    return [sx, sy]
+
+                def _warp_cmd_list_dm(cmd_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    out_c: list[dict[str, Any]] = []
+                    for c in cmd_list:
+                        new_pts = [
+                            [v * scale_f for v in _warp_fn([pt[0] / scale_f, pt[1] / scale_f])]
+                            for pt in c["pts"]
+                        ]
+                        out_c.append({"cmd": c["cmd"], "pts": new_pts})
+                    return out_c
+
+                # Process per hole-safe component so culling & Lambertian OKLab shading follow local normals
+                comp_entries = list(zip(comp_drawings, comp_uv_centers)) if comp_drawings else [(base_drawing, (0.5, 0.5))]
+                dm_emitted_any = False
+                for ch_idx, (c_draw, (cu_rel, cv_rel)) in enumerate(comp_entries):
+                    u01 = dm_u0 + cu_rel * (dm_u1 - dm_u0)
+                    v01 = dm_v0 + cv_rel * (dm_v1 - dm_v0)
+                    _, _, nx, ny, nz, vis = _eval_depth_mesh(
+                        u01, v01, cur_depth["pts_2d"], cur_depth["normals"],
+                        cur_depth["visibility"], interp=dense_interp,
+                    )
+                    if vis < 0.5 or nz < normal_cull_cos:
+                        culled_count += 1
+                        continue
+                    lamb = max(0.0, float(nx * lvec[0] + ny * lvec[1] + nz * lvec[2]))
+                    extra_tags_c = prefix_tags
+                    fade_band = normal_cull_cos + 0.20
+                    if nz < fade_band:
+                        vis_t = max(0.0, min(1.0, (nz - normal_cull_cos) / max(1e-6, fade_band - normal_cull_cos)))
+                        extra_tags_c = f"\\alpha{_format_ass_alpha((1.0 - vis_t) * 255.0)}{extra_tags_c}"
+                    if enable_shading:
+                        gain = max(0.2, min(1.2, ambient + (1.0 - ambient) * lamb))
+                        extra_tags_c = f"\\1c{_format_ass_bgr(_shade_oklab_rgb(base_rgb, gain))}{extra_tags_c}"
+                    c_sub = ms.subdivide_ass_drawing(
+                        c_draw, _warp_fn,
+                        max_curve_err=max_curve_err, max_depth=max_depth,
+                        p_scale=p_scale, max_total_cmds=max_cmds,
+                    )
+                    warped_cmds = _warp_cmd_list_dm(c_sub)
+                    warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
+                    cmd_count = len(warped_cmds)
+                    max_cmd_seen = max(max_cmd_seen, cmd_count)
+                    if cmd_count >= max_cmds:
+                        warnings.append({"time_ms": t0, "chunk_index": ch_idx, "issue": "cmd_budget_cap_reached", "cmd_count": cmd_count, "limit": max_cmds})
+                    line = (
+                        f"Dialogue: {layer},{_format_ass_time(t0)},{_format_ass_time(t1)},"
+                        f"{style},{actor_fill},0,0,0,,"
+                        f"{{\\an7\\pos(0,0)\\p{p_scale}{extra_tags_c}}}{warped_str}{{\\p0}}"
+                    )
+                    events.append({
+                        "frame_index": fidx,
+                        "time_ms": t0,
+                        "end_ms": t1,
+                        "chunk_index": ch_idx,
+                        "cmd_count": cmd_count,
+                        "normal": [round(nx, 4), round(ny, 4), round(nz, 4)],
+                        "center_nz_cam": round(nz, 4),
+                        "lambert": round(lamb, 4),
+                        "ass_line": line,
+                    })
+                    dm_emitted_any = True
+                if dm_emitted_any and len(comp_entries) > 1:
+                    chunked_frame_count += 1
+                    max_chunk_count = max(max_chunk_count, len(comp_entries))
+                continue
             elif surface == "ribbon_fbf":
                 rtable = _interp_ribbon_table(t0)
                 total_len = rtable["length"]
@@ -2264,12 +2678,245 @@ def _mls_warp_point(pt: Sequence[float], src_pts, dst_pts, *, mode: str = "rigid
     ]
 
 
+def _in_circumcircle_ccw(px: float, py: float, ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> bool:
+    """Numerically shifted circumcircle test (positive iff p strictly inside CCW triangle abc)."""
+    adx, ady = ax - px, ay - py
+    bdx, bdy = bx - px, by - py
+    cdx, cdy = cx - px, cy - py
+    ab = adx * bdy - bdx * ady
+    bc = bdx * cdy - cdx * bdy
+    ca = cdx * ady - adx * cdy
+    alift = adx * adx + ady * ady
+    blift = bdx * bdx + bdy * bdy
+    clift = cdx * cdx + cdy * cdy
+    det = alift * bc + blift * ca + clift * ab
+    return det > 0.0
+
+
+def _bowyer_watson_delaunay(pts) -> list[tuple[int, int, int]]:
+    """Deterministic pure-NumPy Bowyer-Watson Delaunay triangulation (zero external deps).
+
+    Uses tiny deterministic perturbation strictly for the circumcircle predicate so regular
+    square grids (co-circular quads) triangulate cleanly without missing triangles.
+    """
+    np = _numpy()
+    arr = np.asarray(pts, dtype=np.float64)
+    n = int(arr.shape[0])
+    if n < 3:
+        return []
+    xs, ys = arr[:, 0], arr[:, 1]
+    min_x, max_x = float(xs.min()), float(xs.max())
+    min_y, max_y = float(ys.min()), float(ys.max())
+    dx, dy = max_x - min_x, max_y - min_y
+    dmax = max(dx, dy, 1.0)
+    if dx < 1e-9 or dy < 1e-9:
+        return []
+    mid_x, mid_y = 0.5 * (min_x + max_x), 0.5 * (min_y + max_y)
+
+    # Tiny deterministic jitter on predicate copy breaks co-circular ties cleanly
+    idx = np.arange(n, dtype=np.float64)
+    eps = 1e-7 * dmax
+    pj = np.empty((n + 3, 2), dtype=np.float64)
+    pj[:n, 0] = arr[:, 0] + eps * np.sin(idx * 12.9898 + 1.234)
+    pj[:n, 1] = arr[:, 1] + eps * np.cos(idx * 78.233 + 5.678)
+    # Huge CCW super-triangle enclosing all points
+    pj[n] = [mid_x - 20.0 * dmax, mid_y - 10.0 * dmax]
+    pj[n + 1] = [mid_x + 20.0 * dmax, mid_y - 10.0 * dmax]
+    pj[n + 2] = [mid_x, mid_y + 20.0 * dmax]
+
+    tris: list[tuple[int, int, int]] = [(n, n + 1, n + 2)]
+    for pi in range(n):
+        px, py = float(pj[pi, 0]), float(pj[pi, 1])
+        bad: list[int] = []
+        edge_count: dict[tuple[int, int], int] = {}
+        for ti, (a, b, c) in enumerate(tris):
+            ax, ay = float(pj[a, 0]), float(pj[a, 1])
+            bx, by = float(pj[b, 0]), float(pj[b, 1])
+            cx, cy = float(pj[c, 0]), float(pj[c, 1])
+            # Guarantee CCW orientation
+            if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0.0:
+                b, c = c, b
+                bx, by, cx, cy = cx, cy, bx, by
+            if _in_circumcircle_ccw(px, py, ax, ay, bx, by, cx, cy):
+                bad.append(ti)
+                for u, v in ((a, b), (b, c), (c, a)):
+                    ek = (u, v) if u < v else (v, u)
+                    edge_count[ek] = edge_count.get(ek, 0) + 1
+        if not bad:
+            continue
+        bad_set = set(bad)
+        tris = [t for ti, t in enumerate(tris) if ti not in bad_set]
+        for (u, v), cnt in edge_count.items():
+            if cnt == 1:
+                ax, ay = float(pj[u, 0]), float(pj[u, 1])
+                bx, by = float(pj[v, 0]), float(pj[v, 1])
+                if (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0.0:
+                    tris.append((u, v, pi))
+                else:
+                    tris.append((v, u, pi))
+
+    out: list[tuple[int, int, int]] = []
+    min_area2 = 1e-6 * dmax * dmax * 1e-4
+    for a, b, c in tris:
+        if a >= n or b >= n or c >= n:
+            continue
+        ax, ay = float(arr[a, 0]), float(arr[a, 1])
+        bx, by = float(arr[b, 0]), float(arr[b, 1])
+        cx, cy = float(arr[c, 0]), float(arr[c, 1])
+        area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area2 > min_area2:
+            out.append((a, b, c))
+        elif area2 < -min_area2:
+            out.append((a, c, b))
+    return out
+
+
+def _build_delaunay_triangles(src_pts, *, use_scipy: bool = True) -> tuple[Any, str]:
+    """Build CCW Delaunay triangles over `src_pts` (scipy if available, else pure-NumPy Bowyer-Watson)."""
+    np = _numpy()
+    arr = np.asarray(src_pts, dtype=np.float64)
+    if arr.shape[0] < 3:
+        return np.zeros((0, 3), dtype=np.int32), "none"
+    if use_scipy:
+        try:
+            from scipy.spatial import Delaunay as _ScipyDelaunay  # type: ignore
+
+            tri_obj = _ScipyDelaunay(arr)
+            simplices = []
+            for a, b, c in tri_obj.simplices:
+                ax, ay = float(arr[a, 0]), float(arr[a, 1])
+                bx, by = float(arr[b, 0]), float(arr[b, 1])
+                cx, cy = float(arr[c, 0]), float(arr[c, 1])
+                area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                if abs(area2) > 1e-9:
+                    simplices.append((int(a), int(b), int(c)) if area2 > 0.0 else (int(a), int(c), int(b)))
+            return np.asarray(simplices, dtype=np.int32).reshape(-1, 3), "scipy"
+        except Exception:
+            pass
+    bw = _bowyer_watson_delaunay(arr)
+    return np.asarray(bw, dtype=np.int32).reshape(-1, 3), "numpy_bowyer_watson"
+
+
+def _closest_point_barycentric(px: float, py: float, a, b, c) -> tuple[float, float, float, float]:
+    """Return `(w0, w1, w2, dist_sq)` for closest point on triangle `(a, b, c)` to `(px, py)`."""
+    abx, aby = float(b[0] - a[0]), float(b[1] - a[1])
+    acx, acy = float(c[0] - a[0]), float(c[1] - a[1])
+    apx, apy = px - float(a[0]), py - float(a[1])
+    d1 = abx * apx + aby * apy
+    d2 = acx * apx + acy * apy
+    if d1 <= 0.0 and d2 <= 0.0:
+        return 1.0, 0.0, 0.0, apx * apx + apy * apy
+    bpx, bpy = px - float(b[0]), py - float(b[1])
+    d3 = abx * bpx + aby * bpy
+    d4 = acx * bpx + acy * bpy
+    if d3 >= 0.0 and d4 <= d3:
+        return 0.0, 1.0, 0.0, bpx * bpx + bpy * bpy
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / max(1e-18, d1 - d3)
+        cx_p, cy_p = float(a[0]) + v * abx, float(a[1]) + v * aby
+        return 1.0 - v, v, 0.0, (px - cx_p) ** 2 + (py - cy_p) ** 2
+    cpx, cpy = px - float(c[0]), py - float(c[1])
+    d5 = abx * cpx + aby * cpy
+    d6 = acx * cpx + acy * cpy
+    if d6 >= 0.0 and d5 <= d6:
+        return 0.0, 0.0, 1.0, cpx * cpx + cpy * cpy
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / max(1e-18, d2 - d6)
+        cx_p, cy_p = float(a[0]) + w * acx, float(a[1]) + w * acy
+        return 1.0 - w, 0.0, w, (px - cx_p) ** 2 + (py - cy_p) ** 2
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / max(1e-18, (d4 - d3) + (d5 - d6))
+        cx_p = float(b[0]) + w * (float(c[0]) - float(b[0]))
+        cy_p = float(b[1]) + w * (float(c[1]) - float(b[1]))
+        return 0.0, 1.0 - w, w, (px - cx_p) ** 2 + (py - cy_p) ** 2
+    denom = 1.0 / max(1e-18, va + vb + vc)
+    v = vb * denom
+    w = vc * denom
+    return 1.0 - v - w, v, w, 0.0
+
+
+def _delaunay_warp_point(
+    pt: Sequence[float],
+    src_pts,
+    dst_pts,
+    triangles,
+    *,
+    vis_mask=None,
+    all_triangles=None,
+) -> tuple[list[float], bool]:
+    """Warp a single 2D point via Delaunay piecewise-affine barycentric map.
+
+    Returns `(warped_xy, occluded)` where `occluded=True` if the point fell inside a
+    reference triangle skipped due to invisible vertices (or outside all visible triangles).
+    """
+    px, py = float(pt[0]), float(pt[1])
+    best_dist = float("inf")
+    best_w = (1.0, 0.0, 0.0)
+    best_tri = None
+    eps = -1e-6
+
+    for ti in range(triangles.shape[0]):
+        i0, i1, i2 = int(triangles[ti, 0]), int(triangles[ti, 1]), int(triangles[ti, 2])
+        if vis_mask is not None and not (vis_mask[i0] and vis_mask[i1] and vis_mask[i2]):
+            continue
+        a, b, c = src_pts[i0], src_pts[i1], src_pts[i2]
+        denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if abs(denom) < 1e-12:
+            continue
+        w0 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denom
+        w1 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denom
+        w2 = 1.0 - w0 - w1
+        if w0 >= eps and w1 >= eps and w2 >= eps:
+            q0, q1, q2 = dst_pts[i0], dst_pts[i1], dst_pts[i2]
+            return [
+                float(w0 * q0[0] + w1 * q1[0] + w2 * q2[0]),
+                float(w0 * q0[1] + w1 * q1[1] + w2 * q2[1]),
+            ], False
+        cw0, cw1, cw2, d2 = _closest_point_barycentric(px, py, a, b, c)
+        if d2 < best_dist:
+            best_dist = d2
+            best_w = (cw0, cw1, cw2)
+            best_tri = (i0, i1, i2)
+
+    if best_tri is None:
+        return [px, py], True
+
+    # Distinguish true occluded-triangle hit vs minor outside-hull fallback
+    occluded = False
+    if vis_mask is not None and all_triangles is not None:
+        for ti in range(all_triangles.shape[0]):
+            i0, i1, i2 = int(all_triangles[ti, 0]), int(all_triangles[ti, 1]), int(all_triangles[ti, 2])
+            if vis_mask[i0] and vis_mask[i1] and vis_mask[i2]:
+                continue
+            a, b, c = src_pts[i0], src_pts[i1], src_pts[i2]
+            denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(denom) < 1e-12:
+                continue
+            w0 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denom
+            w1 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denom
+            w2 = 1.0 - w0 - w1
+            if w0 >= eps and w1 >= eps and w2 >= eps:
+                occluded = True
+                break
+
+    q0, q1, q2 = dst_pts[best_tri[0]], dst_pts[best_tri[1]], dst_pts[best_tri[2]]
+    return [
+        float(best_w[0] * q0[0] + best_w[1] * q1[0] + best_w[2] * q2[0]),
+        float(best_w[0] * q0[1] + best_w[1] * q1[1] + best_w[2] * q2[1]),
+    ], occluded
+
+
 def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     """End-to-end non-rigid mesh adhesion fixing glyph-to-ROI alignment & font advances."""
     ms = _motion_studio()
     mode = str(spec.get("mode", "tps")).lower()
-    if mode not in ("tps", "per-char", "mls_rigid", "mls_similarity"):
-        raise ValueError(f"Unsupported adhere mode: {mode!r} (choose tps, mls_rigid, mls_similarity, or per-char)")
+    if mode not in ("tps", "per-char", "mls_rigid", "mls_similarity", "delaunay"):
+        raise ValueError(
+            f"Unsupported adhere mode: {mode!r} (choose tps, mls_rigid, mls_similarity, delaunay, or per-char)"
+        )
 
     mesh_doc: dict[str, Any] = {}
     if spec.get("mesh_track_json"):
@@ -2310,6 +2957,7 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     actor_main = _resolve_actor(spec.get("actor"), slug, role="char" if mode == "per-char" else "fill")
 
     alignment_info: dict[str, Any] | None = None
+    delaunay_stats: dict[str, Any] | None = None
     if mode == "tps":
         if spec.get("drawing"):
             base_drawing = str(spec["drawing"])
@@ -2445,6 +3093,141 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
             "events": mls_events,
             "lines": mls_lines,
         }
+    elif mode == "delaunay":
+        np = _numpy()
+        if spec.get("drawing"):
+            base_drawing = str(spec["drawing"])
+        elif spec.get("text") and spec.get("font"):
+            t2s = ms.text_to_ass_shape(
+                str(spec["text"]),
+                str(spec["font"]),
+                fontsize=float(spec.get("fontsize", 64.0)),
+                spacing=float(spec.get("spacing", 0.0)),
+                p_scale=p_scale,
+                precision=precision,
+                kern=bool(spec.get("kern", True)),
+                normalize_origin=True,
+                anchor="an7",
+                shaper=str(spec.get("shaper", "auto")),
+                language=str(spec.get("language", "vi")),
+            )
+            base_drawing = t2s["drawing"]
+        else:
+            raise ValueError("adhere mode='delaunay' requires 'drawing' or ('text' and 'font')")
+
+        alignment_info = align_drawing_to_roi(
+            base_drawing, target_roi, fit_mode=fit_mode, p_scale=p_scale, precision=precision, padding_px=padding_px
+        )
+        aligned_draw = alignment_info["drawing"]
+        src_arr = np.asarray(src_pts, dtype=float)
+        use_scipy_tri = bool(spec.get("use_scipy", True))
+        all_tris, tri_backend = _build_delaunay_triangles(src_arr, use_scipy=use_scipy_tri)
+        if all_tris.shape[0] == 0:
+            raise ValueError("delaunay requires >= 3 non-collinear src_points")
+
+        max_curve_err = float(spec.get("max_curve_err", 0.5))
+        max_depth = int(spec.get("max_depth", 5))
+        max_cmds = int(spec.get("max_cmds_per_frame", 600))
+        layer = int(spec.get("layer", 0))
+        style = str(spec.get("style", "Default"))
+        prefix_tags = str(spec.get("prefix_tags", ""))
+        scale_f = float(1 << (max(1, p_scale) - 1))
+
+        sched = _resolve_frame_schedule({
+            "frames": raw_frames,
+            "cadence": cadence,
+            "fps": float(spec.get("fps", 24000.0 / 1001.0)),
+        })
+        dl_events: list[dict[str, Any]] = []
+        dl_lines: list[str] = []
+        dl_warnings: list[dict[str, Any]] = []
+        max_cmd_seen = 0
+        total_vis_tris = 0
+        total_queries = 0
+        total_occluded = 0
+
+        for fr in sched:
+            t0 = int(fr["time_ms"])
+            t1 = int(fr["end_ms"])
+            dst_arr = np.asarray(fr["dst_points"], dtype=float)
+            vis = fr.get("visibility")
+            if vis is not None and len(vis) == len(src_arr):
+                vis_bool = np.asarray(vis, dtype=float) >= 0.5
+                tri_ok = vis_bool[all_tris[:, 0]] & vis_bool[all_tris[:, 1]] & vis_bool[all_tris[:, 2]]
+                active_tris = all_tris[tri_ok]
+            else:
+                vis_bool = None
+                active_tris = all_tris
+            total_vis_tris += int(active_tris.shape[0])
+            if active_tris.shape[0] == 0:
+                dl_warnings.append({"time_ms": t0, "issue": "no_visible_delaunay_triangles"})
+                continue
+
+            frame_occ = 0
+            frame_q = 0
+
+            def _dl_fn(pt, _q=dst_arr, _at=active_tris, _vb=vis_bool):
+                wp, _ = _delaunay_warp_point(pt, src_arr, _q, _at, vis_mask=_vb, all_triangles=all_tris)
+                return wp
+
+            cmds = ms.subdivide_ass_drawing(
+                aligned_draw, _dl_fn,
+                max_curve_err=max_curve_err, max_depth=max_depth,
+                p_scale=p_scale, max_total_cmds=max_cmds,
+            )
+            warped_cmds = []
+            for c in cmds:
+                new_pts = []
+                for pt in c["pts"]:
+                    wp, is_occ = _delaunay_warp_point(
+                        [pt[0] / scale_f, pt[1] / scale_f],
+                        src_arr, dst_arr, active_tris,
+                        vis_mask=vis_bool, all_triangles=all_tris,
+                    )
+                    frame_q += 1
+                    if is_occ:
+                        frame_occ += 1
+                    new_pts.append([v * scale_f for v in wp])
+                warped_cmds.append({"cmd": c["cmd"], "pts": new_pts})
+            total_queries += frame_q
+            total_occluded += frame_occ
+            cmd_count = len(warped_cmds)
+            max_cmd_seen = max(max_cmd_seen, cmd_count)
+            if cmd_count >= max_cmds:
+                dl_warnings.append({"time_ms": t0, "issue": "cmd_budget_cap_reached", "cmd_count": cmd_count, "limit": max_cmds})
+            warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
+            line = (
+                f"Dialogue: {layer},{_format_ass_time(t0)},{_format_ass_time(t1)},"
+                f"{style},{actor_main},0,0,0,,"
+                f"{{\\an7\\pos(0,0)\\p{p_scale}{prefix_tags}}}{warped_str}{{\\p0}}"
+            )
+            dl_lines.append(line)
+            dl_events.append({
+                "frame_index": int(fr.get("frame_index", len(dl_events))),
+                "time_ms": t0,
+                "end_ms": t1,
+                "cmd_count": cmd_count,
+                "visible_triangles": int(active_tris.shape[0]),
+                "occluded_vertex_ratio": round(frame_occ / max(1, frame_q), 4),
+                "ass_line": line,
+            })
+
+        delaunay_stats = {
+            "backend": tri_backend,
+            "triangle_count": int(all_tris.shape[0]),
+            "avg_visible_triangles": round(total_vis_tris / max(1, len(sched)), 2),
+            "total_vertex_queries": int(total_queries),
+            "occluded_vertex_count": int(total_occluded),
+            "occluded_vertex_ratio": round(total_occluded / max(1, total_queries), 4),
+        }
+        warp_res = {
+            "event_count": len(dl_events),
+            "max_cmd_count": max_cmd_seen,
+            "budget_exceeded": any(w.get("issue") == "cmd_budget_cap_reached" for w in dl_warnings),
+            "warnings": dl_warnings,
+            "events": dl_events,
+            "lines": dl_lines,
+        }
     else:
         pcw_spec = dict(spec)
         pcw_spec.pop("mesh_track_json", None)
@@ -2497,7 +3280,7 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         shading_rep = generate_fold_shading_fbf(fs_spec)
         lines.extend(shading_rep.get("lines", []))
 
-    return {
+    out_doc = {
         "schema": "ass-studio.surface-adhere.v1",
         "mode": mode,
         "actor": actor_main,
@@ -2514,6 +3297,9 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         "events": warp_res.get("events", []),
         "lines": lines,
     }
+    if delaunay_stats is not None:
+        out_doc["delaunay_stats"] = delaunay_stats
+    return out_doc
 
 
 # ---------------------------------------------------------------------------
@@ -2852,6 +3638,53 @@ def _skeleton_geodesic_path(
     return best_path
 
 
+def _apply_sparkle_bridge_guard(m_bin, *, bridge_open_px: int = 5):
+    """Sever thin bright sparkle bridges connecting cloth to sky blobs before skeletonization.
+
+    Applies adaptive elliptical morphological opening (`max(bridge_open_px, min(19, ~0.12*max_dist))`),
+    then retains only the connected component intersecting the core eroded mask so thin ribbons
+    stay intact while detached sky blobs are dropped completely.
+    """
+    cv2 = _cv2()
+    np = _numpy()
+    orig_sum = int(m_bin.sum())
+    if bridge_open_px <= 0 or orig_sum < 40:
+        return m_bin
+    dist0 = cv2.distanceTransform(m_bin, cv2.DIST_L2, 5)
+    max_d = float(dist0.max())
+    if max_d < 4.0:
+        return m_bin
+    k_adapt = min(19, max(3, int(round(max_d * 0.12)) | 1))
+    k_open = max(int(bridge_open_px) | 1, k_adapt)
+    if k_open < 3 or k_open >= int(max_d * 1.5):
+        return m_bin
+    kern_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open))
+    opened = cv2.morphologyEx(m_bin, cv2.MORPH_OPEN, kern_open)
+    n_cc, lbl, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    if n_cc <= 1:
+        return m_bin
+
+    # Keep CC(s) intersecting the core eroded mask (guarantees main ribbon survives, sky blobs drop)
+    k_core = max(3, min(15, int(round(max_d * 0.35)) | 1))
+    core = cv2.erode(m_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_core, k_core)))
+    if int(core.sum()) >= 16:
+        hits = np.unique(lbl[core > 0])
+        hits = [int(h) for h in hits if h > 0]
+        if hits:
+            best_h = max(hits, key=lambda h: int(stats[h, cv2.CC_STAT_AREA]))
+            kept = (lbl == best_h).astype(np.uint8)
+        else:
+            best_h = max(range(1, n_cc), key=lambda h: int(stats[h, cv2.CC_STAT_AREA]))
+            kept = (lbl == best_h).astype(np.uint8)
+    else:
+        best_h = max(range(1, n_cc), key=lambda h: int(stats[h, cv2.CC_STAT_AREA]))
+        kept = (lbl == best_h).astype(np.uint8)
+
+    if int(kept.sum()) < max(20, int(0.25 * orig_sum)):
+        return m_bin
+    return kept
+
+
 def _extract_ribbon_medial(
     mask_roi,
     roi_xywh: tuple[int, int, int, int],
@@ -2861,6 +3694,7 @@ def _extract_ribbon_medial(
     trim_ends: float = 0.06,
     prev_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None,
     max_skel_dim: int = 240,
+    bridge_open_px: int = 5,
 ) -> tuple[Any, Any, int, tuple[tuple[float, float], tuple[float, float]], float] | None:
     """Extract curved ribbon via intrinsic medial axis (Zhang-Suen skeleton + geodesic spine + normal rays).
 
@@ -2875,6 +3709,9 @@ def _extract_ribbon_medial(
     total_px = int(m_bin.sum())
     if total_px < 20 or rw < 4 or rh < 4:
         return None
+
+    # Thin-bridge guard: sever 1-8px sparkle bridges into bright sky blobs before skeletonization
+    m_bin = _apply_sparkle_bridge_guard(m_bin, bridge_open_px=bridge_open_px)
 
     # Distance transform on full-res mask (for noise-safe ray fallback & adaptive smoothing guard)
     dist_full = cv2.distanceTransform(m_bin, cv2.DIST_L2, 5)
@@ -3317,10 +4154,13 @@ def _render_auto_ribbon_qa_sheet(
     sh, sw = sample_img.shape[:2]
     tw = max(160, int(tile_w))
     th = max(90, int(round(tw * sh / max(1.0, float(sw)))))
+    hdr_h = 38
+    row_h = hdr_h + th
     sx = tw / float(sw)
     sy = th / float(sh)
 
-    sheet = np.full((nrows * th, ncols * tw, 3), 24, dtype=np.uint8)
+    # Dedicated black header strip ABOVE each tile so y=0..40px top-border defects are never hidden
+    sheet = np.full((nrows * row_h, ncols * tw, 3), 24, dtype=np.uint8)
     for idx, uf in enumerate(unique_frames):
         r, c = divmod(idx, ncols)
         img = cv2.imread(uf["_file"])
@@ -3345,21 +4185,33 @@ def _render_auto_ribbon_qa_sheet(
             for k in range(0, len(ctr_pts), max(1, len(ctr_pts) // 6)):
                 cv2.circle(tile, tuple(int(v) for v in ctr_pts[k]), 2, (0, 240, 255), -1)
 
+        header = np.full((hdr_h, tw, 3), (12, 12, 16), dtype=np.uint8)
         label = f"f{uf['frame_index']} [{uf['time_ms']}ms +{uf['hold_frames']}f]"
         if uf.get("empty", False):
             sub_label = "EMPTY"
+            color_sub = (0, 80, 255)
+        elif uf.get("outlier_fallback"):
+            sub_label = f"{uf['outlier_fallback']} h={uf['height_median']:.0f} r={uf['height_ratio_reg']:.2f}"
+            color_sub = (0, 200, 255)
         else:
             sub_label = f"{uf['mask_mode_used']} h={uf['height_median']:.0f} r={uf['height_ratio_reg']:.2f}"
-        cv2.rectangle(tile, (0, 0), (tw, 36), (12, 12, 16), -1)
-        cv2.putText(tile, label, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
-        color_sub = (0, 80, 255) if uf.get("empty", False) else (120, 255, 160)
-        cv2.putText(tile, sub_label, (6, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color_sub, 1, cv2.LINE_AA)
+            color_sub = (120, 255, 160)
+        cv2.putText(header, label, (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(header, sub_label, (6, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color_sub, 1, cv2.LINE_AA)
 
-        sheet[r * th:(r + 1) * th, c * tw:(c + 1) * tw] = tile
+        y0 = r * row_h
+        sheet[y0:y0 + hdr_h, c * tw:(c + 1) * tw] = header
+        sheet[y0 + hdr_h:y0 + row_h, c * tw:(c + 1) * tw] = tile
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_png), sheet)
-    return {"path": str(out_png), "tiles": n, "grid": [nrows, ncols], "size_px": [ncols * tw, nrows * th]}
+    return {
+        "path": str(out_png),
+        "tiles": n,
+        "grid": [nrows, ncols],
+        "header_height_px": hdr_h,
+        "size_px": [ncols * tw, nrows * row_h],
+    }
 
 
 def run_auto_ribbon(
@@ -3371,6 +4223,7 @@ def run_auto_ribbon(
     mask_mode: str = "auto",
     extract_mode: str = "medial",
     trim_ends: float = 0.06,
+    bridge_open_px: int = 5,
     timing_mode: str = "midpoint",
     cols: int = 24,
     diff_thresh: float = 2.5,
@@ -3562,7 +4415,7 @@ def run_auto_ribbon(
         if extract_mode == "medial":
             m_res = _extract_ribbon_medial(
                 mask_roi, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
-                trim_ends=trim_f, prev_endpoints=prev_endpoints,
+                trim_ends=trim_f, prev_endpoints=prev_endpoints, bridge_open_px=bridge_open_px,
             )
             if m_res is not None:
                 sampled = (m_res[0], m_res[1], m_res[2])
@@ -3583,7 +4436,7 @@ def run_auto_ribbon(
             if extract_mode == "medial":
                 m_res = _extract_ribbon_medial(
                     im, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
-                    trim_ends=trim_f, prev_endpoints=prev_endpoints,
+                    trim_ends=trim_f, prev_endpoints=prev_endpoints, bridge_open_px=bridge_open_px,
                 )
                 if m_res is not None:
                     sampled = (m_res[0], m_res[1], m_res[2])
@@ -3696,12 +4549,133 @@ def run_auto_ribbon(
             "paint_poly_count": int(paint_poly_count),
             "diagnostics": diag,
             "_file": rec["file"],
+            "_mask_roi": mask_roi,
             "_paint_polys": paint_polys_scr,
         })
 
+    # Temporal continuity outlier guard across unique frames:
+    # Detect anomalous arc-length (>1.28x neighbor median) OR genuine non-monotonic top-y/centroid
+    # spikes (>100px past BOTH adjacent frames — immune to smooth fast cloth wave troughs/peaks).
+    # Automatically retry with stronger opening; fall back to `columns` ONLY if strictly better.
+    outlier_fallback_frames: list[dict[str, Any]] = []
+    valid_uf = [uf for uf in unique_frames if not uf.get("empty", False)]
+    if extract_mode == "medial" and len(valid_uf) >= 3:
+        orig_arcs = [float(uf["arc_length_px"]) for uf in valid_uf]
+        orig_top_y = [float(np.min(np.asarray(uf["top"], dtype=float)[:, 1])) for uf in valid_uf]
+        orig_ctr_y = [float(np.mean(np.asarray(uf["centerline"], dtype=float)[:, 1])) for uf in valid_uf]
+        for i, uf in enumerate(valid_uf):
+            nbr_idx = [j for j in (i - 2, i - 1, i + 1, i + 2) if 0 <= j < len(valid_uf)]
+            if not nbr_idx:
+                continue
+            nbr_arc = float(np.median([orig_arcs[j] for j in nbr_idx]))
+            nbr_top = float(np.median([orig_top_y[j] for j in nbr_idx]))
+            nbr_ctr = float(np.median([orig_ctr_y[j] for j in nbr_idx]))
+            is_interior = 0 < i < len(valid_uf) - 1
+            reasons = []
+            if nbr_arc > 1.0 and orig_arcs[i] > 1.28 * nbr_arc:
+                reasons.append(f"arc_spike({orig_arcs[i]:.1f}>{1.28 * nbr_arc:.1f})")
+            if is_interior:
+                dt_l = orig_top_y[i] - orig_top_y[i - 1]
+                dt_r = orig_top_y[i] - orig_top_y[i + 1]
+                top_mid = 0.5 * (orig_top_y[i - 1] + orig_top_y[i + 1])
+                if dt_l * dt_r > 0.0 and abs(orig_top_y[i] - top_mid) > 100.0:
+                    reasons.append(f"top_y_spike({orig_top_y[i]:.1f} vs {top_mid:.1f})")
+                dc_l = orig_ctr_y[i] - orig_ctr_y[i - 1]
+                dc_r = orig_ctr_y[i] - orig_ctr_y[i + 1]
+                ctr_mid = 0.5 * (orig_ctr_y[i - 1] + orig_ctr_y[i + 1])
+                if dc_l * dc_r > 0.0 and abs(orig_ctr_y[i] - ctr_mid) > 100.0:
+                    reasons.append(f"ctr_y_spike({orig_ctr_y[i]:.1f} vs {ctr_mid:.1f})")
+            if not reasons:
+                continue
+
+            m_roi_i = uf.get("_mask_roi")
+            if m_roi_i is None:
+                continue
+
+            def _cand_metrics(c_arc: float, c_top: float, c_cy: float) -> float:
+                arc_pen = max(0.0, (c_arc / max(1.0, nbr_arc)) - 1.0) * 400.0
+                if is_interior:
+                    top_ref = 0.5 * (orig_top_y[i - 1] + orig_top_y[i + 1])
+                    ctr_ref = 0.5 * (orig_ctr_y[i - 1] + orig_ctr_y[i + 1])
+                else:
+                    top_ref, ctr_ref = nbr_top, nbr_ctr
+                return arc_pen + abs(c_top - top_ref) + abs(c_cy - ctr_ref)
+
+            def _score_cand(cand_top, cand_bot) -> tuple[float, float, float, float]:
+                c_ctr = 0.5 * (cand_top + cand_bot)
+                c_rt = _build_ribbon_table({"centerline": c_ctr, "height": np.linalg.norm(cand_bot - cand_top, axis=1)}, height_mode="raw")
+                c_arc = float(c_rt["length"])
+                c_top = float(np.min(cand_top[:, 1]))
+                c_cy = float(np.mean(c_ctr[:, 1]))
+                return _cand_metrics(c_arc, c_top, c_cy), c_arc, c_top, c_cy
+
+            orig_score = _cand_metrics(orig_arcs[i], orig_top_y[i], orig_ctr_y[i])
+            best_score = orig_score
+            chosen = None
+            action = ""
+            # Step 1: retry medial with stronger morphological opening
+            strong_open = min(45, max(int(bridge_open_px) * 2 + 5, 19) | 1)
+            m_retry = _extract_ribbon_medial(
+                m_roi_i, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
+                trim_ends=trim_f, bridge_open_px=strong_open,
+            )
+            if m_retry is not None:
+                r_score, r_arc, _, _ = _score_cand(m_retry[0], m_retry[1])
+                if r_score < best_score - 1.0 and r_arc <= 1.28 * max(1.0, nbr_arc):
+                    best_score = r_score
+                    chosen = (m_retry[0], m_retry[1], m_retry[2])
+                    action = f"medial_open_{strong_open}"
+
+            # Step 2: clean fallback to `columns` ONLY if strictly better than best so far
+            if chosen is None:
+                q_lo_i, q_hi_i = (2.0, 98.0) if uf["mask_mode_used"] == "bright-cloth" else (1.0, 99.0)
+                col_fb = _sample_dense_ribbon_from_mask(
+                    m_roi_i, roi_xywh, cols=n_cols, q_low=q_lo_i, q_high=q_hi_i, spatial_smooth=spatial_smooth
+                )
+                if col_fb is not None:
+                    c_score, c_arc, _, _ = _score_cand(col_fb[0], col_fb[1])
+                    if c_score < best_score - 1.0 and c_arc <= 1.28 * max(1.0, nbr_arc):
+                        best_score = c_score
+                        chosen = col_fb
+                        action = "columns_fallback"
+
+            if chosen is not None:
+                t_fb, b_fb, vc_fb = chosen
+                c_fb = 0.5 * (t_fb + b_fb)
+                h_fb_raw = np.linalg.norm(b_fb - t_fb, axis=1)
+                h_fb_reg = _regularize_ribbon_heights(
+                    h_fb_raw, mode=height_mode, smooth_frac=height_smooth, max_height_ratio=max_height_ratio
+                )
+                rt_fb = _build_ribbon_table(
+                    {"centerline": c_fb, "height": h_fb_reg},
+                    height_mode="raw", normal_mode="perpendicular", dense_samples=max(128, n_cols * 8),
+                )
+                s_ev = np.linspace(0.0, rt_fb["length"], n_cols)
+                ce = np.stack([np.interp(s_ev, rt_fb["s_grid"], rt_fb["center"][:, 0]), np.interp(s_ev, rt_fb["s_grid"], rt_fb["center"][:, 1])], axis=1)
+                ne = np.stack([np.interp(s_ev, rt_fb["s_grid"], rt_fb["normal"][:, 0]), np.interp(s_ev, rt_fb["s_grid"], rt_fb["normal"][:, 1])], axis=1)
+                ne = ne / np.maximum(1e-9, np.linalg.norm(ne, axis=1, keepdims=True))
+                he = np.interp(s_ev, rt_fb["s_grid"], rt_fb["height"])
+                te = ce - 0.5 * he[:, None] * ne
+                be = ce + 0.5 * he[:, None] * ne
+                uf["top"] = [[round(float(x), 2), round(float(y), 2)] for x, y in te]
+                uf["bottom"] = [[round(float(x), 2), round(float(y), 2)] for x, y in be]
+                uf["centerline"] = [[round(float(x), 2), round(float(y), 2)] for x, y in ce]
+                uf["height"] = [round(float(v), 2) for v in he]
+                uf["valid_cols"] = int(vc_fb)
+                uf["arc_length_px"] = round(float(rt_fb["length"]), 2)
+                uf["height_median"] = round(float(np.median(he)), 2)
+                uf["height_ratio_reg"] = round(float(np.max(he) / max(1e-6, float(np.min(he)))), 4)
+                uf["outlier_fallback"] = action
+                outlier_fallback_frames.append({
+                    "frame_index": int(uf["frame_index"]),
+                    "reasons": reasons,
+                    "action": action,
+                    "orig_arc_px": round(orig_arcs[i], 2),
+                    "new_arc_px": uf["arc_length_px"],
+                })
+
     # Optional motion-adaptive temporal smoothing (only blends when frame-to-frame shift is small!)
     ts_win = int(temporal_smooth)
-    valid_uf = [uf for uf in unique_frames if not uf.get("empty", False)]
     if ts_win > 1 and len(valid_uf) >= 3:
         half = max(1, ts_win // 2)
         orig_top = [np.asarray(uf["top"], dtype=float) for uf in valid_uf]
@@ -3764,6 +4738,7 @@ def run_auto_ribbon(
         "centerline_jitter_px": round(float(np.mean(jitter_reg_list)), 3) if jitter_reg_list else 0.0,
         "empty_frame_count": len(empty_indices),
         "empty_frames": empty_indices,
+        "outlier_fallback_count": len(outlier_fallback_frames),
     }
     doc: dict[str, Any] = {
         "schema": "ass-studio.auto-ribbon.v1",
@@ -3773,6 +4748,7 @@ def run_auto_ribbon(
         "mask_mode": mask_mode,
         "extract_mode": extract_mode,
         "trim_ends": round(trim_f, 4),
+        "bridge_open_px": int(bridge_open_px),
         "timing_mode": timing_mode,
         "cols": n_cols,
         "diff_thresh": float(diff_thresh),
@@ -3782,6 +4758,7 @@ def run_auto_ribbon(
         "spatial_smooth": float(spatial_smooth),
         "temporal_smooth": ts_win,
         "metrics": metrics,
+        "outlier_fallback_frames": outlier_fallback_frames,
         "frames": clean_frames,
     }
     if range_out is not None:
@@ -3835,7 +4812,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.auto-ribbon.v1",
         "required_args": ["--frames-dir"],
         "optional_flags": [
-            "--frames-json", "--range", "--roi", "--mask-mode", "--extract-mode", "--trim-ends", "--timing-mode", "--cols", "--diff-thresh",
+            "--frames-json", "--range", "--roi", "--mask-mode", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--diff-thresh",
             "--height-mode", "--height-smooth", "--max-height-ratio", "--spatial-smooth",
             "--temporal-smooth", "--max-temporal-disp", "--cloth-lum-min", "--cloth-sat-max",
             "--ink-lum-max", "--ink-sat-max", "--paint-over", "--paint-over-ass",
@@ -3862,6 +4839,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "notes": {
             "extract_mode": "Default 'medial' extracts the intrinsic curved skeleton spine (Zhang-Suen + weighted geodesic path + corner-Y pruning + perpendicular ray-cast) for U-shaped/tilted ribbons; 'columns' keeps legacy vertical x-slicing for axis-aligned horizontal banners.",
+            "bridge_open_px": "Default 5 (adaptive for thick ribbons; 0 disables). Applies morphological opening + core-CC retention before skeletonization to sever thin sparkle bridges to bright sky blobs, plus temporal continuity outlier guard.",
             "timing_mode": "Default 'midpoint' snaps interior frame transitions to round(0.5*(prev_pts+cur_pts)/10)*10 ms so 23.976fps transitions never land 10ms late on libass (pass 'raw' for exact integer PTS).",
             "cadence": "Deduplicates static anime holds inside ROI via mean abs pixel diff >= --diff-thresh; preserves exact hold durations start_ms..end_ms.",
             "height_regularization": "Guarantees max(h)/min(h) <= --max-height-ratio per frame so sleeves/hands/folds never balloon letters.",
@@ -3875,8 +4853,13 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
-            "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf",
-            "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector)",
+            "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf | depth_mesh",
+            "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector; depth_mesh supports both)",
+            "depth_json": "depth_mesh: path to ass-studio.surface-depth.v1 JSON (normal_convention: toward_camera_pos_z)",
+            "depth_frames": "depth_mesh: inline list of {frame_index, time_ms, end_ms, pts_2d, normals, visibility?}",
+            "depth_png": "depth_mesh: local CPU mode — path (or list) to 8/16-bit depth PNG (+ roi, fx, fy, depth_scale, invert_depth)",
+            "normal_cull_cos": "depth_mesh: cull contours/chars where interpolated nz < normal_cull_cos (default 0.10)",
+            "shading": "Alias for lambert_shading; enables normal-driven OKLab shading on cylinder/sphere/depth_mesh",
             "drawing": "ASS drawing string (alternative to text+font)",
             "text": "UTF-8 sign text (used with font)",
             "font": "Path to .ttf/.otf/.ttc font",
@@ -3937,7 +4920,8 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
-            "mode": "tps | mls_rigid | mls_similarity | per-char",
+            "mode": "tps | mls_rigid | mls_similarity | delaunay | per-char",
+            "use_scipy": "delaunay: use scipy.spatial.Delaunay if installed (default true; false forces pure-NumPy Bowyer-Watson)",
             "mls_alpha": "Weight exponent for mls_rigid/mls_similarity (Schaefer 2006, default 1.0)",
             "mesh_track_json": "Path to ass-studio.mesh-track.v1 JSON",
             "fit_mode": "fit | center | stretch | none (default fit)",
@@ -4025,6 +5009,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--mask-mode", choices=("auto", "bright-cloth", "ink-band"), default="auto")
     p_ar.add_argument("--extract-mode", choices=("medial", "columns"), default="medial", help="Ribbon extraction geometry: intrinsic medial-axis spine (default) or vertical columns")
     p_ar.add_argument("--trim-ends", type=float, default=0.06, help="Fraction of arc-length trimmed from each end in medial mode (default: 0.06)")
+    p_ar.add_argument("--bridge-open-px", type=int, default=5, help="Morphological opening px before skeletonization to sever sparkle bridges (default: 5; 0 disables)")
     p_ar.add_argument("--timing-mode", choices=("midpoint", "raw"), default="midpoint", help="Snap interior transitions to centisecond midpoints (default: midpoint, fixes 23.976fps late switch)")
     p_ar.add_argument("--cols", type=int, default=24, help="Number of ribbon sample columns (default: 24)")
     p_ar.add_argument("--diff-thresh", type=float, default=2.5, help="Mean abs pixel diff threshold for unique cadence frames (default: 2.5)")
@@ -4127,6 +5112,7 @@ def main(argv: list[str] | None = None) -> int:
                 mask_mode=args.mask_mode,
                 extract_mode=args.extract_mode,
                 trim_ends=args.trim_ends,
+                bridge_open_px=args.bridge_open_px,
                 timing_mode=args.timing_mode,
                 cols=args.cols,
                 diff_thresh=args.diff_thresh,
@@ -4162,10 +5148,12 @@ def main(argv: list[str] | None = None) -> int:
                     "roi": res["roi"],
                     "extract_mode": res["extract_mode"],
                     "trim_ends": res["trim_ends"],
+                    "bridge_open_px": res["bridge_open_px"],
                     "timing_mode": res["timing_mode"],
                     "cols": res["cols"],
                     "height_mode": res["height_mode"],
                     "metrics": res["metrics"],
+                    "outlier_fallback_frames": res["outlier_fallback_frames"],
                     "output": res.get("output"),
                 }
                 if "paint_over" in res:

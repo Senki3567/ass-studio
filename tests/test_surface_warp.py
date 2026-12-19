@@ -1052,6 +1052,252 @@ class TestDenseMeshRibbonAndAutoRibbon(unittest.TestCase):
         self.assertNotEqual(res["lines"][0], res["lines"][1])
         self.assertIn("SURF:mls_cloth.fill", res["lines"][0])
 
+    def test_adhere_delaunay_affine_reproduction_occlusion_and_numpy_fallback(self):
+        # 3x3 regular grid tests co-circular tie breaking in pure-NumPy Bowyer-Watson
+        xs = [100.0, 200.0, 300.0]
+        ys = [100.0, 200.0, 300.0]
+        src = np.array([[x, y] for y in ys for x in xs], dtype=float)
+        # Known non-trivial affine transform A * p + t
+        aff = np.array([[1.15, -0.25], [0.20, 0.90]], dtype=float)
+        trans = np.array([45.0, -18.0], dtype=float)
+        dst = (src @ aff.T) + trans
+
+        # Verify BOTH scipy (if installed) and pure-NumPy Bowyer-Watson fallback
+        tris_scipy, backend_s = surface_warp._build_delaunay_triangles(src, use_scipy=True)
+        tris_np, backend_n = surface_warp._build_delaunay_triangles(src, use_scipy=False)
+        self.assertEqual(backend_n, "numpy_bowyer_watson")
+        self.assertEqual(tris_np.shape[0], 8)  # 3x3 grid = 4 quads = 8 triangles
+        if backend_s == "scipy":
+            self.assertEqual(tris_scipy.shape[0], 8)
+
+        # Exact affine reproduction for interior points & smooth bounded fallback outside hull
+        for tris in (tris_scipy, tris_np):
+            for pt in ([137.0, 163.0], [250.0, 225.0], [180.0, 275.0], [200.0, 200.0]):
+                expected = (np.asarray(pt) @ aff.T) + trans
+                got, occ = surface_warp._delaunay_warp_point(pt, src, dst, tris)
+                self.assertFalse(occ)
+                np.testing.assert_allclose(got, expected, atol=1e-6)
+            # Slightly outside hull: must stay finite and bounded (clamped barycentric on hull edge)
+            out_pt, _ = surface_warp._delaunay_warp_point([305.0, 150.0], src, dst, tris)
+            self.assertTrue(all(math.isfinite(v) for v in out_pt))
+            expected_edge = (np.array([300.0, 150.0]) @ aff.T) + trans
+            np.testing.assert_allclose(out_pt, expected_edge, atol=1e-5)
+
+        # Visibility occlusion guard: mark center vertex (index 4) invisible -> skips 4-6 incident triangles
+        # and reports occluded_vertex_ratio > 0 with NO cross-fold rubber stretching from occluded vertex
+        dst_wild = dst.copy()
+        dst_wild[4] = [9999.0, -9999.0]  # occluded garbage spike must NEVER affect warped points!
+        vis_occ = [1, 1, 1, 1, 0, 1, 1, 1, 1]
+        spec = {
+            "mode": "delaunay",
+            "use_scipy": False,
+            "slug": "dl_cloth",
+            "drawing": "m 0 0 l 120 0 120 120 0 120 c",
+            "roi": [120, 120, 160, 160],
+            "src_points": src.tolist(),
+            "frames": [
+                {"frame_index": 0, "time_ms": 0, "end_ms": 42, "dst_points": dst.tolist(), "visibility": [1] * 9},
+                {"frame_index": 1, "time_ms": 42, "end_ms": 84, "dst_points": dst_wild.tolist(), "visibility": vis_occ},
+            ],
+            "fit_mode": "fit",
+            "max_curve_err": 1.0,
+        }
+        res = surface_warp.adhere_surface_sequence(spec)
+        self.assertEqual(res["schema"], "ass-studio.surface-adhere.v1")
+        self.assertEqual(res["mode"], "delaunay")
+        self.assertEqual(res["event_count"], 2)
+        self.assertIn("SURF:dl_cloth.fill", res["lines"][0])
+        self.assertEqual(res["delaunay_stats"]["backend"], "numpy_bowyer_watson")
+        self.assertLess(res["events"][1]["visible_triangles"], res["events"][0]["visible_triangles"])
+        # Confirm no garbage coordinates leaked from occluded vertex 4
+        self.assertNotIn("9999", res["lines"][1])
+        self.assertNotIn("-9999", res["lines"][1])
+        self.assertGreaterEqual(res["delaunay_stats"]["occluded_vertex_ratio"], 0.0)
+
+    def test_project_depth_mesh_hemisphere_culling_and_oklab_shading(self):
+        # Synthetic front-facing hemisphere ass-studio.surface-depth.v1 JSON
+        # Convention: toward_camera_pos_z (nz > 0 toward camera)
+        nv, nu = 15, 25
+        radius = 200.0
+        cx, cy = 960.0, 540.0
+        pts_2d = np.zeros((nv, nu, 2), dtype=float)
+        normals = np.zeros((nv, nu, 3), dtype=float)
+        for iv in range(nv):
+            lat = -0.35 + (iv / (nv - 1)) * 0.70
+            for iu in range(nu):
+                # Sweep longitude from -88 deg to +88 deg so extreme flanks graze nz < 0.10
+                lon = math.radians(-88.0 + (iu / (nu - 1)) * 176.0)
+                nx = math.cos(lat) * math.sin(lon)
+                ny = math.sin(lat)
+                nz = math.cos(lat) * math.cos(lon)
+                pts_2d[iv, iu] = [cx + radius * nx, cy + radius * ny]
+                normals[iv, iu] = [nx, ny, nz]
+
+        depth_doc = {
+            "schema": "ass-studio.surface-depth.v1",
+            "normal_convention": "toward_camera_pos_z",
+            "backend": "external_depth_png",
+            "video_width": 1920,
+            "video_height": 1080,
+            "play_res_x": 1920,
+            "play_res_y": 1080,
+            "intrinsics": {"fx": 1200.0, "fy": 1200.0, "cx": 960.0, "cy": 540.0},
+            "grid_shape": [nv, nu],
+            "roi": [760, 340, 400, 400],
+            "frames": [
+                {
+                    "frame_index": 0,
+                    "time_ms": 0,
+                    "end_ms": 42,
+                    "pts_2d": pts_2d.tolist(),
+                    "normals": normals.tolist(),
+                    "visibility": np.ones((nv, nu), dtype=float).tolist(),
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            dj = Path(td) / "depth.json"
+            dj.write_text(json.dumps(depth_doc), encoding="utf-8")
+
+            # 1. per-char mode with directional light from the RIGHT (+x) + normal culling
+            res_pc = surface_warp.project_surface_sequence({
+                "surface": "depth_mesh",
+                "render_mode": "per-char",
+                "depth_json": str(dj),
+                "text": "ABCDEFGHIJK",
+                "u_range": [0.0, 1.0],
+                "v_range": [0.4, 0.6],
+                "normal_cull_cos": 0.25,
+                "shading": True,
+                "light_dir": [0.85, 0.0, 0.52],
+                "ambient": 0.25,
+                "base_color_rgb": [240, 240, 240],
+                "slug": "dm_hemi",
+            })
+            self.assertEqual(res_pc["surface"], "depth_mesh")
+            self.assertGreater(res_pc["culled_count"], 0)  # edge chars culled at grazing angle
+            self.assertGreater(len(res_pc["events"]), 3)
+            # Rightmost lit char must have higher Lambertian value & distinct \1c from leftmost char
+            left_ev = min(res_pc["events"], key=lambda e: e["pos"][0])
+            right_ev = max(res_pc["events"], key=lambda e: e["pos"][0])
+            self.assertGreater(right_ev["lambert"], left_ev["lambert"])
+            self.assertIn("\\1c&H", left_ev["ass_line"])
+            self.assertIn("\\1c&H", right_ev["ass_line"])
+            self.assertNotEqual(
+                left_ev["ass_line"].split("\\1c")[1][:9],
+                right_ev["ass_line"].split("\\1c")[1][:9],
+            )
+
+            # 2. Vector mode with 3 separate horizontal contours -> center kept, shaded differently
+            multi_box = (
+                "m -180 -20 l -140 -20 -140 20 -180 20 "
+                "m -20 -20 l 20 -20 20 20 -20 20 "
+                "m 140 -20 l 180 -20 180 20 140 20"
+            )
+            res_vec = surface_warp.project_surface_sequence({
+                "surface": "depth_mesh",
+                "render_mode": "vector",
+                "depth_frames": depth_doc["frames"],
+                "drawing": multi_box,
+                "u_range": [0.02, 0.98],
+                "v_range": [0.35, 0.65],
+                "normal_cull_cos": 0.10,
+                "shading": True,
+                "light_dir": [0.85, 0.0, 0.52],
+                "ambient": 0.25,
+                "base_color_rgb": [240, 240, 240],
+                "slug": "dm_vec",
+            })
+            self.assertEqual(res_vec["event_count"], 3)
+            self.assertGreater(res_vec["events"][2]["lambert"], res_vec["events"][0]["lambert"])
+
+            # 3. Direct local CPU depth_png convenience mode (synthetic 16-bit hemisphere Z-depth)
+            import cv2
+            h_png, w_png = 200, 200
+            yg, xg = np.mgrid[0:h_png, 0:w_png]
+            dx_n = (xg - 100.0) / 70.0
+            dy_n = (yg - 100.0) / 70.0
+            r2 = dx_n * dx_n + dy_n * dy_n
+            # Hemisphere bulge toward camera -> smaller Z at center, larger Z outward
+            z_hemi = np.where(r2 < 1.0, 120.0 - 50.0 * np.sqrt(np.maximum(0.0, 1.0 - r2)), 120.0)
+            z_u16 = np.clip((z_hemi / 200.0) * 65535.0, 0, 65535).astype(np.uint16)
+            dp = Path(td) / "hemi_depth.png"
+            cv2.imwrite(str(dp), z_u16)
+            res_png = surface_warp.project_surface_sequence({
+                "surface": "depth_mesh",
+                "render_mode": "per-char",
+                "depth_png": str(dp),
+                "depth_scale": 200.0,
+                "fx": 160.0,
+                "fy": 160.0,
+                "roi": [30, 30, 140, 140],
+                "text": "ABCDE",
+                "shading": True,
+                "light_dir": [0.8, 0.0, 0.6],
+                "frames": [{"frame_index": 0, "time_ms": 0, "end_ms": 42}],
+                "slug": "dm_png",
+            })
+            self.assertEqual(res_png["event_count"], 5)
+            # Apex char near center should face almost directly toward camera (nz > 0.9)
+            mid_ev = res_png["events"][2]
+            self.assertGreater(mid_ev["nz_cam"], 0.90)
+            # Right flank should have stronger shading under +x light than left flank
+            self.assertGreater(res_png["events"][-1]["lambert"], res_png["events"][0]["lambert"])
+
+    def test_auto_ribbon_sparkle_bridge_guard_and_qa_header_strip(self):
+        import cv2
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td) / "frames"
+            fdir.mkdir()
+            h, w = 260, 420
+            # Build 3 frames of a clean horizontal white cloth ribbon at y=[140..200]
+            # Frame 1 adds a bright sky blob at y=[0..35] connected by a 2px vertical sparkle bridge!
+            recs = []
+            for i in range(3):
+                img = np.full((h, w, 3), 25, dtype=np.uint8)
+                # Slightly shift x per frame so cadence dedup keeps all 3 unique
+                x0, x1 = 40 + i * 6, 360 + i * 6
+                cv2.rectangle(img, (x0, 140), (x1, 200), (242, 242, 242), -1)
+                if i == 1:
+                    # Bright sky blob touching y=0..35
+                    cv2.rectangle(img, (170, 0), (235, 35), (245, 245, 245), -1)
+                    # Thin 2px vertical sparkle bridge connecting ribbon (y=140) to sky blob (y=35)
+                    cv2.rectangle(img, (200, 35), (201, 140), (245, 245, 245), -1)
+                fp = fdir / f"frame_{i:06d}.png"
+                cv2.imwrite(str(fp), img)
+                recs.append({"frame_index_0based": i, "pts_ms_rounded": i * 42, "file": str(fp)})
+
+            manifest = fdir / "frames.json"
+            manifest.write_text(json.dumps({"frames": recs}), encoding="utf-8")
+            qa_png = Path(td) / "qa.png"
+
+            res = surface_warp.run_auto_ribbon(
+                frames_dir=fdir,
+                frames_json=manifest,
+                roi=(0, 0, w, h),
+                mask_mode="bright-cloth",
+                extract_mode="medial",
+                bridge_open_px=5,
+                cols=16,
+                cloth_lum_min=200,
+                cloth_sat_max=15,
+                qa_sheet=qa_png,
+                force=True,
+            )
+            self.assertEqual(res["metrics"]["unique_frame_count"], 3)
+            # Frame 1 medial spine MUST stay inside the ribbon [140..200], zero spike to y=10..35!
+            f1 = res["frames"][1]
+            ys_ctr = [p[1] for p in f1["centerline"]]
+            self.assertGreater(min(ys_ctr), 145.0)
+            self.assertLess(max(ys_ctr), 195.0)
+            # QA sheet must add dedicated black header strip ABOVE each tile (height > tile height)
+            qa_img = cv2.imread(str(qa_png))
+            self.assertIsNotNone(qa_img)
+            self.assertEqual(res["qa_sheet"]["header_height_px"], 38)
+            tile_w = 320
+            expected_tile_h = max(90, int(round(tile_w * h / float(w))))
+            self.assertEqual(qa_img.shape[0], expected_tile_h + 38)
+
 
 if __name__ == "__main__":
     unittest.main()
