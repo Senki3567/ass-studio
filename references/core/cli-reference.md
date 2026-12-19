@@ -113,7 +113,7 @@ python3 scripts/motion_studio.py per-char-warp /path/to/char_spec.json --output-
 python3 scripts/motion_studio.py fold-shading /path/to/fold_spec.json --output-ass /path/to/shade.ass --compact
 
 # Uốn bề mặt cong/cầu/phi tuyến FBF (`surface_warp.py`)
-python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --output /path/to/mesh_track.json --compact
+python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --cadence 2 --range 0 40 --output /path/to/mesh_track.json --compact
 python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact
 python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact
 python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
@@ -143,8 +143,8 @@ python3 scripts/occlusion_clip.py check --model /path/to/isnetis.onnx
 
 # Mask vật thể che FBF `\clip` / `\iclip` (`object_clip.py`)
 python3 scripts/object_clip.py probe --ass /path/to/ep.ass --frames-dir /path/to/frames --compact
-python3 scripts/object_clip.py segment --frames-dir /path/to/frames --backend grabcut --roi 100,80,240,200 --sign-roi 120,100,200,120 --ass /path/to/ep.ass --track-cc --output /path/to/masks.json --compact
-python3 scripts/object_clip.py apply --ass /path/to/ep.ass --masks /path/to/masks.json --output /path/to/ep.clipped.ass --mode iclip --apply-mode auto --on-existing-clip intersect --slug obj --fold --compact
+python3 scripts/object_clip.py segment --frames-dir /path/to/frames --backend grabcut --roi 100,80,240,200 --sign-roi 120,100,200,120 --ass /path/to/ep.ass --track-cc --fill-holes --output /path/to/masks.json --compact
+python3 scripts/object_clip.py apply --ass /path/to/ep.ass --masks /path/to/masks.json --output /path/to/ep.clipped.ass --mode iclip --apply-mode auto --on-existing-clip intersect --slug obj --preserve-role --fold --compact
 python3 scripts/object_clip.py qa --masks /path/to/masks.json --out-dir /path/to/clip_qa --compact
 python3 scripts/colab_vector_worker.py prepare --input-dir /path/to/sign_crops --output /path/to/batch.json
 python3 scripts/colab_bridge.py status --usage --compact

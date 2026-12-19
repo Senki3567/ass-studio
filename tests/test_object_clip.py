@@ -227,7 +227,141 @@ class TestObjectClipPipeline(unittest.TestCase):
         qa_rep = object_clip.run_qa(res_raw, self.root / "qa_spike", frames_dir=frames_dir, force=True)
         self.assertEqual(qa_rep["empty_spike_frames"], [1])
         self.assertEqual(qa_rep["status"], "WARN")
+        self.assertTrue(any("empty_spike_frames" in w for w in qa_rep["warnings"]))
         self.assertTrue(Path(qa_rep["contact_sheet"]).is_file())
+
+    def test_probe_is_likely_fbf_uses_duration_heuristic(self):
+        # 4 multi-layer static signs (500ms each) must NOT be flagged as FBF
+        multi_static = SAMPLE_STATIC_ASS + (
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board.header,0,0,0,,{\\pos(960,500)}L2\n"
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board.body,0,0,0,,{\\pos(960,540)}L3\n"
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board.shadow,0,0,0,,{\\pos(960,542)}L4\n"
+        )
+        static_p = self.root / "multi_static.ass"
+        static_p.write_text(multi_static, encoding="utf-8")
+        proc_s = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "probe", "--ass", str(static_p), "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        ds = json.loads(proc_s.stdout)
+        self.assertEqual(ds["ass"]["matched_dialogue_count"], 4)
+        self.assertFalse(ds["ass"]["is_likely_fbf"])
+
+        # 3 short FBF cues (40ms each at 24fps) SHOULD be flagged as FBF
+        fbf_ass = SAMPLE_STATIC_ASS.replace(
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board,0,0,0,,{\\pos(960,540)}HELLO WORLD\n",
+            "Dialogue: 0,0:00:00.00,0:00:00.04,Sign,SIGN:board,0,0,0,,A\n"
+            "Dialogue: 0,0:00:00.04,0:00:00.08,Sign,SIGN:board,0,0,0,,B\n"
+            "Dialogue: 0,0:00:00.08,0:00:00.12,Sign,SIGN:board,0,0,0,,C\n",
+        )
+        fbf_p = self.root / "true_fbf.ass"
+        fbf_p.write_text(fbf_ass, encoding="utf-8")
+        proc_f = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "probe", "--ass", str(fbf_p), "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        df = json.loads(proc_f.stdout)
+        self.assertEqual(df["ass"]["matched_dialogue_count"], 3)
+        self.assertTrue(df["ass"]["is_likely_fbf"])
+
+    def test_qa_entry_exit_pass_and_mid_span_jump_warnings(self):
+        # Clean entry at f2 and clean exit at f5 -> status PASS, empty warnings
+        rect = "m 20 20 l 60 20 60 60 20 60"
+        entry_exit_masks = {
+            "schema": "ass-studio.object-clip-masks.v1",
+            "play_res": [160, 90],
+            "p_scale": 1,
+            "fps": 25.0,
+            "frames": [
+                {"frame_index_0based": 0, "pts_ms": 0.0, "active": False, "area_px": 0, "iou_prev": None, "vertex_count": 0, "drawing": ""},
+                {"frame_index_0based": 1, "pts_ms": 40.0, "active": False, "area_px": 0, "iou_prev": 1.0, "vertex_count": 0, "drawing": ""},
+                {"frame_index_0based": 2, "pts_ms": 80.0, "active": True, "area_px": 1600, "iou_prev": 0.0, "vertex_count": 4, "bbox": [20, 20, 60, 60], "drawing": rect},
+                {"frame_index_0based": 3, "pts_ms": 120.0, "active": True, "area_px": 1600, "iou_prev": 1.0, "vertex_count": 4, "bbox": [20, 20, 60, 60], "drawing": rect},
+                {"frame_index_0based": 4, "pts_ms": 160.0, "active": True, "area_px": 1600, "iou_prev": 0.95, "vertex_count": 4, "bbox": [20, 20, 60, 60], "drawing": rect},
+                {"frame_index_0based": 5, "pts_ms": 200.0, "active": False, "area_px": 0, "iou_prev": 0.0, "vertex_count": 0, "drawing": ""},
+            ],
+        }
+        qa_clean = object_clip.run_qa(entry_exit_masks, self.root / "qa_entry_exit", force=True)
+        self.assertEqual(qa_clean["status"], "PASS")
+        self.assertEqual(qa_clean["warnings"], [])
+        self.assertEqual(qa_clean["entry_frames"], [2])
+        self.assertEqual(qa_clean["exit_frames"], [5])
+        self.assertEqual(qa_clean["low_iou_frames"], [])
+        self.assertEqual(qa_clean["iou_prev_min"], 0.95)
+
+        # Mid-span jump (active->active with iou=0.05) -> status WARN with explicit warning string
+        jump_masks = {
+            **entry_exit_masks,
+            "frames": [
+                entry_exit_masks["frames"][0],
+                entry_exit_masks["frames"][1],
+                entry_exit_masks["frames"][2],
+                {"frame_index_0based": 3, "pts_ms": 120.0, "active": True, "area_px": 1600, "iou_prev": 0.05, "vertex_count": 4, "bbox": [90, 20, 130, 60], "drawing": "m 90 20 l 130 20 130 60 90 60"},
+                {"frame_index_0based": 4, "pts_ms": 160.0, "active": True, "area_px": 1600, "iou_prev": 0.98, "vertex_count": 4, "bbox": [90, 20, 130, 60], "drawing": "m 90 20 l 130 20 130 60 90 60"},
+            ],
+        }
+        qa_jump = object_clip.run_qa(jump_masks, self.root / "qa_jump", force=True)
+        self.assertEqual(qa_jump["status"], "WARN")
+        self.assertEqual(qa_jump["low_iou_frames"], [3])
+        self.assertTrue(any("low_mid_span_iou" in w and "3" in w for w in qa_jump["warnings"]))
+
+    def test_segment_fill_holes_preserves_concave_outer_corner(self):
+        import cv2
+        import numpy as np
+
+        frames_dir = _make_synthetic_frames(self.root / "frames_holes", count=1, size=(120, 100), fps=25.0)
+        mdir = self.root / "hole_masks"
+        mdir.mkdir()
+        # U-shaped mask (concave notch open at top) WITH a closed interior hole at bottom
+        m = np.zeros((100, 120), dtype=np.uint8)
+        m[20:80, 20:100] = 255  # outer block
+        m[15:45, 48:72] = 0     # concave notch open to top border (must stay 0!)
+        m[58:70, 50:70] = 0     # interior closed hole (must be filled to 255!)
+        cv2.imwrite(str(mdir / "mask_000000.png"), m)
+
+        res_raw = object_clip.run_segment(
+            frames_dir=frames_dir, backend="masks", masks_dir=mdir,
+            fill_holes=False, min_area=16.0, fps=25.0,
+        )
+        res_filled = object_clip.run_segment(
+            frames_dir=frames_dir, backend="masks", masks_dir=mdir,
+            fill_holes=True, min_area=16.0, fps=25.0,
+        )
+        self.assertEqual(res_raw["frames"][0]["hole_count"], 1)
+        self.assertEqual(res_filled["frames"][0]["hole_count"], 0)
+        self.assertTrue(res_filled["params"]["fill_holes"])
+        # Direct pixel check: concave notch stays 0, interior hole becomes 255
+        filled_arr = object_clip._fill_mask_holes(m)
+        self.assertEqual(int(filled_arr[30, 60]), 0)    # concave notch preserved
+        self.assertEqual(int(filled_arr[64, 60]), 255)  # interior hole filled
+
+    def test_apply_preserve_role_keeps_source_role_suffixes(self):
+        ass_roles = SAMPLE_STATIC_ASS.replace(
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board,0,0,0,,{\\pos(960,540)}HELLO WORLD\n",
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board.header,0,0,0,,{\\pos(960,480)}HEADER\n"
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board.body,0,0,0,,{\\pos(960,560)}BODY\n",
+        )
+        ass_p = self.root / "roles.ass"
+        ass_p.write_text(ass_roles, encoding="utf-8")
+        masks = {
+            "schema": "ass-studio.object-clip-masks.v1",
+            "play_res": [1920, 1080],
+            "p_scale": 1,
+            "fps": 25.0,
+            "frames": [
+                {"frame_index_0based": 0, "pts_ms": 0.0, "drawing": "m 100 100 l 200 100 200 200 100 200"},
+            ],
+        }
+        out_p = self.root / "roles_out.ass"
+        rep = object_clip.apply_object_clip(
+            ass_p, masks, out_p, mode="iclip", slug="hand", preserve_role=True, force=True
+        )
+        self.assertTrue(rep["preserve_role"])
+        doc = ass_tools.Document.read(out_p)
+        dlg_actors = {ev.data()["Name"] for ev in doc.events.values() if ev.kind == "Dialogue"}
+        cmt_actors = {ev.data()["Name"] for ev in doc.events.values() if ev.kind == "Comment"}
+        self.assertEqual(dlg_actors, {"CLIP:hand.header", "CLIP:hand.body"})
+        self.assertEqual(cmt_actors, {"SRC:hand.header", "SRC:hand.body"})
 
     def test_apply_static_split_preserves_bom_headers_backup_and_fold(self):
         ass_p = self.root / "static.ass"

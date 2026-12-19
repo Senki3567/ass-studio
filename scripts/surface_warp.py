@@ -687,6 +687,8 @@ def _track_grid_local(
     vis_all = np.zeros((n_frames, n_pts), dtype=np.float32)
     pts_all[ref_idx] = np.asarray(src_points, dtype=np.float32)
     vis_all[ref_idx] = 1.0
+    last_good_pts = pts_all[ref_idx].copy()
+    last_good_frame = np.full((n_pts,), ref_idx, dtype=np.int32)
 
     lk_params = dict(
         winSize=(21, 21),
@@ -740,14 +742,17 @@ def _track_grid_local(
         ok = (st1.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb_err <= float(fb_thresh)) & v_prev
 
         if backend == "auto" and dis is not None:
-            # Re-check lost/unreliable points with dense DIS optical flow (handles flat anime skin/cloth)
-            need_dis = (~ok) & v_prev
+            # Re-check lost/unreliable points AND previously killed points with dense DIS optical flow.
+            # This handles flat anime skin/cloth and temporary fb_err spikes / occlusions without O(N^2) flow calcs.
+            need_dis = ~ok
             if bool(np.any(need_dis)):
                 dis_used = True
                 f_fwd = dis.calc(prev_g, cur_g, None)
                 f_bwd = dis.calc(cur_g, prev_g, None)
-                disp_f = _sample_flow(f_fwd, p_prev)
-                p_dis = p_prev + disp_f
+                # Use p_prev for points valid in i_from, and drifted/last-good seed for previously lost points.
+                p_seed = np.where(v_prev[:, None], p_prev, last_good_pts)
+                disp_f = _sample_flow(f_fwd, p_seed)
+                p_dis = p_seed + disp_f
                 disp_b = _sample_flow(f_bwd, p_dis)
                 fb_dis = np.linalg.norm(disp_f + disp_b, axis=1)
                 in_bounds = (
@@ -760,11 +765,29 @@ def _track_grid_local(
                     ok[ok_dis] = True
                     dis_recovered += int(ok_dis.sum())
 
+        if bool(np.any(ok)):
+            last_good_pts[ok] = p_cur[ok]
+            last_good_frame[ok] = i_to
+        # Advect still-lost points with median surviving displacement so seeds stay on the moving surface
+        # instead of diverging to corrupted PyrLK coordinates during temporary occlusions.
+        lost = ~ok
+        if backend == "auto" and bool(np.any(lost)) and bool(np.any(ok & v_prev)):
+            med_disp = np.median(p_cur[ok & v_prev] - p_prev[ok & v_prev], axis=0)
+            p_adv = np.clip(
+                np.where(v_prev[lost, None], p_prev[lost], last_good_pts[lost]) + med_disp,
+                [0.0, 0.0],
+                [float(w_img - 1), float(h_img - 1)],
+            )
+            p_cur[lost] = p_adv
+            last_good_pts[lost] = p_adv
+
         pts_all[i_to] = p_cur
         vis_all[i_to] = ok.astype(np.float32)
 
     for i in range(ref_idx + 1, n_frames):
         _step(i - 1, i)
+    last_good_pts = pts_all[ref_idx].copy()
+    last_good_frame.fill(ref_idx)
     for i in range(ref_idx - 1, -1, -1):
         _step(i + 1, i)
 
@@ -788,6 +811,7 @@ def run_mesh_track(
     fb_thresh: float = 1.5,
     smooth_window: int = 3,
     cadence: int = 1,
+    frame_range: tuple[int, int] | None = None,
     fps: float = 24000.0 / 1001.0,
     force: bool = False,
 ) -> dict[str, Any]:
@@ -795,6 +819,15 @@ def run_mesh_track(
     roi_tuple = _parse_roi(roi)
     nx, ny = _parse_grid(grid)
     records = _load_frame_records(frames_dir, fps=fps)
+    range_out: list[int] | None = None
+    if frame_range is not None:
+        r_start, r_end = int(frame_range[0]), int(frame_range[1])
+        if r_end < r_start:
+            raise ValueError(f"Invalid --range {r_start} {r_end}: END must be >= START")
+        records = [r for r in records if r_start <= int(r["frame_index"]) <= r_end]
+        if not records:
+            raise ValueError(f"No frames matched inclusive range [{r_start}..{r_end}]")
+        range_out = [r_start, r_end]
     if not (0 <= ref_frame < len(records)):
         raise ValueError(f"ref_frame {ref_frame} out of bounds [0..{len(records) - 1}]")
     src_pts = _seed_grid_points(roi_tuple, nx, ny)
@@ -808,12 +841,22 @@ def run_mesh_track(
     quality = _analyze_mesh_quality(pts_all, vis_all, nx, ny)
 
     n_frames = len(records)
+    default_step = max(1, int(round(1000.0 / max(1e-6, fps))))
+    seq_end_ms = int(records[-1]["time_ms"]) + default_step
+    selected_indices = list(range(0, n_frames, cad))
     frames_out: list[dict[str, Any]] = []
-    for i, rec in enumerate(records):
-        end_ms = int(records[i + 1]["time_ms"]) if i + 1 < n_frames else int(rec["time_ms"] + round(1000.0 / fps))
+    for pos, i in enumerate(selected_indices):
+        rec = records[i]
+        t0 = int(rec["time_ms"])
+        if pos + 1 < len(selected_indices):
+            end_ms = int(records[selected_indices[pos + 1]]["time_ms"])
+        else:
+            end_ms = seq_end_ms
+        if end_ms <= t0:
+            end_ms = t0 + default_step
         frames_out.append({
             "frame_index": int(rec["frame_index"]),
-            "time_ms": int(rec["time_ms"]),
+            "time_ms": t0,
             "end_ms": end_ms,
             "dst_points": [[round(float(x), 3), round(float(y), 3)] for x, y in pts_all[i]],
             "visibility": [int(round(float(v))) for v in vis_all[i]],
@@ -831,6 +874,8 @@ def run_mesh_track(
         "quality": quality,
         "frames": frames_out,
     }
+    if range_out is not None:
+        mesh_doc["range"] = range_out
     if out_json:
         out_p = _preflight_write(out_json, [], force=force)
         out_p.write_text(json.dumps(mesh_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -953,12 +998,17 @@ def _project_curved_point(
 
 
 def _eval_bicubic_4x4(u01: float, v01: float, grid_4x4) -> tuple[float, float]:
+    """Evaluate a bicubic Bezier patch at (u01, v01) using row-major `grid_4x4[row=v][col=u]`.
+
+    Matches `mesh_track` (`reshape(ny, nx, 2)`), NumPy, and OpenCV image layout:
+    `grid_4x4[0][3]` is top-right (`u=1, v=0`) and `grid_4x4[3][0]` is bottom-left (`u=0, v=1`).
+    """
     np = _numpy()
     u = max(0.0, min(1.0, float(u01)))
     v = max(0.0, min(1.0, float(v01)))
     bu = np.array([(1 - u) ** 3, 3 * (1 - u) ** 2 * u, 3 * (1 - u) * u ** 2, u ** 3], dtype=float)
     bv = np.array([(1 - v) ** 3, 3 * (1 - v) ** 2 * v, 3 * (1 - v) * v ** 2, v ** 3], dtype=float)
-    pt = np.einsum("i,j,ijk->k", bu, bv, grid_4x4)
+    pt = np.einsum("i,j,ijk->k", bv, bu, grid_4x4)
     return float(pt[0]), float(pt[1])
 
 
@@ -1007,6 +1057,9 @@ def _resolve_frame_schedule(spec: dict[str, Any]) -> list[dict[str, Any]]:
 
     if not raw:
         raise ValueError("No frames resolved for surface sequence")
+    default_step = max(1, int(round(1000.0 / max(1e-6, float(spec.get("fps", 24000.0 / 1001.0))))))
+    raw_last_end = raw[-1].get("end_ms")
+    seq_end_ms = int(raw_last_end) if raw_last_end is not None else int(raw[-1]["time_ms"]) + default_step
     selected = list(raw[::cadence])
     out: list[dict[str, Any]] = []
     for idx, fr in enumerate(selected):
@@ -1014,9 +1067,10 @@ def _resolve_frame_schedule(spec: dict[str, Any]) -> list[dict[str, Any]]:
         if idx + 1 < len(selected):
             t1 = int(selected[idx + 1]["time_ms"])
         else:
-            t1 = int(fr.get("end_ms", t0 + 42 * cadence))
+            fr_end = int(fr["end_ms"]) if fr.get("end_ms") is not None else t0 + default_step * cadence
+            t1 = max(fr_end, seq_end_ms)
         if t1 <= t0:
-            t1 = t0 + 42
+            t1 = t0 + default_step
         item = dict(fr)
         item["time_ms"] = t0
         item["end_ms"] = t1
@@ -1585,7 +1639,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "command": "surface_warp.py mesh-track",
         "output_schema": "ass-studio.mesh-track.v1",
         "required_args": ["--frames-dir", "--roi"],
-        "optional_flags": ["--grid", "--ref-frame", "--backend", "--fb-thresh", "--smooth-window", "--cadence", "--fps", "--output", "--force", "--compact"],
+        "optional_flags": ["--grid", "--ref-frame", "--backend", "--fb-thresh", "--smooth-window", "--cadence", "--range", "--fps", "--output", "--force", "--compact"],
         "minimal_example": {
             "frames_dir": "frames/",
             "roi": "100,80,240,120",
@@ -1593,7 +1647,12 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "backend": "auto",
             "smooth_window": 3,
             "cadence": 2,
+            "range": [0, 30],
             "output": "mesh_track.json",
+        },
+        "notes": {
+            "range": "Inclusive START END frame_index range for multi-shot clips; ref_frame is 0-based within the filtered range.",
+            "cadence": "Tracks all consecutive frames internally for flow stability, then emits every Nth frame with end_ms stretched to next emitted frame or clip end.",
         },
     },
     "project": {
@@ -1602,6 +1661,28 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.surface-project.v1",
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
+        "spec_fields": {
+            "surface": "cylinder | sphere | bicubic_fbf",
+            "render_mode": "vector | per-char (bicubic_fbf requires vector)",
+            "drawing": "ASS drawing string (alternative to text+font)",
+            "text": "UTF-8 sign text (used with font)",
+            "font": "Path to .ttf/.otf/.ttc font",
+            "fontsize": "Font size in px (default 64.0)",
+            "grid_4x4": "Shape (4,4,2) in row-major [row=v_idx][col=u_idx]: [0][3]=top-right (u=1,v=0), [3][0]=bottom-left (u=0,v=1)",
+            "grid_keyframes": "List of {time_ms, grid_4x4} keyframes in row-major [row=v_idx][col=u_idx]",
+            "prefix_tags": "Extra ASS override tags appended to each emitted event (e.g. '\\\\blur0.6\\\\bord0')",
+            "lambert_shading": "Boolean; enables analytical OKLab shading on cylinder/sphere",
+            "base_color_rgb": "[R, G, B] 0..255 base fill color for OKLab shading (default [255, 255, 255])",
+            "ambient": "Ambient shading floor in [0, 1] (default 0.45)",
+            "light_dir": "[lx, ly, lz] light direction vector (or keyframe list; default [0, -0.25, -1])",
+            "max_curve_err": "Adaptive Bezier flatness tolerance in px (default 0.5; raise to 0.8-1.5 or split words for complex Vietnamese brush fonts)",
+            "max_depth": "Max recursive subdivision depth (default 5)",
+            "max_cmds_per_frame": "Hard per-frame command budget cap (default 600)",
+            "layer": "ASS Layer integer (default 0)",
+            "style": "ASS Style name (default 'Default')",
+            "actor": "Optional Actor override (default SURF:<slug>.fill or .char)",
+            "cadence": "Step size over frame schedule (last sampled frame holds to clip end_ms)",
+        },
         "minimal_example": {
             "surface": "cylinder",
             "render_mode": "vector",
@@ -1609,6 +1690,14 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "center": [960, 540],
             "radius": 200,
             "yaw_deg": [{"time_ms": 0, "value": -20}, {"time_ms": 500, "value": 20}],
+            "base_color_rgb": [255, 255, 255],
+            "ambient": 0.45,
+            "light_dir": [0.0, -0.25, -1.0],
+            "prefix_tags": "\\blur0.5",
+            "max_curve_err": 0.5,
+            "max_cmds_per_frame": 600,
+            "layer": 0,
+            "style": "Default",
             "start_ms": 0,
             "end_ms": 500,
             "fps": 23.976,
@@ -1621,6 +1710,20 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.surface-adhere.v1",
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
+        "spec_fields": {
+            "mode": "tps | per-char",
+            "mesh_track_json": "Path to ass-studio.mesh-track.v1 JSON",
+            "fit_mode": "fit | center | stretch | none (default fit)",
+            "grid_keyframes": "N/A (use mesh_track_json or src_points+frames)",
+            "prefix_tags": "Extra ASS override tags appended to each event",
+            "base_color_rgb": "[R, G, B] 0..255 (forwarded to optional fold_shading)",
+            "ambient": "Ambient floor in [0, 1] (optional fold_shading)",
+            "light_dir": "[lx, ly, lz] light direction (optional fold_shading)",
+            "max_curve_err": "Adaptive Bezier flatness tolerance in px",
+            "max_cmds_per_frame": "Per-frame command budget cap",
+            "layer": "ASS Layer integer (default 0)",
+            "style": "ASS Style name (default 'Default')",
+        },
         "minimal_example": {
             "mode": "tps",
             "text": "ÁO",
@@ -1629,6 +1732,8 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "mesh_track_json": "mesh_track.json",
             "fit_mode": "fit",
             "cadence": 2,
+            "layer": 0,
+            "style": "Default",
         },
     },
     "shade-fbf": {
@@ -1637,6 +1742,21 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.fold-shading-fbf.v1",
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
+        "spec_fields": {
+            "frames_manifest": "Path to frames.json manifest",
+            "mesh_track_json": "Optional mesh_track.json for per-frame ROI",
+            "roi": "[x, y, w, h] target region",
+            "mode": "strip | shadow-layer",
+            "axis": "x | y",
+            "bands": "Number of luminance strips (default 8)",
+            "base_color_rgb": "[R, G, B] 0..255 base color modulated in OKLab",
+            "ambient": "Ambient floor in [0, 1]",
+            "light_dir": "[lx, ly, lz] light direction",
+            "prefix_tags": "Extra ASS override tags",
+            "layer": "ASS Layer integer (default 0)",
+            "style": "ASS Style name (default 'Default')",
+            "cadence": "Step size over frame schedule (last frame holds to clip end_ms)",
+        },
         "minimal_example": {
             "frames_manifest": "frames/frames.json",
             "roi": [100, 80, 240, 80],
@@ -1645,6 +1765,8 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "bands": 8,
             "base_color_rgb": [240, 240, 240],
             "text": "SIGN",
+            "layer": 0,
+            "style": "Default",
         },
     },
 }
@@ -1663,6 +1785,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--fb-thresh", type=float, default=1.5)
     p_mt.add_argument("--smooth-window", type=int, default=3)
     p_mt.add_argument("--cadence", type=int, default=1)
+    p_mt.add_argument("--range", nargs=2, type=int, metavar=("START", "END"), default=None, help="Inclusive frame_index range START END for multi-shot clips (ref-frame is 0-based within range)")
     p_mt.add_argument("--fps", type=float, default=24000.0 / 1001.0)
     p_mt.add_argument("--output", help="Output mesh_track.json path")
     p_mt.add_argument("--force", action="store_true")
@@ -1710,6 +1833,7 @@ def main(argv: list[str] | None = None) -> int:
                 fb_thresh=args.fb_thresh,
                 smooth_window=args.smooth_window,
                 cadence=args.cadence,
+                frame_range=tuple(args.range) if args.range is not None else None,
                 fps=args.fps,
                 force=args.force,
             )
@@ -1761,7 +1885,14 @@ def main(argv: list[str] | None = None) -> int:
             out_rep = _preflight_write(args.output, protected, force=args.force)
             out_rep.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        agent_io.emit_json(res, compact=args.compact, report_path=args.output)
+        if cmd == "shade-fbf" and agent_io.is_compact(args.compact):
+            emit_payload = {k: v for k, v in res.items() if k != "lines"}
+            emit_payload["line_count"] = len(res.get("lines", []))
+            if args.output_ass:
+                emit_payload["output_ass"] = str(Path(args.output_ass).resolve())
+            agent_io.emit_json(emit_payload, compact=True, report_path=args.output)
+        else:
+            agent_io.emit_json(res, compact=args.compact, report_path=args.output)
         return 0
     except (ValueError, KeyError, OSError, RuntimeError, json.JSONDecodeError) as exc:
         return agent_io.emit_error(

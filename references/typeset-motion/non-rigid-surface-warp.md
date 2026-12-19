@@ -13,7 +13,7 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 | Phẳng, 4 góc nghiêng phối cảnh (bảng, màn hình, tường) | `planar_3d` | `motion_track.py --model homography` + `motion_studio.py quad-to-ass3d` | Nhẹ nhất; giữ font vector native (`\frx`/`\fry`/`\fax`) |
 | Trụ / ống / chai / lon / cánh tay / băng rôn cuộn, xoay góc FBF | `cylindrical_3d` | `surface_warp.py project` (`"surface": "cylinder"`) | Chiếu 3D chuẩn `d=312.5` (khớp `libass`), tự cull mặt khuất, hỗ trợ `vector` hoặc `per-char` |
 | Cầu / elip / bóng / mũ / má bầu / bóng bay, quay yaw/pitch/roll/nén giãn FBF | `spherical_3d` | `surface_warp.py project` (`"surface": "sphere"`) | Bảo toàn độ cong 2 trục, hỗ trợ `radius_x/y/z`, fade biên limb & shading Lambertian OKLab |
-| Biến dạng 4×4 Bézier có keyframe tay (banner uốn, nhãn cong đổi dáng) | `bicubic_fbf` | `surface_warp.py project` (`"surface": "bicubic_fbf"`) | Nội suy lưới 4×4 theo thời gian + tự chẻ đoạn Bézier thích ứng |
+| Biến dạng 4×4 Bézier có keyframe tay (banner uốn, nhãn cong đổi dáng) | `bicubic_fbf` | `surface_warp.py project` (`"surface": "bicubic_fbf"`) | Nội suy lưới 4×4 **row-major `[row=v_idx][col=u_idx]`** (`[0][3]` = góc trên phải `u=1,v=0`, `[3][0]` = góc dưới trái `u=0,v=1`) + tự chẻ đoạn Bézier thích ứng |
 | Da / vai / áo ít nhăn, không có nếp gấp sắc cắt ngang nét chữ | `mild_nonrigid` | `surface_warp.py mesh-track` → `surface_warp.py adhere` (`"mode": "per-char"`) | Jacobian cục bộ từng grapheme + advance thật từ `fontTools`; nhẹ hơn 5–10× `\p1` |
 | Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "tps"`) | Thin-Plate Spline + tự căn glyph vào ROI + tự chẻ `l` thành `b` qua nếp gấp |
 
@@ -37,9 +37,11 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
     python3 scripts/surface_warp.py mesh-track \
       --frames-dir frames/ --roi 100,80,240,120 \
       --grid 6x6 --backend auto --smooth-window 3 --cadence 2 \
-      --output mesh_track.json --compact
+      --range 0 40 --output mesh_track.json --compact
     ```
-  - `--backend auto` dùng PyrLK forward-backward và tự cứu điểm mất dấu trên vùng da/vải phẳng anime bằng **dense DIS optical flow**.
+  - `--range START END` lọc theo `frame_index` gộp cả 2 đầu (hữu ích cho clip nhiều shot); `--ref-frame` tính 0-based trong đoạn đã lọc.
+  - `--cadence N` vẫn track từng frame liên tiếp bên trong để tránh đứt flow, sau đó xuất mỗi frame thứ `N` với `end_ms` kéo dài tới frame kế tiếp (frame cuối giữ tới hết clip).
+  - `--backend auto` dùng PyrLK forward-backward và tự cứu điểm mất dấu (kể cả điểm đã rớt do gai `fb_err` / che khuất tạm thời ở frame trước) bằng **dense DIS optical flow**.
   - Kiểm tra trường `quality` trong output:
     - `min_visible_ratio < 0.65` hoặc `jacobian_inversions_total > 0` → `recommended_backend: "cotracker3_colab"`. Chuyển sang Colab GPU (`colab_bridge.py run mesh-track` / `mesh_track_roto_worker.py`) để lấy lưới bền hơn khi che khuất mạnh.
 
@@ -59,7 +61,9 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
     --template-ass master.ass --output-ass candidate.ass \
     --fold-title "Tên sign trụ" --output report_project.json --compact
   ```
-  - `render_mode: "vector"` (mặc định): xuất `\p1` đã chia đoạn Bézier thích ứng theo `--max-curve-err` (mặc định `0.5 px`) và chặn cứng `max_cmds_per_frame <= 600`.
+  - `render_mode: "vector"` (mặc định): xuất `\p1` đã chia đoạn Bézier thích ứng theo `max_curve_err` (mặc định `0.5 px`) và chặn cứng `max_cmds_per_frame <= 600`.
+  - Với `surface: "bicubic_fbf"`, `grid_4x4` và `grid_keyframes[].grid_4x4` **bắt buộc dùng bố cục row-major `[row=v_idx][col=u_idx]`** (khớp `mesh_track` `reshape(ny, nx, 2)`, NumPy và OpenCV): `grid[0][0]` = trên-trái (`u=0, v=0`), `grid[0][3]` = trên-phải (`u=1, v=0`), `grid[3][0]` = dưới-trái (`u=0, v=1`), `grid[3][3]` = dưới-phải (`u=1, v=1`).
+  - Với `cadence > 1`, frame được lấy mẫu cuối cùng tự kéo `end_ms` tới hết độ dài chuỗi/clip thay vì nháy 1 frame (42 ms).
   - `render_mode: "per-char"`: giữ font native, tính Jacobian cục bộ từng grapheme (advance thật qua `fontTools`), tự fade `\alpha` khi tiến sát viền limb và cull khi `nz_cam > cull_nz_threshold`.
 - **Bề mặt phi tuyến (`tps` / `per-char`)**:
   ```bash
@@ -82,6 +86,7 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   ```
   - `--mode strip`: chia `N` dải dọc/ngang, tự `cv2.inpaint` nếu cấp `text_mask_png`, biến điệu L trong OKLab, gộp dải liền kề gần màu.
   - `--mode shadow-layer`: tách contour vùng bóng tối từng frame, giao với `warped_drawings_by_time` (`shape_ops.py boolean`) rồi phủ `\alpha` + `\blur`.
+  - Khi chạy kèm `--compact`, `shade-fbf` bỏ mảng `lines` thô trên stdout (chỉ trả `line_count` và `output_ass`; báo cáo JSON ghi qua `--output` vẫn giữ đủ).
 
 ### S5 — Xuất ASS an toàn & Tổ chức Actor/Fold
 - Luôn xuất ra file **candidate** (`--output-ass`), **không** ghi đè file gốc. Khi có `--template-ass`, tool giữ nguyên BOM, newline, `[Script Info]` (`LayoutResX/Y`, `ScaledBorderAndShadow`), `[V4+ Styles]`, `[Fonts]`, và extradata không phải fold.
@@ -90,7 +95,10 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   - Fold group: `03_SURFACE` (nếu có `ass_organize.py` sẽ ghi Aegisub `_aegi_folddata` chuẩn; nếu chạy độc lập sẽ fallback comment-only an toàn).
 
 ### S6 — Kiểm chứng hiệu năng & Visual QA
-1. Kiểm tra ngân sách lệnh `libass` (mục tiêu `max_cmd_count <= 600`; dấu tiếng Việt nhiều + `max_curve_err < 0.25 px` rất dễ nổ > 1.000 lệnh/frame gây lag seek):
+1. Kiểm tra ngân sách lệnh `libass` (mục tiêu `max_cmd_count <= 600`; với **font brush tiếng Việt** nhiều nét gồ ghề/dấu tổ hợp, 1 chuỗi dài dễ chạm trần 600–1.000+ lệnh/frame gây lag seek hoặc bị cắt bớt):
+   - **Tách theo từ/cụm ngắn**: render riêng từng từ hoặc từng dòng (mỗi event 1 `slug` con hoặc layer tách biệt) để mỗi polygon nằm gọn dưới `600 cmds/frame`.
+   - **Nâng `max_curve_err`**: tăng từ `0.5` lên `0.8–1.5 px` (đặc biệt với nét chữ có `\blur` nhẹ) trước khi nâng `max_cmds_per_frame`.
+   - **Ưu tiên `per-char`** khi độ cong không cắt ngang thân glyph.
    ```bash
    python3 scripts/libass_render.py candidate.ass --summary-stats
    python3 scripts/ass_optimize.py candidate.ass --output candidate_opt.ass --compact

@@ -99,7 +99,7 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
                 "--color-space", "--color-tol", "--clean-plate", "--ref-frame",
                 "--diff-thresh", "--model", "--threshold", "--input-size",
                 "--masks-manifest", "--masks-dir", "--invert-mask",
-                "--morph-open", "--morph-close", "--dilate-px", "--erode-px",
+                "--morph-open", "--morph-close", "--fill-holes", "--dilate-px", "--erode-px",
                 "--temporal-window", "--cut-iou", "--track-cc", "--min-area",
                 "--epsilon", "--max-vertices", "--p-scale", "--vector-backend",
                 "--play-res", "--ass", "--fps", "--save-masks-dir",
@@ -111,7 +111,7 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
             "required_args": ["--ass", "--masks", "--output"],
             "optional_flags": [
                 "--mode", "--apply-mode", "--lines", "--actor-filter", "--style-filter",
-                "--actor", "--backup-actor", "--slug", "--keep-source",
+                "--actor", "--backup-actor", "--slug", "--preserve-role", "--keep-source",
                 "--on-existing-clip", "--p-scale", "--fps", "--pts-tol-ms",
                 "--no-coalesce", "--allow-time-tags", "--fold", "--fold-title",
                 "--fold-expanded", "--report", "--force", "--compact", "--schema",
@@ -162,6 +162,28 @@ def _sanitize_slug(raw: str | None, default: str = "object") -> str:
         return default
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", s).strip("_-")
     return cleaned or default
+
+
+def _extract_actor_role(actor_name: str) -> str | None:
+    """Extract role suffix from Actor labels like `SIGN:board.header` -> `header`."""
+    s = str(actor_name or "").strip()
+    if not s or "." not in s:
+        return None
+    rest = s.split(":", 1)[1] if ":" in s else s
+    if "." not in rest:
+        return None
+    role = rest.split(".", 1)[1].strip()
+    return _sanitize_slug(role, "") or None
+
+
+def _detect_is_fbf(durations_ms: Sequence[float], fps: float) -> bool:
+    """Return True if events look like FBF cues (median duration <= 1.6 frame intervals)."""
+    if len(durations_ms) <= 1:
+        return False
+    frame_ms = 1000.0 / max(1e-6, float(fps))
+    durs = sorted(max(0.0, float(d)) for d in durations_ms)
+    median_dur = durs[len(durs) // 2]
+    return median_dur <= (1.6 * frame_ms)
 
 
 def _parse_actor_label(category: str, slug: str, role: str | None = None) -> str:
@@ -465,6 +487,22 @@ def _morph_mask(mask, *, open_k: int = 0, close_k: int = 0, dilate_px: int = 0, 
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1))
         out = cv2.dilate(out, k, iterations=1)
     return out
+
+
+def _fill_mask_holes(mask):
+    """Fill interior holes via 1px-padded flood-fill while preserving concave outer corners."""
+    cv2, np = _cv2_np()
+    bin_m = (mask > 127).astype(np.uint8) * 255
+    if int(bin_m.sum()) == 0:
+        return bin_m
+    h, w = bin_m.shape[:2]
+    padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
+    padded[1:h + 1, 1:w + 1] = bin_m
+    ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
+    flooded = padded.copy()
+    cv2.floodFill(flooded, ff_mask, (0, 0), 255)
+    holes = cv2.bitwise_not(flooded[1:h + 1, 1:w + 1])
+    return cv2.bitwise_or(bin_m, holes)
 
 
 def _filter_connected_components(
@@ -887,6 +925,7 @@ def cmd_probe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         matched = []
         time_tag_lines = 0
         existing_clip_lines = 0
+        matched_durations: list[float] = []
         for ln, ev in sorted(doc.events.items()):
             if ev.kind != "Dialogue":
                 continue
@@ -904,23 +943,29 @@ def cmd_probe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 time_tag_lines += 1
             if clips:
                 existing_clip_lines += 1
+            start_s = row.get("Start", "").strip()
+            end_s = row.get("End", "").strip()
+            matched_durations.append(max(0.0, float(timestamp_ms(end_s) - timestamp_ms(start_s))))
             matched.append({
                 "line": ln,
-                "start": row.get("Start", "").strip(),
-                "end": row.get("End", "").strip(),
+                "start": start_s,
+                "end": end_s,
                 "style": row.get("Style", "").strip(),
                 "actor": row.get("Name", "").strip(),
                 "has_time_tags": has_t,
                 "existing_clips": [c["kind"] for c in clips],
             })
+        durs_sorted = sorted(matched_durations)
+        median_dur_ms = round(durs_sorted[len(durs_sorted) // 2], 2) if durs_sorted else None
         rep["ass"] = {
             "path": str(Path(args.ass).resolve()),
             "sha256": doc.sha256,
             "play_res": [prx, pry],
             "matched_dialogue_count": len(matched),
+            "median_duration_ms": median_dur_ms,
             "time_tag_hazard_count": time_tag_lines,
             "existing_clip_count": existing_clip_lines,
-            "is_likely_fbf": len(matched) >= 3,
+            "is_likely_fbf": _detect_is_fbf(matched_durations, args.fps),
             "events": matched[:24],
         }
     return rep, 0
@@ -948,6 +993,7 @@ def run_segment(
     invert_mask: bool = False,
     morph_open: int = 0,
     morph_close: int = 0,
+    fill_holes: bool = False,
     dilate_px: int = 0,
     erode_px: int = 0,
     temporal_window: int = 1,
@@ -1034,6 +1080,8 @@ def run_segment(
     for m in raw_masks:
         cur = (255 - m) if invert_mask else m.copy()
         cur = _morph_mask(cur, open_k=morph_open, close_k=morph_close, dilate_px=dilate_px, erode_px=erode_px)
+        if fill_holes:
+            cur = _fill_mask_holes(cur)
         if sign_roi is not None:
             sx, sy, sw, sh = _clamp_roi(sign_roi, cur.shape[1], cur.shape[0])
             s_mask = np.zeros_like(cur)
@@ -1129,6 +1177,7 @@ def run_segment(
             "invert_mask": bool(invert_mask),
             "morph_open": int(morph_open),
             "morph_close": int(morph_close),
+            "fill_holes": bool(fill_holes),
             "dilate_px": int(dilate_px),
             "erode_px": int(erode_px),
             "temporal_window": int(temporal_window),
@@ -1289,6 +1338,7 @@ def apply_object_clip(
     slug: str | None = None,
     actor: str | None = None,
     backup_actor: str | None = None,
+    preserve_role: bool = False,
     keep_source: bool = True,
     on_existing_clip: str = "error",
     p_scale: int | None = None,
@@ -1344,6 +1394,14 @@ def apply_object_clip(
     if "," in eff_actor or "\n" in eff_actor:
         raise ValueError(f"Actor label must not contain commas/newlines: {eff_actor!r}")
 
+    def _resolve_event_actors(src_actor_name: str) -> tuple[str, str]:
+        if not preserve_role:
+            return eff_actor, eff_backup_actor
+        role = _extract_actor_role(src_actor_name)
+        ev_actor = actor if actor is not None else _parse_actor_label("CLIP", eff_slug, role or "mask")
+        ev_backup = backup_actor if backup_actor is not None else _parse_actor_label("SRC", eff_slug, role)
+        return ev_actor, ev_backup
+
     target_events = []
     for ln, ev in sorted(doc.events.items()):
         if ev.kind != "Dialogue":
@@ -1371,15 +1429,11 @@ def apply_object_clip(
     elif apply_mode == "split":
         is_existing_fbf = False
     else:
-        if len(target_events) <= 1:
-            is_existing_fbf = False
-        else:
-            durs = sorted(
-                max(0.0, float(timestamp_ms(e.data()["End"]) - timestamp_ms(e.data()["Start"])))
-                for e in target_events
-            )
-            median_dur = durs[len(durs) // 2]
-            is_existing_fbf = median_dur <= (1.6 * frame_ms)
+        target_durations = [
+            max(0.0, float(timestamp_ms(e.data()["End"]) - timestamp_ms(e.data()["Start"])))
+            for e in target_events
+        ]
+        is_existing_fbf = _detect_is_fbf(target_durations, eff_fps)
     out_lines = list(doc.lines)
     removed_line_nos: set[int] = set()
     generated_lines: list[str] = []
@@ -1441,8 +1495,9 @@ def apply_object_clip(
             new_text, changed = _apply_to_text(row["Text"], drawing)
             if changed:
                 row["Text"] = new_text
-                if actor is not None:
-                    row["Name"] = eff_actor
+                if actor is not None or preserve_role:
+                    ev_actor, _ = _resolve_event_actors(row.get("Name", ""))
+                    row["Name"] = ev_actor
                 out_lines[ev.line - 1] = _format_event_line(ev.prefix, ev.fields, row, ev.newline or newline)
                 modified_existing_count += 1
         if fold:
@@ -1503,9 +1558,10 @@ def apply_object_clip(
             else:
                 spans = raw_spans
 
+            ev_actor, ev_backup = _resolve_event_actors(row.get("Name", ""))
             if keep_source:
                 bk_row = dict(row)
-                bk_row["Name"] = eff_backup_actor
+                bk_row["Name"] = ev_backup
                 bk_prefix = ev.prefix.replace("Dialogue:", "Comment:", 1)
                 generated_lines.append(_format_event_line(bk_prefix, ev.fields, bk_row, ev.newline or newline))
                 kept_backup_count += 1
@@ -1521,7 +1577,7 @@ def apply_object_clip(
                 new_row = dict(row)
                 new_row["Start"] = s_str
                 new_row["End"] = e_str
-                new_row["Name"] = eff_actor
+                new_row["Name"] = ev_actor
                 new_text, _ = _apply_to_text(orig_text, sp["drawing"])
                 new_row["Text"] = new_text
                 generated_lines.append(_format_event_line(ev.prefix, ev.fields, new_row, ev.newline or newline))
@@ -1556,6 +1612,7 @@ def apply_object_clip(
         "mode": mode,
         "actor": eff_actor,
         "backup_actor": eff_backup_actor if keep_source else None,
+        "preserve_role": bool(preserve_role),
         "is_existing_fbf": is_existing_fbf,
         "split_source_count": split_source_count,
         "modified_existing_count": modified_existing_count,
@@ -1629,7 +1686,22 @@ def run_qa(
 
     active_flags = [bool(f.get("active")) for f in frames]
     verts = [int(f.get("vertex_count", 0)) for f in frames if f.get("active")]
-    ious = [float(f["iou_prev"]) for f in frames if f.get("iou_prev") is not None and f.get("active")]
+    # Distinguish normal object entry/exit transitions from active->active mid-span tracking jumps.
+    entry_frames: list[int] = []
+    exit_frames: list[int] = []
+    mid_ious: list[float] = []
+    low_iou_frames: list[int] = []
+    for i, f in enumerate(frames):
+        fi = int(f["frame_index_0based"])
+        if i > 0 and not active_flags[i - 1] and active_flags[i]:
+            entry_frames.append(fi)
+        if i > 0 and active_flags[i - 1] and not active_flags[i]:
+            exit_frames.append(fi)
+        if f.get("iou_prev") is not None and active_flags[i] and i > 0 and active_flags[i - 1]:
+            val = float(f["iou_prev"])
+            mid_ious.append(val)
+            if val < 0.3:
+                low_iou_frames.append(fi)
 
     # Detect 1-frame empty spikes (active -> empty -> active).
     empty_spikes = []
@@ -1645,7 +1717,7 @@ def run_qa(
             oob_frames.append(int(f["frame_index_0based"]))
 
     verts_sorted = sorted(verts)
-    ious_sorted = sorted(ious)
+    ious_sorted = sorted(mid_ious)
     p95_verts = verts_sorted[int(0.95 * (len(verts_sorted) - 1))] if verts_sorted else 0
     p05_iou = ious_sorted[int(0.05 * (len(ious_sorted) - 1))] if ious_sorted else None
 
@@ -1715,18 +1787,30 @@ def run_qa(
         cv2.imwrite(str(sheet_p), canvas)
         sheet_path = str(sheet_p)
 
+    warnings: list[str] = []
+    if empty_spikes:
+        warnings.append(f"empty_spike_frames: {empty_spikes} (1-frame dropout between active frames)")
+    if oob_frames:
+        warnings.append(f"oob_frames: {oob_frames} (mask bbox outside PlayRes {prx}x{pry})")
+    if low_iou_frames:
+        warnings.append(f"low_mid_span_iou: min={ious_sorted[0]:.4f} < 0.30 at frames {low_iou_frames}")
+
     report = {
         "schema": "ass-studio.object-clip-qa.v1",
         "frame_count": len(frames),
         "active_frame_count": sum(active_flags),
         "empty_frame_count": len(frames) - sum(active_flags),
+        "entry_frames": entry_frames,
+        "exit_frames": exit_frames,
         "empty_spike_frames": empty_spikes,
+        "low_iou_frames": low_iou_frames,
         "oob_frames": oob_frames,
         "iou_prev_min": round(ious_sorted[0], 4) if ious_sorted else None,
         "iou_prev_p05": round(p05_iou, 4) if p05_iou is not None else None,
         "vertex_count_p95": int(p95_verts),
         "vertex_count_max": max(verts_sorted) if verts_sorted else 0,
-        "status": "WARN" if (empty_spikes or oob_frames or (ious_sorted and ious_sorted[0] < 0.3)) else "PASS",
+        "status": "WARN" if warnings else "PASS",
+        "warnings": warnings,
         "overlays": overlays,
         "contact_sheet": sheet_path,
     }
@@ -1772,6 +1856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_seg.add_argument("--invert-mask", action="store_true")
     p_seg.add_argument("--morph-open", type=int, default=0)
     p_seg.add_argument("--morph-close", type=int, default=0)
+    p_seg.add_argument("--fill-holes", action="store_true", help="Fill interior mask holes via flood-fill while preserving concave outer corners")
     p_seg.add_argument("--dilate-px", type=int, default=0)
     p_seg.add_argument("--erode-px", type=int, default=0)
     p_seg.add_argument("--temporal-window", type=int, default=1)
@@ -1803,6 +1888,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_app.add_argument("--slug", default="object", help="Canonical slug for CLIP:<slug>.mask / SRC:<slug>")
     p_app.add_argument("--actor", help="Explicit Actor override for emitted clipped events")
     p_app.add_argument("--backup-actor", help="Explicit Actor override for backup Comment line")
+    p_app.add_argument("--preserve-role", action="store_true", help="Preserve source Actor role suffix (e.g. SIGN:board.header -> CLIP:<slug>.header & SRC:<slug>.header)")
     p_app.add_argument("--keep-source", action="store_true", default=True)
     p_app.add_argument("--no-keep-source", dest="keep_source", action="store_false")
     p_app.add_argument("--on-existing-clip", choices=["error", "replace", "intersect", "difference"], default="error")
@@ -1881,6 +1967,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 invert_mask=args.invert_mask,
                 morph_open=args.morph_open,
                 morph_close=args.morph_close,
+                fill_holes=args.fill_holes,
                 dilate_px=args.dilate_px,
                 erode_px=args.erode_px,
                 temporal_window=args.temporal_window,
@@ -1931,6 +2018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 slug=args.slug,
                 actor=args.actor,
                 backup_actor=args.backup_actor,
+                preserve_role=args.preserve_role,
                 keep_source=args.keep_source,
                 on_existing_clip=args.on_existing_clip,
                 p_scale=args.p_scale,
