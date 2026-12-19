@@ -95,6 +95,14 @@ _PIPELINE_SCHEMAS: dict[str, dict[str, Any]] = {
         "optional_flags": ["--font-dir", "--styles", "--out-dir", "--fail-on-style-conflict", "--compact"],
         "minimal_example": "python3 scripts/studio_pipeline.py series-qc ep01.ass ep02.ass --out-dir series_qc/ --compact",
     },
+    "organize": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py organize",
+        "description": "Thin wrapper delegating to ass_organize.py for canonical Actor taxonomy and Aegisub _aegi_folddata grouping.",
+        "required_args": ["ass", "--output"],
+        "optional_flags": ["--nest-subgroups", "--fold-style", "--lang", "--preserve-dialogue-actor", "--no-preserve-dialogue-actor", "--protect-groups", "--encoding", "--lint", "--force", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py organize ep.ass --output ep.organized.ass --nest-subgroups --lint --compact",
+    },
 }
 
 
@@ -741,6 +749,39 @@ def run_series_qc(
     return summary, full_report
 
 
+def run_organize(
+    ass_path: str | Path,
+    output_path: str | Path,
+    *,
+    nest_subgroups: bool = False,
+    fold_style: str = "aegisub",
+    lang: str = "vi",
+    preserve_dialogue_actor: bool = True,
+    protect_groups: list[str] | None = None,
+    encoding: str | None = None,
+    run_lint: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Thin delegation wrapper to ass_organize.organize_document (+ optional lint_organization)."""
+    import ass_organize
+
+    res = ass_organize.organize_document(
+        ass_path,
+        output_path,
+        nest_subgroups=nest_subgroups,
+        fold_style=fold_style,
+        lang=lang,
+        preserve_dialogue_actor=preserve_dialogue_actor,
+        protect_groups=protect_groups or [],
+        encoding=encoding,
+        force=force,
+    )
+    if run_lint:
+        out_doc = ass_tools.Document.read(output_path, encoding=encoding)
+        res["lint"] = ass_organize.lint_organization(out_doc)
+    return res
+
+
 def _parse_size(val: str) -> tuple[int, int]:
     parts = val.lower().split("x")
     if len(parts) != 2:
@@ -799,6 +840,25 @@ def main(argv: list[str] | None = None) -> int:
     p_ser.add_argument("--fail-on-style-conflict", action="store_true", help="Exit 3 when conflicts or FAIL detected")
     agent_io.add_compact_arg(p_ser)
     agent_io.add_schema_arg(p_ser)
+
+    p_org = sub.add_parser("organize", help="Organize ASS events into canonical Actor labels and Aegisub folds")
+    p_org.add_argument("ass", nargs="?", help="Input .ass file")
+    p_org.add_argument("--output", help="Output candidate .ass file (must differ from input)")
+    p_org.add_argument("--nest-subgroups", action="store_true", help="Create nested sub-folds per sign/surface/clip/song")
+    p_org.add_argument("--fold-style", choices=("aegisub", "comment-only"), default="aegisub")
+    p_org.add_argument("--lang", choices=("vi", "en"), default="vi")
+    p_org.add_argument(
+        "--preserve-dialogue-actor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep existing bare speaker names on Dialogue events (default: true)",
+    )
+    p_org.add_argument("--protect-groups", nargs="*", default=[], help="Group keys to leave byte-for-byte untouched")
+    p_org.add_argument("--encoding", help="Explicit input/output encoding")
+    p_org.add_argument("--lint", action="store_true", help="Also run ass_organize.lint on the organized output")
+    p_org.add_argument("--force", action="store_true", help="Allow overwriting an existing output candidate")
+    agent_io.add_compact_arg(p_org)
+    agent_io.add_schema_arg(p_org)
 
     args = parser.parse_args(argv)
     try:
@@ -883,6 +943,34 @@ def main(argv: list[str] | None = None) -> int:
             agent_io.emit_json(payload, compact=args.compact)
             if args.fail_on_style_conflict and summary["verdict"] == "FAIL":
                 return 3
+            return 0
+
+        if args.command == "organize":
+            if not args.ass or not args.output:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    "organize requires <ass> and --output <candidate.ass>",
+                    field_path="$",
+                    hint="Provide input and output paths or run --schema.",
+                    schema_cmd="python3 scripts/studio_pipeline.py organize --schema",
+                )
+            res = run_organize(
+                args.ass,
+                args.output,
+                nest_subgroups=args.nest_subgroups,
+                fold_style=args.fold_style,
+                lang=args.lang,
+                preserve_dialogue_actor=args.preserve_dialogue_actor,
+                protect_groups=args.protect_groups,
+                encoding=args.encoding,
+                run_lint=args.lint,
+                force=args.force,
+            )
+            agent_io.emit_json(res, compact=args.compact)
+            if not res.get("payload_multiset_match"):
+                return 2
+            if args.lint and res.get("lint", {}).get("status") != "PASS":
+                return 2
             return 0
     except (ValueError, OSError, KeyError) as exc:
         return agent_io.emit_error("pipeline_error", str(exc))

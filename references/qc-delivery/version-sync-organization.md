@@ -34,7 +34,7 @@ Phân loại theo event role + nội dung + style/tags/effect, không chỉ name
 
 Stable partition theo nhóm yêu cầu, giữ thứ tự tương đối ban đầu trong từng nhóm. Không sort nội bộ theo Start/Layer nếu yêu cầu giữ nguyên thứ tự: event trùng Layer có thể đổi stacking, karaoke/source templates có dependency. Ghi original ordinal hoặc hash event để chứng minh; multiset payload bằng nhau chỉ chứng minh không mất dòng, chưa chứng minh thứ tự đúng.
 
-Nếu người dùng yêu cầu lyric/ED/OP ở ngay dưới thoại hoặc fold tương tự sign, đọc cách fold đang lưu và chèn đúng vị trí. Marker phải khớp event/comment/extradata của dự án, không sáng tạo label rồi gọi đó là fold. Render vùng stacking và đọc lại bằng editor/renderer target nếu ảnh hưởng.
+Nếu người dùng yêu cầu lyric/ED/OP ở ngay dưới thoại hoặc fold tương tự sign, đọc cách fold đang lưu và chèn đúng vị trí. Marker phải khớp event/comment/extradata của dự án, không sáng tạo label rồi gọi đó là fold. Render vùng stacking và đọc lại bằng editor/renderer target nếu ảnh hưởng. Chuẩn hóa Actor taxonomy và Aegisub `_aegi_folddata` xem [output-organization-folds.md](output-organization-folds.md).
 
 ## Dọn tag, note và file
 

@@ -71,7 +71,7 @@ Các công thức fansub truyền thống (DependencyControl) đã được chu�
 | Vector hóa mask mượt không bậc thang / Boolean giữ cong Bézier | `shape_ops.py mask-to-ass --backend vtracer` / `boolean --backend pathops` | `vtracer` mặc định `hierarchical=cutout` chống double-alpha blur; `skia-pathops` giữ đường `b` |
 | SVG đầy đủ (`<rect>`, `<circle>`, `<g transform>`, `stroke`) | `craft_bridge.py svg-to-ass --parser auto --normalize-svg` | Lazy-import `picosvg` + `svgelements`; hỗ trợ sẵn cung elip `A`/`a` cả ở fallback |
 | Chữ shape tĩnh lặp lại hàng trăm lần (particle/logo/grain) | `ass_tools.py ass2ttf` (`font_pack.py`) | Đóng gói `\p1` thành `.ttf` để ăn glyph bitmap cache `libass` khi vượt ngưỡng ~500 đỉnh/lặp nhiều frame |
-| Tự cắt vật thể che (character occlusion `\iclip`) | `occlusion_clip.py clip --model isnetis.onnx` | ONNX CPU tùy chọn (`SkyTNT/anime-segmentation`); luôn kiểm rìa frame đầu/cuối |
+| Tự cắt vật thể che (character occlusion `\iclip`) | `occlusion_clip.py clip --model isnetis.onnx` | ONNX CPU tùy chọn (`SkyTNT/anime-segmentation`); luôn kiểm rìa frame đầu/cuối; quy trình FBF đầy đủ (`probe`/`segment`/`apply`/`qa`) xem [fbf-object-clip.md](fbf-object-clip.md) |
 
 ## Chuyển động và ngân sách render
 
