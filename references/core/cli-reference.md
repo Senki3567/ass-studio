@@ -114,9 +114,9 @@ python3 scripts/motion_studio.py fold-shading /path/to/fold_spec.json --output-a
 
 # Uốn bề mặt cong/cầu/phi tuyến FBF (`surface_warp.py`)
 python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --cadence 2 --range 0 40 --output /path/to/mesh_track.json --compact
-python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 39 128 --roi 170,0,1520,1040 --mask-mode auto --extract-mode medial --trim-ends 0.06 --timing-mode midpoint --cols 24 --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --output /path/to/auto_ribbon.json --compact
-python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact
-python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact
+python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 39 128 --roi 170,0,1520,1040 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --output /path/to/auto_ribbon.json --compact
+python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact  # surface: cylinder|sphere|bicubic_fbf|dense_mesh|ribbon_fbf|depth_mesh (depth_json|depth_frames|depth_png, normal_cull_cos, shading)
+python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact  # mode: tps|mls_rigid|mls_similarity|delaunay|per-char (use_scipy)
 python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
 
 # 11 Primitive DepCtrl Craft thuần Python (đều gọi qua motion_studio.py)

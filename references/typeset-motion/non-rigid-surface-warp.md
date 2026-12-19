@@ -15,9 +15,10 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 | Cầu / elip / bóng / mũ / má bầu / bóng bay, quay yaw/pitch/roll/nén giãn FBF | `spherical_3d` | `surface_warp.py project` (`"surface": "sphere"`) | Bảo toàn độ cong 2 trục, hỗ trợ `radius_x/y/z`, fade biên limb & shading Lambertian OKLab |
 | Biến dạng 4×4 Bézier có keyframe tay (banner uốn, nhãn cong đổi dáng) | `bicubic_fbf` | `surface_warp.py project` (`"surface": "bicubic_fbf"`) | Nội suy lưới 4×4 **row-major `[row=v_idx][col=u_idx]`** (`[0][3]` = góc trên phải `u=1,v=0`, `[3][0]` = góc dưới trái `u=0,v=1`) + tự chẻ đoạn Bézier thích ứng |
 | Lưới dày tùy ý $N_v \times N_u$ (khăn/cờ có sóng S-wave cục bộ, nếp gập nhiều đỉnh) | `dense_mesh` | `surface_warp.py project` (`"surface": "dense_mesh"`) | Nội suy `catmull_rom` C1 $O(1)$ hoặc `bilinear` qua lưới row-major `[v][u]` bất kỳ ($N_u=16\text{–}32, N_v=2\text{–}5$); không bị giới hạn 4×4 |
-| Băng rôn / khăn / ruy-băng vẫy FBF (cần đều chiều cao & khoảng cách chữ) | `ribbon_fbf` | `surface_warp.py auto-ribbon` → `surface_warp.py project` (`"surface": "ribbon_fbf"`) | Tự tham số hóa **độ dài cung chính xác** (arc-length) + **khóa đều chiều cao** (`max_height_ratio`) + tự chia chunk thống nhất không gãy khớp giữa các từ |
+| Băng rôn / khăn / ruy-băng vẫy FBF (cần đều chiều cao & khoảng cách chữ) | `ribbon_fbf` | `surface_warp.py auto-ribbon` → `surface_warp.py project` (`"surface": "ribbon_fbf"`) | Trục giữa nội tại `medial` (chống cầu nối tia sáng `--bridge-open-px` + tự fallback `columns` nếu đột biến liên frame), tham số hóa **arc-length** + **khóa đều chiều cao** (`max_height_ratio`) + tự chia chunk không gãy khớp |
+| Khối 3D phức tạp / áo giáp / mặt người / địa hình từ Depth Anything V2 hoặc Normal Map | `depth_mesh` | `colab_bridge.py run depth-surface` (hoặc `depth_png`) → `surface_warp.py project` (`"surface": "depth_mesh"`) | Tiêu thụ `ass-studio.surface-depth.v1` (`toward_camera_pos_z`, `nz > 0` hướng camera) hoặc `depth_png` cục bộ; tự cull mặt khuất/nghiêng gắt (`normal_cull_cos`) & đổ bóng Lambertian OKLab theo `dot(normal, light_dir)` |
 | Da / vai / áo ít nhăn, không có nếp gấp sắc cắt ngang nét chữ | `mild_nonrigid` | `surface_warp.py mesh-track` → `surface_warp.py adhere` (`"mode": "per-char"` hoặc `"mls_rigid"`) | Jacobian cục bộ từng grapheme + advance thật từ `fontTools` (hoặc MLS rigid bảo toàn góc/tỷ lệ chữ không méo xiên); nhẹ hơn 5–10× `\p1` |
-| Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "tps"` hoặc `"mls_rigid"`) | Thin-Plate Spline / Schaefer 2006 Moving Least Squares Rigid/Similarity + tự căn glyph vào ROI + tự chẻ `l` thành `b` qua nếp gấp |
+| Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ (Mocha PowerMesh / Lockdown) | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "delaunay"`, `"tps"`, hoặc `"mls_rigid"`) | `delaunay` piecewise-affine từng tam giác (`scipy` hoặc Bowyer-Watson thuần NumPy, bỏ tam giác có đỉnh che khuất chống co kéo qua nếp gấp) / TPS / Schaefer 2006 MLS Rigid/Similarity |
 
 > **Ưu tiên tự động hóa để tiết kiệm token AI**: toàn bộ bước cơ khí (loại frame giữ nhịp `1s/2s/3s`, trích ribbon dày $N_u$ cột, chuẩn hóa chiều cao, paint-over bảo toàn nếp nhăn, xuất QA contact sheet toàn bộ unique frame) chạy bằng CLI tất định `surface_warp.py auto-ribbon`. AI chỉ quyết định phần sáng tạo/ngữ nghĩa (text, font, màu, chiến lược) và soi 1 tấm ảnh QA sheet gọn thay vì viết script ad-hoc hay mở lẻ từng frame.
 
@@ -40,13 +41,15 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   python3 scripts/surface_warp.py auto-ribbon \
     --frames-dir frames/ --frames-json frames/frames.json \
     --range 39 128 --roi 170,0,1520,1040 \
-    --mask-mode auto --extract-mode medial --trim-ends 0.06 --timing-mode midpoint --cols 24 \
+    --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 \
     --cloth-lum-min 205 --cloth-sat-max 12 \
     --height-mode regularized --max-height-ratio 1.20 \
     --paint-over --paint-over-ass patch.ass --slug towel_s2 \
     --qa-sheet auto_ribbon_qa.png --output auto_ribbon.json --force --compact
   ```
   - `--extract-mode medial` (mặc định): trích trục giữa nội tại (Zhang-Suen thinning + đường trắc địa 2-pass Dijkstra + cắt nhánh gập góc corner-Y/tay áo + tia pháp tuyến full-res) nên bám đúng khăn cong chữ U/nghiêng sâu mà không bắn ngang ra ngoài khoảng trống như cắt cột dọc; dùng `--extract-mode columns` khi cần fallback cho banner nằm ngang thẳng trục.
+  - `--bridge-open-px <px>` (mặc định `5`, tự tăng thích ứng cho vải dày; `0` để tắt): mở hình thái (morphological opening) + giữ CC giao với lõi erode trước khi skeleton hóa để cắt cầu nối sáng 1–8px nối vải với đốm trời sáng (`f102`); kèm bộ canh đột biến liên frame (`arc > 1.28×` trung vị lân cận hoặc `top_y/centroid` nhảy `> 100px`) tự thử opening mạnh hơn hoặc fallback về `columns` và ghi `outlier_fallback_frames`.
+  - `--qa-sheet`: đặt dải header chữ đen **PHÍA TRÊN** từng ô ảnh (không đè lên `y=0..38px`) để không che lỗi mép trên.
   - `--trim-ends <frac>` (mặc định `0.06`): gọt nhẹ hai đầu trục giữa để tránh chóp tay nhọn / góc gập mép vải.
   - `--timing-mode midpoint` (mặc định): chốt ranh giới chuyển frame tại trung điểm centisecond `round(0.5 * (pts[i-1] + pts[i]) / 10) * 10` để tránh lỗi làm tròn 23.976fps khiến `libass` trễ 10ms và hiện nhầm frame trước (`f111`, `f117`); giữ nguyên PTS gốc ở trường `pts_ms` hoặc truyền `--timing-mode raw`.
   - Tự động loại frame giữ nhịp anime (`1s/2s/3s`, giữ đúng `time_ms..end_ms`), trích `cols` cột dày, **chuẩn hóa chiều cao** (`max(h)/min(h) <= --max-height-ratio`), **chỉ làm mượt thời gian thích ứng** (mặc định `--temporal-smooth 1` để không kéo trễ ở cảnh vải vẫy mạnh 50–100 px/drawing), và xuất 1 tấm QA sheet chứa **toàn bộ unique frames**.
@@ -76,7 +79,7 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 - Nếu gọi trực tiếp `motion_studio.py tps-warp`, truyền thêm `"align_to_roi": "fit"` (và tùy chọn `"src_bbox": [x, y, w, h]`).
 
 ### S3 — Biến dạng / Chiếu bề mặt FBF
-- **Bề mặt cong tham số & lưới dày (`cylinder` / `sphere` / `bicubic_fbf` / `dense_mesh` / `ribbon_fbf`)**:
+- **Bề mặt cong tham số, lưới dày & Depth/Normal 3D (`cylinder` / `sphere` / `bicubic_fbf` / `dense_mesh` / `ribbon_fbf` / `depth_mesh`)**:
   ```bash
   python3 scripts/surface_warp.py project spec_ribbon.json \
     --template-ass master.ass --output-ass candidate.ass \
@@ -88,13 +91,15 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   - Với `surface: "dense_mesh"`, truyền `grid_mesh` hoặc `mesh_keyframes` shape `(Nv>=2, Nu>=2, 2)` row-major `[row=v_idx][col=u_idx]` (mặc định `"interp": "catmull_rom"`, hoặc `"bilinear"`).
   - Với `surface: "bicubic_fbf"`, `grid_4x4` và `grid_keyframes[].grid_4x4` **bắt buộc dùng bố cục row-major `[row=v_idx][col=u_idx]`** (khớp `mesh_track` `reshape(ny, nx, 2)`, NumPy và OpenCV): `grid[0][0]` = trên-trái (`u=0, v=0`), `grid[0][3]` = trên-phải (`u=1, v=0`), `grid[3][0]` = dưới-trái (`u=0, v=1`), `grid[3][3]` = dưới-phải (`u=1, v=1`).
   - Với `cadence > 1`, frame được lấy mẫu cuối cùng tự kéo `end_ms` tới hết độ dài chuỗi/clip thay vì nháy 1 frame (42 ms).
-  - `render_mode: "per-char"`: giữ font native, tính Jacobian cục bộ từng grapheme (advance thật qua `fontTools`), tự fade `\alpha` khi tiến sát viền limb và cull khi `nz_cam > cull_nz_threshold`.
-- **Bề mặt phi tuyến (`tps` / `mls_rigid` / `mls_similarity` / `per-char`)**:
+  - Với `surface: "depth_mesh"`, truyền `"depth_json"` (`ass-studio.surface-depth.v1`, quy ước `"normal_convention": "toward_camera_pos_z"` với `nz > 0` hướng về camera), `"depth_frames"` nội tuyến, hoặc `"depth_png"` (chế độ CPU trực tiếp kèm `roi`, `fx`, `fy`, `depth_scale`, `invert_depth`). Hỗ trợ cả `render_mode: "vector"` (từng contour/lỗ an toàn) và `"per-char"`, tự cull góc nghiêng gắt (`normal_cull_cos`, mặc định `0.10`) và đổ bóng Lambertian OKLab (`"shading": true`, `"light_dir": [lx, ly, lz]` với `lz > 0` chiếu từ phía camera).
+  - `render_mode: "per-char"`: giữ font native, tính Jacobian cục bộ từng grapheme (advance thật qua `fontTools`), tự fade `\alpha` khi tiến sát viền limb và cull khi `nz_cam > cull_nz_threshold` (hoặc `nz < normal_cull_cos` với `depth_mesh`).
+- **Bề mặt phi tuyến (`delaunay` / `tps` / `mls_rigid` / `mls_similarity` / `per-char`)**:
   ```bash
   python3 scripts/surface_warp.py adhere spec_adhere.json \
     --template-ass master.ass --output-ass candidate.ass \
     --fold-title "Áo bay cảnh 03" --output report_adhere.json --compact
   ```
+  - `mode: "delaunay"` (kiểu Mocha PowerMesh / Lockdown): tam giác hóa Delaunay trên `src_points` (dùng `scipy.spatial.Delaunay` nếu có, tự fallback sang Bowyer-Watson thuần NumPy — 0 dependency bắt buộc), nội suy barycentric piecewise-affine từng tam giác, kẹp mượt về cạnh gần nhất ngoài convex hull, và **bỏ qua tam giác có đỉnh bị che khuất** (`visibility`) để không bao giờ kéo cao su xuyên qua nếp gấp; báo cáo chi tiết `delaunay_stats.occluded_vertex_ratio`.
   - `mode: "mls_rigid"` (Schaefer et al., SIGGRAPH 2006) bảo toàn tuyệt đối khoảng cách và góc cục bộ trên lưới điểm CoTracker3/Mocha/Lockdown/`mesh-track` mà không làm kéo xiên/méo nét chữ; `"mls_similarity"` cho phép phóng/thu đồng đều cục bộ (`mls_alpha`, mặc định `1.0`).
 - Tra schema đầy đủ trước khi viết spec:
   - `python3 scripts/surface_warp.py auto-ribbon --schema --compact`
