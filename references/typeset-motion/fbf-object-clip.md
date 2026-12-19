@@ -81,7 +81,8 @@ python3 scripts/object_clip.py segment \
 - **Dòng tĩnh → tách FBF**: tự tách theo trung điểm CFR/PTS (bảo toàn đầu/đuôi không bị che), gộp frame có drawing trùng (`--no-coalesce` nếu muốn giữ từng frame), lưu bản gốc dạng `Comment:` với `Actor=SRC:<slug>`.
   - Nếu dòng gốc chứa `\fad`/`\fade`/`\t`/`\move`/`\k`, lệnh mặc định **từ chối** để tránh lỗi restart trên từng frame FBF. Hãy bake bằng `motion_studio.py fbf-bake` trước (chỉ dùng `--allow-time-tags` khi chắc chắn chấp nhận rủi ro).
 - **Dòng đã là FBF** (ví dụ sign track hoặc kết quả `surface_warp.py`): tự ghép mỗi event theo PTS gần nhất trong `--pts-tol-ms`.
-- **Xung đột `\clip` cũ**: chọn `--on-existing-clip error|replace|intersect|difference` (`intersect`/`difference` gọi `shape_ops.boolean_op` hỗ trợ cả `pathops`, `shapely` lẫn fallback raster).
+- **Xung đột `\clip` cũ**: chọn `--on-existing-clip error|replace|intersect|difference` (`intersect`/`difference` tính đúng theo vùng nhìn thấy $V$ qua `shape_ops.boolean_op`: ví dụ `\iclip(A)` giao `\iclip(B)` ra `\iclip(A ∪ B)`, `\clip(A)` giao `--mode iclip B` ra `\clip(A - B)`).
+- **Chọn nhiều dòng tĩnh hay FBF**: mặc định `--apply-mode auto` dựa trên độ dài cue trung vị (`<= 1.6 * frame_ms` là FBF có sẵn, dài hơn là tách dòng tĩnh); có thể ép bằng `--apply-mode split|existing-fbf`.
 
 ```bash
 python3 scripts/object_clip.py apply \

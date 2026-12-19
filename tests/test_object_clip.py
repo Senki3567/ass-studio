@@ -81,17 +81,29 @@ class TestObjectClipPipeline(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_schema_and_compact_cli_both_scripts(self):
-        for script in ("object_clip.py", "occlusion_clip.py"):
-            with self.subTest(script=script):
-                proc = subprocess.run(
-                    [sys.executable, str(SCRIPTS_DIR / script), "--schema", "--compact"],
-                    capture_output=True,
-                    text=True,
-                )
+        for cmd in (
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "segment", "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "apply", "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "qa", "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "occlusion_clip.py"), "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "occlusion_clip.py"), "clip", "--schema", "--compact"],
+        ):
+            with self.subTest(cmd=" ".join(cmd[2:])):
+                proc = subprocess.run(cmd, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 parsed = json.loads(proc.stdout)
                 self.assertEqual(parsed["schema"], "ass-studio.cli-schema.v1")
                 self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+
+        # Missing required args emit structured 1-line stderr JSON exit 2
+        proc_miss = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "segment"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_miss.returncode, 2)
+        self.assertEqual(json.loads(proc_miss.stderr)["error"]["code"], "missing_required_arguments")
 
         # Missing subcommand emits structured 1-line stderr JSON exit 2
         proc_err = subprocess.run(
@@ -346,6 +358,77 @@ class TestObjectClipPipeline(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertIn("\\iclip(2,m 0 0 l 10 0 10 10 0 10)", lines[0])
         self.assertNotIn("\\iclip(", lines[1])
+
+    def test_boolean_clip_truth_table_and_multi_static_split(self):
+        # Square A=[0..100, 0..100], Square B=[50..150, 0..100]
+        rect_a = "m 0 0 l 100 0 100 100 0 100"
+        rect_b = "m 50 0 l 150 0 150 100 50 100"
+
+        def _bbox_of(drawing: str):
+            st = object_clip._drawing_stats(drawing, p_scale=1)
+            return st["bbox"]
+
+        # 1) clip(A) intersect clip(B) => clip(A ∩ B) = [50..100, 0..100]
+        k, d = object_clip._combine_clip_drawing(
+            {"kind": "clip", "body": rect_a}, rect_b, mode="clip", on_existing="intersect", p_scale=1
+        )
+        self.assertEqual(k, "clip")
+        self.assertAlmostEqual(_bbox_of(d)[0], 50.0, delta=2.0)
+        self.assertAlmostEqual(_bbox_of(d)[2], 100.0, delta=2.0)
+
+        # 2) clip(A) intersect iclip(B) => clip(A - B) = [0..50, 0..100]
+        k, d = object_clip._combine_clip_drawing(
+            {"kind": "clip", "body": rect_a}, rect_b, mode="iclip", on_existing="intersect", p_scale=1
+        )
+        self.assertEqual(k, "clip")
+        self.assertAlmostEqual(_bbox_of(d)[0], 0.0, delta=2.0)
+        self.assertAlmostEqual(_bbox_of(d)[2], 50.0, delta=2.0)
+
+        # 3) iclip(A) intersect clip(B) => clip(B - A) = [100..150, 0..100]
+        k, d = object_clip._combine_clip_drawing(
+            {"kind": "iclip", "body": rect_a}, rect_b, mode="clip", on_existing="intersect", p_scale=1
+        )
+        self.assertEqual(k, "clip")
+        self.assertAlmostEqual(_bbox_of(d)[0], 100.0, delta=2.0)
+        self.assertAlmostEqual(_bbox_of(d)[2], 150.0, delta=2.0)
+
+        # 4) iclip(A) intersect iclip(B) => iclip(A ∪ B) = [0..150, 0..100]
+        k, d = object_clip._combine_clip_drawing(
+            {"kind": "iclip", "body": rect_a}, rect_b, mode="iclip", on_existing="intersect", p_scale=1
+        )
+        self.assertEqual(k, "iclip")
+        self.assertAlmostEqual(_bbox_of(d)[0], 0.0, delta=2.0)
+        self.assertAlmostEqual(_bbox_of(d)[2], 150.0, delta=2.0)
+
+        # 5) iclip(A) difference B => (~A) - B = iclip(A ∪ B) = [0..150, 0..100]
+        k, d = object_clip._combine_clip_drawing(
+            {"kind": "iclip", "body": rect_a}, rect_b, mode="clip", on_existing="difference", p_scale=1
+        )
+        self.assertEqual(k, "iclip")
+        self.assertAlmostEqual(_bbox_of(d)[0], 0.0, delta=2.0)
+        self.assertAlmostEqual(_bbox_of(d)[2], 150.0, delta=2.0)
+
+        # Two long static signs with same style -> auto classifies as split, NOT existing-fbf
+        ass_two = SAMPLE_STATIC_ASS + (
+            "Dialogue: 0,0:00:00.00,0:00:00.50,Sign,SIGN:board2,0,0,0,,{\\pos(500,500)}SECOND\n"
+        )
+        ass_two_p = self.root / "two_static.ass"
+        ass_two_p.write_text(ass_two, encoding="utf-8")
+        masks = {
+            "schema": "ass-studio.object-clip-masks.v1",
+            "play_res": [1920, 1080],
+            "p_scale": 1,
+            "fps": 25.0,
+            "frames": [
+                {"frame_index_0based": 0, "pts_ms": 0.0, "drawing": rect_a},
+                {"frame_index_0based": 1, "pts_ms": 40.0, "drawing": rect_b},
+            ],
+        }
+        rep = object_clip.apply_object_clip(
+            ass_two_p, masks, self.root / "two_out.ass", style_filter="Sign", keep_source=False, force=True
+        )
+        self.assertFalse(rep["is_existing_fbf"])
+        self.assertEqual(rep["split_source_count"], 2)
 
 
 if __name__ == "__main__":

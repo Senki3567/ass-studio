@@ -30,7 +30,8 @@ except ImportError:
     class _AgentIOFallback:
         @staticmethod
         def is_compact(flag: bool = False) -> bool:
-            return bool(flag)
+            import os
+            return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
 
         @staticmethod
         def add_compact_arg(parser) -> None:
@@ -364,8 +365,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent_io.add_schema_arg(p_chk)
 
     p_run = sub.add_parser("clip", help="Generate FBF \\iclip masks from isnetis.onnx over extracted frames")
-    p_run.add_argument("--frames-dir", required=True, help="Directory of frames (or frames.json)")
-    p_run.add_argument("--model", required=True, help="Path to local isnetis.onnx model")
+    p_run.add_argument("--frames-dir", help="Directory of frames (or frames.json)")
+    p_run.add_argument("--model", help="Path to local isnetis.onnx model")
     p_run.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"), help="Sign ROI bounding box")
     p_run.add_argument("--threshold", type=float, default=0.5)
     p_run.add_argument("--epsilon", type=float, default=1.5)
@@ -398,6 +399,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = probe_capabilities(args.model)
             agent_io.emit_json(res, compact=args.compact)
             return 0
+        missing = [f for f, v in (("--frames-dir", args.frames_dir), ("--model", args.model)) if not v]
+        if missing:
+            return agent_io.emit_error(
+                "missing_required_arguments",
+                f"Missing required arguments for clip: {', '.join(missing)}",
+                schema_cmd="python3 scripts/occlusion_clip.py clip --schema",
+            )
         res = run_occlusion_clip(
             args.frames_dir,
             args.model,

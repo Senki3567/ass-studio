@@ -40,7 +40,8 @@ except ImportError:
     class _AgentIOFallback:
         @staticmethod
         def is_compact(flag: bool = False) -> bool:
-            return bool(flag)
+            import os
+            return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
 
         @staticmethod
         def add_compact_arg(parser) -> None:
@@ -109,7 +110,7 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
         "apply": {
             "required_args": ["--ass", "--masks", "--output"],
             "optional_flags": [
-                "--mode", "--lines", "--actor-filter", "--style-filter",
+                "--mode", "--apply-mode", "--lines", "--actor-filter", "--style-filter",
                 "--actor", "--backup-actor", "--slug", "--keep-source",
                 "--on-existing-clip", "--p-scale", "--fps", "--pts-tol-ms",
                 "--no-coalesce", "--allow-time-tags", "--fold", "--fold-title",
@@ -1184,16 +1185,34 @@ def _combine_clip_drawing(
                 scaled_toks.append(str(iv) if abs(v - iv) < 1e-6 else f"{v:.2f}".rstrip("0").rstrip("."))
         old_d = " ".join(scaled_toks)
 
+    existing_kind = str(existing_clip["kind"]).lower()
+    new_mode = str(mode).lower()
+    arg_a, arg_b = old_d, new_drawing
+
+    # Truth table in terms of visible region V:
+    #   clip(A)  -> V = A
+    #   iclip(A) -> V = ~A
     if on_existing == "intersect":
-        op = "intersection"
-        out_kind = existing_clip["kind"]
+        # V_out = V_old ∩ V_new
+        if existing_kind == "clip" and new_mode == "clip":
+            op, out_kind = "intersection", "clip"
+        elif existing_kind == "clip" and new_mode == "iclip":
+            op, out_kind = "difference", "clip"  # A - B
+        elif existing_kind == "iclip" and new_mode == "clip":
+            op, out_kind = "difference", "clip"  # B - A
+            arg_a, arg_b = new_drawing, old_d
+        else:  # iclip A ∩ iclip B => ~(A ∪ B)
+            op, out_kind = "union", "iclip"
     elif on_existing == "difference":
-        op = "difference"
-        out_kind = existing_clip["kind"]
+        # Subtract new object mask B from existing visible region: V_out = V_old - B
+        if existing_kind == "clip":
+            op, out_kind = "difference", "clip"  # A - B
+        else:  # (~A) - B = ~(A ∪ B)
+            op, out_kind = "union", "iclip"
     else:
         raise ValueError(f"Unsupported --on-existing-clip {on_existing!r}")
 
-    res = boolean_op(old_d, new_drawing, op=op, p_scale=p_scale, precision=0, fallback_raster=True, backend="auto")
+    res = boolean_op(arg_a, arg_b, op=op, p_scale=p_scale, precision=0, fallback_raster=True, backend="auto")
     combined = res.get("drawing", "")
     return out_kind, combined
 
@@ -1263,6 +1282,7 @@ def apply_object_clip(
     output_path: str | Path,
     *,
     mode: str = "iclip",
+    apply_mode: str = "auto",
     lines: set[int] | None = None,
     actor_filter: str | None = None,
     style_filter: str | None = None,
@@ -1289,6 +1309,9 @@ def apply_object_clip(
     mode = str(mode).lower()
     if mode not in ("clip", "iclip"):
         raise ValueError(f"--mode must be 'clip' or 'iclip', got {mode!r}")
+    apply_mode = str(apply_mode).lower()
+    if apply_mode not in ("auto", "split", "existing-fbf"):
+        raise ValueError(f"--apply-mode must be auto|split|existing-fbf, got {apply_mode!r}")
     if on_existing_clip not in ("error", "replace", "intersect", "difference"):
         raise ValueError(f"--on-existing-clip must be error|replace|intersect|difference, got {on_existing_clip!r}")
 
@@ -1343,7 +1366,20 @@ def apply_object_clip(
 
     # Guard against \fad/\t/\move restart hazard when splitting static events.
     warnings: list[str] = []
-    is_existing_fbf = len(target_events) > 1
+    if apply_mode == "existing-fbf":
+        is_existing_fbf = True
+    elif apply_mode == "split":
+        is_existing_fbf = False
+    else:
+        if len(target_events) <= 1:
+            is_existing_fbf = False
+        else:
+            durs = sorted(
+                max(0.0, float(timestamp_ms(e.data()["End"]) - timestamp_ms(e.data()["Start"])))
+                for e in target_events
+            )
+            median_dur = durs[len(durs) // 2]
+            is_existing_fbf = median_dur <= (1.6 * frame_ms)
     out_lines = list(doc.lines)
     removed_line_nos: set[int] = set()
     generated_lines: list[str] = []
@@ -1716,8 +1752,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent_io.add_schema_arg(p_probe)
 
     p_seg = sub.add_parser("segment", help="Stage 2+3: segment object, stabilize, scale to PlayRes, vectorize")
-    p_seg.add_argument("--frames-dir", required=True, help="Directory of video frames (or frames.json)")
-    p_seg.add_argument("--backend", required=True, choices=["grabcut", "color", "diff", "isnetis", "masks"])
+    p_seg.add_argument("--frames-dir", help="Directory of video frames (or frames.json)")
+    p_seg.add_argument("--backend", choices=["grabcut", "color", "diff", "isnetis", "masks"])
     p_seg.add_argument("--roi", help="Target object bbox x,y,w,h")
     p_seg.add_argument("--sign-roi", help="Sign ROI x,y,w,h to intersect masks (compact \\iclip)")
     p_seg.add_argument("--points", help="Positive seed points x1,y1;x2,y2")
@@ -1750,16 +1786,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_seg.add_argument("--ass", help="Optional .ass file to read PlayResX/PlayResY automatically")
     p_seg.add_argument("--fps", type=float, default=24000.0 / 1001.0)
     p_seg.add_argument("--save-masks-dir", help="Optional directory to save stabilized mask PNGs")
-    p_seg.add_argument("--output", required=True, help="Output ass-studio.object-clip-masks.v1 JSON")
+    p_seg.add_argument("--output", help="Output ass-studio.object-clip-masks.v1 JSON")
     p_seg.add_argument("--force", action="store_true")
     agent_io.add_compact_arg(p_seg)
     agent_io.add_schema_arg(p_seg)
 
     p_app = sub.add_parser("apply", help="Stage 4: inject FBF \\clip/\\iclip into candidate ASS")
-    p_app.add_argument("--ass", required=True, help="Source .ass file (never overwritten)")
-    p_app.add_argument("--masks", required=True, help="Input ass-studio.object-clip-masks.v1 JSON")
-    p_app.add_argument("--output", required=True, help="Output candidate .ass path")
+    p_app.add_argument("--ass", help="Source .ass file (never overwritten)")
+    p_app.add_argument("--masks", help="Input ass-studio.object-clip-masks.v1 JSON")
+    p_app.add_argument("--output", help="Output candidate .ass path")
     p_app.add_argument("--mode", choices=["clip", "iclip"], default="iclip")
+    p_app.add_argument("--apply-mode", choices=["auto", "split", "existing-fbf"], default="auto")
     p_app.add_argument("--lines", help="1-based line selector (e.g. 12,15-20)")
     p_app.add_argument("--actor-filter", help="Filter target Dialogue events by exact Actor")
     p_app.add_argument("--style-filter", help="Filter target Dialogue events by exact Style")
@@ -1783,8 +1820,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent_io.add_schema_arg(p_app)
 
     p_qa = sub.add_parser("qa", help="Stage 5: mask temporal metrics + overlay PNGs & contact sheet")
-    p_qa.add_argument("--masks", required=True, help="Input ass-studio.object-clip-masks.v1 JSON")
-    p_qa.add_argument("--out-dir", required=True, help="Output directory for overlays and qa_report.json")
+    p_qa.add_argument("--masks", help="Input ass-studio.object-clip-masks.v1 JSON")
+    p_qa.add_argument("--out-dir", help="Output directory for overlays and qa_report.json")
     p_qa.add_argument("--frames-dir", help="Optional override frames directory")
     p_qa.add_argument("--frames", nargs="*", type=int, help="Explicit 0-based frame indices to render")
     p_qa.add_argument("--max-sheet-panels", type=int, default=8)
@@ -1811,6 +1848,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return rc
 
         if args.command == "segment":
+            missing = [f for f, v in (("--frames-dir", args.frames_dir), ("--backend", args.backend), ("--output", args.output)) if not v]
+            if missing:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    f"Missing required arguments for segment: {', '.join(missing)}",
+                    schema_cmd="python3 scripts/object_clip.py segment --schema",
+                )
             out_p = Path(args.output).resolve()
             _ensure_no_overwrite(out_p, [Path(args.ass) if args.ass else None], force=args.force)
             play_res = _parse_play_res(args.play_res)
@@ -1867,12 +1911,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "apply":
+            missing = [f for f, v in (("--ass", args.ass), ("--masks", args.masks), ("--output", args.output)) if not v]
+            if missing:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    f"Missing required arguments for apply: {', '.join(missing)}",
+                    schema_cmd="python3 scripts/object_clip.py apply --schema",
+                )
             masks_data = json.loads(Path(args.masks).read_text(encoding="utf-8"))
             rep = apply_object_clip(
                 args.ass,
                 masks_data,
                 args.output,
                 mode=args.mode,
+                apply_mode=args.apply_mode,
                 lines=_parse_line_spec(args.lines),
                 actor_filter=args.actor_filter,
                 style_filter=args.style_filter,
@@ -1899,6 +1951,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "qa":
+            missing = [f for f, v in (("--masks", args.masks), ("--out-dir", args.out_dir)) if not v]
+            if missing:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    f"Missing required arguments for qa: {', '.join(missing)}",
+                    schema_cmd="python3 scripts/object_clip.py qa --schema",
+                )
             masks_data = json.loads(Path(args.masks).read_text(encoding="utf-8"))
             rgb = _parse_rgb_arg(args.contour_color) or (0, 255, 160)
             rep = run_qa(
