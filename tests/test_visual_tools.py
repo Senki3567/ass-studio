@@ -190,6 +190,52 @@ class VisualTools(unittest.TestCase):
         self.assertEqual(process.returncode,0,process.stderr)
         self.assertEqual(json.loads(process.stdout)['skill_root'],str(copy.parent))
 
+    def test_video_frames_adaptive_grid_and_compact_output(self):
+        import os
+        import video_frames
+        self.assertEqual(video_frames._contact_sheet_columns(1), 1)
+        self.assertEqual(video_frames._contact_sheet_columns(3), 3)
+        self.assertEqual(video_frames._contact_sheet_columns(9), 3)
+        self.assertEqual(video_frames._contact_sheet_columns(25), 5)
+        self.assertEqual(video_frames._contact_sheet_columns(100), 10)
+        self.assertEqual(video_frames._contact_sheet_columns(129), 12)
+        self.assertEqual(video_frames._contact_sheet_columns(400), 12)
+
+        sample_frames = [
+            {'frame_index_0based': i, 'pts_time_s': i / 24.0, 'pts_time_text': f'{i/24.0:.6f}',
+             'pts_ms_rounded': round(i * 1000 / 24.0), 'file': f'f_{i:06d}.png'}
+            for i in range(129)
+        ]
+        result = {
+            'frames': sample_frames,
+            'color_info': {'is_hdr': False},
+            'tonemap_applied': False,
+            'warnings': [],
+            'contact_sheet': str(self.root / 'contact_sheet.jpg'),
+        }
+        orig_env = os.environ.get('ASS_STUDIO_COMPACT')
+        try:
+            os.environ.pop('ASS_STUDIO_COMPACT', None)
+            full_out = video_frames._format_cli_output(self.root, result, compact=False)
+            self.assertEqual(len(full_out['frames']), 129)
+
+            compact_out = video_frames._format_cli_output(self.root, result, compact=True)
+            self.assertNotIn('frames', compact_out)
+            self.assertEqual(compact_out['frame_count'], 129)
+            self.assertEqual(compact_out['frame_range'], [0, 128])
+            self.assertEqual(len(compact_out['sample_frames']), 3)
+            self.assertTrue(compact_out['compact'])
+
+            os.environ['ASS_STUDIO_COMPACT'] = '1'
+            env_out = video_frames._format_cli_output(self.root, result, compact=False)
+            self.assertNotIn('frames', env_out)
+            self.assertEqual(env_out['frame_count'], 129)
+        finally:
+            if orig_env is None:
+                os.environ.pop('ASS_STUDIO_COMPACT', None)
+            else:
+                os.environ['ASS_STUDIO_COMPACT'] = orig_env
+
 
 if __name__=='__main__':
     unittest.main()

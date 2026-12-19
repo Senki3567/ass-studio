@@ -409,6 +409,44 @@ class TestOrganizeRoundtripAndLint(unittest.TestCase):
         self.assertEqual(len(p_iso.stdout.strip().splitlines()), 1)
         self.assertEqual(json.loads(p_iso.stdout)["status"], "PASS")
 
+    def test_nested_fold_ids_monotonic_outer_before_inner_and_no_trailing_space(self):
+        out = self.root / "monotonic.ass"
+        ass_organize.organize_document(
+            self.src, out, nest_subgroups=True, fold_style="aegisub", lang="vi"
+        )
+        doc = ass_tools.Document.read(out)
+        fold_lines = [ln.rstrip("\r\n") for ln in doc.lines if ",FOLD:" in ln]
+        self.assertTrue(fold_lines)
+        for ln in fold_lines:
+            self.assertEqual(ln, ln.rstrip(" \t"), f"Trailing whitespace in fold line: {ln!r}")
+
+        secs = ass_organize._locate_sections(doc.lines)
+        ext_sec = next(s for s in secs if s["name"] == "aegisub extradata")
+        ext_entries = {
+            e["id"]: e for e in ass_organize._parse_extradata_entries(doc.lines, ext_sec) if e["is_fold"]
+        }
+        import re as _re
+        marker_re = _re.compile(r"\{=(\d+)\}")
+        seen_outer: dict[str, tuple[int, int]] = {}
+        for ev in doc.events.values():
+            row = ev.data()
+            actor = row.get("Name", "")
+            if not actor.startswith("FOLD:") or row.get("Effect") != "fold_open":
+                continue
+            m = marker_re.match(row.get("Text", ""))
+            self.assertIsNotNone(m)
+            eid = int(m.group(1))
+            fid = ext_entries[eid]["fold_info"]["fold_id"]
+            gkey = actor[len("FOLD:"):]
+            if "/" not in gkey:
+                seen_outer[gkey] = (eid, fid)
+            else:
+                parent = gkey.split("/", 1)[0]
+                self.assertIn(parent, seen_outer)
+                parent_eid, parent_fid = seen_outer[parent]
+                self.assertLess(parent_eid, eid, f"Outer {parent} eid should precede inner {gkey}")
+                self.assertLess(parent_fid, fid, f"Outer {parent} fold_id should precede inner {gkey}")
+
 
 if __name__ == "__main__":
     unittest.main()
