@@ -9,8 +9,6 @@ import json
 import math
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
 import unicodedata
 
@@ -893,30 +891,17 @@ def lint_document_tags(doc, max_vel_ratio=2.0):
 # NEW CAPABILITY 2: Quantitative Dialogue Timing & Cut/Cluster QC (timing-qc)
 # ---------------------------------------------------------------------------
 
-NON_DIALOGUE_ACTOR_PREFIXES = ('CLIP:', 'SURF:', 'SIGN:', 'FX:', 'FOLD:', 'SRC:', 'NOTE:')
-
-
-def _is_non_dialogue_actor(actor):
-    return str(actor or '').strip().upper().startswith(NON_DIALOGUE_ACTOR_PREFIXES)
-
-
-def audit_timing(doc, styles=None, cuts_ms=None, max_cps=22.0, min_duration_ms=350, min_gap_ms=120, cut_bleed_ms=120,
-                 include_non_dialogue=False):
+def audit_timing(doc, styles=None, cuts_ms=None, max_cps=22.0, min_duration_ms=350, min_gap_ms=120, cut_bleed_ms=120):
     target_styles = {s.strip() for s in styles.split(',') if s.strip()} if styles else None
     cuts = sorted(int(c) for c in (cuts_ms or []))
 
     cues = []
-    skipped_non_dialogue_count = 0
     for ev in doc.events.values():
         if ev.kind != 'Dialogue':
             continue
         row = ev.data()
         style = row.get('Style', '').strip()
         if target_styles and style not in target_styles:
-            continue
-        actor = row.get('Name', '').strip()
-        if not include_non_dialogue and _is_non_dialogue_actor(actor):
-            skipped_non_dialogue_count += 1
             continue
         text = row.get('Text', '')
         if re.search(r'\\p[1-9]\d*\b', text):
@@ -1028,7 +1013,6 @@ def audit_timing(doc, styles=None, cuts_ms=None, max_cps=22.0, min_duration_ms=3
         'schema': 'ass-studio.timing-qc.v1',
         'sha256': doc.sha256,
         'dialogue_cues_evaluated': len(cues),
-        'skipped_non_dialogue_count': skipped_non_dialogue_count,
         'continuation_clusters_count': sum(1 for g in clusters if len(g) > 1),
         'issue_count': len(issues),
         'issues': issues
@@ -1142,74 +1126,10 @@ def audit_fonts(doc, font_dirs=None):
                 'error': str(exc)
             })
 
-    # 3. Verify coverage per requested font family (with fontconfig fallback)
-    fc_match_bin = shutil.which('fc-match')
-    fc_cache = {}
-
-    def lookup_fc_match(family_name):
-        key = family_name.casefold()
-        if key in fc_cache:
-            return fc_cache[key]
-        if not fc_match_bin:
-            fc_cache[key] = None
-            return None
-        try:
-            proc = subprocess.run(
-                [fc_match_bin, '-f', '%{family}\t%{file}\n', '--', family_name],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            fc_cache[key] = None
-            return None
-        if proc.returncode != 0 or not proc.stdout:
-            fc_cache[key] = None
-            return None
-        first_line = proc.stdout.splitlines()[0].strip()
-        if '\t' not in first_line:
-            fc_cache[key] = None
-            return None
-        fam_field, file_field = first_line.split('\t', 1)
-        returned_families = {f.strip().casefold() for f in fam_field.split(',') if f.strip()}
-        fpath = Path(file_field.strip())
-        if key not in returned_families or not fpath.is_file():
-            fc_cache[key] = None
-            return None
-        fc_cache[key] = fpath
-        return fpath
-
+    # 3. Verify coverage per requested font family
     font_checks = []
     for fn, used_chars in sorted(chars_by_font.items()):
-        if not used_chars:
-            font_checks.append({
-                'requested_family': fn,
-                'used_char_count': 0,
-                'status': 'unused',
-                'missing_glyphs': []
-            })
-            continue
         matches = family_to_cmaps.get(fn.casefold(), [])
-        if not matches:
-            fc_path = lookup_fc_match(fn)
-            if fc_path is not None and has_fonttools:
-                try:
-                    source_label = f'fc-match:{fc_path.name}'
-                    if fc_path.suffix.casefold() == '.ttc':
-                        ttc = TTCollection(str(fc_path))
-                        for idx, font in enumerate(ttc.fonts):
-                            register_ttfont(font, f'{source_label}#{idx}')
-                    else:
-                        tt = TTFont(str(fc_path))
-                        register_ttfont(tt, source_label)
-                        if not family_to_cmaps.get(fn.casefold()):
-                            cmap = set()
-                            if 'cmap' in tt:
-                                for table in tt['cmap'].tables:
-                                    if table.isUnicode():
-                                        cmap.update(table.cmap.keys())
-                            family_to_cmaps[fn.casefold()].append({'source': source_label, 'family': fn, 'codepoints': cmap})
-                except Exception:
-                    pass
-                matches = family_to_cmaps.get(fn.casefold(), [])
         if not matches:
             font_checks.append({
                 'requested_family': fn,
@@ -1412,8 +1332,6 @@ def main(argv=None):
     tqc_p.add_argument('--min-duration-ms', '--flash-ms', dest='min_duration_ms', type=int, default=350)
     tqc_p.add_argument('--min-gap-ms', type=int, default=120)
     tqc_p.add_argument('--cut-bleed-ms', type=int, default=120)
-    tqc_p.add_argument('--include-non-dialogue', action='store_true',
-                       help='Include non-dialogue Actor prefixes (CLIP:, SURF:, SIGN:, FX:, FOLD:, SRC:, NOTE:) in timing checks')
     tqc_p.add_argument('--encoding')
 
     fa_p = sub.add_parser('font-audit', help='Verify font family names, Vietnamese glyph coverage, and [Fonts] uuencoding')
@@ -1535,8 +1453,7 @@ def main(argv=None):
             result = audit_timing(
                 Document.read(args.ass, args.encoding), styles=args.styles, cuts_ms=cuts,
                 max_cps=args.max_cps, min_duration_ms=args.min_duration_ms,
-                min_gap_ms=args.min_gap_ms, cut_bleed_ms=args.cut_bleed_ms,
-                include_non_dialogue=args.include_non_dialogue,
+                min_gap_ms=args.min_gap_ms, cut_bleed_ms=args.cut_bleed_ms
             )
         elif args.command == 'font-audit':
             result = audit_fonts(Document.read(args.ass, args.encoding), font_dirs=args.font_dir)

@@ -2019,23 +2019,6 @@ def generate_tps_warp_sequence(spec):
     src_pts, raw_frames = _resolve_mesh_frames(spec)
     if not raw_frames:
         raise ValueError("tps-warp requires at least 1 frame entry")
-    align_mode = spec.get("align_to_roi")
-    if align_mode and str(align_mode).lower() != "none":
-        import surface_warp
-        target_roi = spec.get("src_bbox") or spec.get("roi")
-        if not target_roi:
-            xs = [float(p[0]) for p in src_pts]
-            ys = [float(p[1]) for p in src_pts]
-            target_roi = [min(xs), min(ys), max(1.0, max(xs) - min(xs)), max(1.0, max(ys) - min(ys))]
-        fit_mode = str(align_mode).lower() if str(align_mode).lower() in ("center", "fit", "stretch") else "fit"
-        base_drawing = surface_warp.align_drawing_to_roi(
-            base_drawing,
-            target_roi,
-            fit_mode=fit_mode,
-            p_scale=int(spec.get("p_scale", 1)),
-            precision=int(spec.get("precision", 2)),
-            padding_px=float(spec.get("padding_px", 0.0)),
-        )["drawing"]
     cadence = max(1, int(spec.get("cadence", 1)))
     p_scale = int(spec.get("p_scale", 1))
     precision = int(spec.get("precision", 2))
@@ -2635,8 +2618,6 @@ def main(argv=None):
                     'font': {'type': 'string'},
                     'src_points': {'type': 'array', 'minItems': 4},
                     'mesh_track_json': {'type': 'string'},
-                    'align_to_roi': {'type': 'string', 'enum': ['none', 'center', 'fit', 'stretch']},
-                    'src_bbox': {'type': 'array', 'minItems': 4, 'maxItems': 4},
                     'cadence': {'type': 'integer', 'default': 1},
                     'max_curve_err': {'type': 'number', 'default': 0.5},
                     'max_cmds_per_frame': {'type': 'integer', 'default': 600},

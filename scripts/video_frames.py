@@ -2,8 +2,6 @@
 """Probe a video and extract exact zero-based native frame indices in one pass."""
 import argparse
 import json
-import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -119,49 +117,6 @@ def build_hdr_tonemap_vf(color_info, tonemap='off', npl=100, available_filters=N
     return None, warnings
 
 
-def _contact_sheet_columns(count, max_columns=12):
-    """Choose adaptive grid columns so contact sheets stay roughly 16:9 across small and 100+ frame runs."""
-    n = max(1, int(count))
-    if n <= 3:
-        return n
-    return max(2, min(max_columns, math.ceil(math.sqrt(n))))
-
-
-def _is_compact_mode(flag=False):
-    return bool(flag) or os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
-
-def _format_cli_output(output_dir, result, compact=False):
-    out_resolved = str(Path(output_dir).resolve())
-    frames = result['frames']
-    if not _is_compact_mode(compact):
-        return {
-            'output': out_resolved,
-            'frames': frames,
-            'color_info': result.get('color_info'),
-            'tonemap_applied': result.get('tonemap_applied'),
-            'warnings': result.get('warnings', []),
-            'contact_sheet': result.get('contact_sheet'),
-        }
-    if len(frames) > 3:
-        sample_frames = [frames[0], frames[1], frames[-1]]
-    else:
-        sample_frames = frames
-    frame_range = [frames[0]['frame_index_0based'], frames[-1]['frame_index_0based']] if frames else None
-    return {
-        'output': out_resolved,
-        'frames_json': str(Path(output_dir).resolve() / 'frames.json'),
-        'frame_count': len(frames),
-        'frame_range': frame_range,
-        'sample_frames': sample_frames,
-        'color_info': result.get('color_info'),
-        'tonemap_applied': result.get('tonemap_applied'),
-        'warnings': result.get('warnings', []),
-        'contact_sheet': result.get('contact_sheet'),
-        'compact': True,
-    }
-
-
 def extract(video, frames, output, force=False, tonemap='off', tonemap_npl=100):
     video, output = Path(video).resolve(), Path(output).resolve()
     if not video.is_file():
@@ -219,8 +174,7 @@ def extract(video, frames, output, force=False, tonemap='off', tonemap_npl=100):
               'frames': records}
     try:
         from PIL import Image, ImageDraw
-        width, thumb_height = 480, 270
-        columns = _contact_sheet_columns(len(records))
+        width, thumb_height, columns = 480, 270, min(3, len(records))
         rows = (len(records) + columns - 1) // columns
         sheet = Image.new('RGB', (columns * width, rows * (thumb_height + 28)), '#161b22')
         draw = ImageDraw.Draw(sheet)
@@ -248,7 +202,6 @@ def main():
     p.add_argument('--tonemap', choices=('off', 'auto'), default='off',
                    help='HDR->BT.709 Hable tone-mapping (default: off; auto converts PQ/HLG streams)')
     p.add_argument('--tonemap-npl', type=int, default=100, help='Nominal peak luminance for zscale HDR tone-map (default: 100)')
-    p.add_argument('--compact', action='store_true', help='Summarize frames list on stdout (full manifest remains in frames.json)')
     p.add_argument('--force', action='store_true'); args = p.parse_args()
     try:
         if args.step < 1:
@@ -257,11 +210,11 @@ def main():
             raise ValueError('Range end precedes start')
         frames = args.frames if args.frames is not None else list(range(args.range[0], args.range[1] + 1, args.step))
         result = extract(args.video, frames, args.output, args.force, tonemap=args.tonemap, tonemap_npl=args.tonemap_npl)
-        payload = _format_cli_output(args.output, result, compact=args.compact)
-        if _is_compact_mode(args.compact):
-            print(json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
-        else:
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps({'output': str(Path(args.output).resolve()), 'frames': result['frames'],
+                          'color_info': result.get('color_info'),
+                          'tonemap_applied': result.get('tonemap_applied'),
+                          'warnings': result.get('warnings', []),
+                          'contact_sheet': result.get('contact_sheet')}, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr); return 2

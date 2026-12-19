@@ -369,24 +369,6 @@ def _draw_som_marks_on_image(rgb_img, marks, crop_origin=(0, 0), scale=(1.0, 1.0
     return Image.alpha_composite(base, overlay).convert('RGB')
 
 
-def _match_overlay_timestamp(overlays, target_ms, rounded_ms=None, tolerance_ms=1):
-    """Match an ASS render timestamp to overlays, preferring exact then nearest within ±tolerance_ms."""
-    if target_ms in overlays:
-        return target_ms, overlays[target_ms]
-    candidates = [ts for ts in overlays if abs(ts - target_ms) <= tolerance_ms]
-    if not candidates:
-        return None, None
-    best = min(
-        candidates,
-        key=lambda ts: (
-            abs(ts - target_ms),
-            abs(ts - int(rounded_ms)) if rounded_ms is not None else 0,
-            ts,
-        ),
-    )
-    return best, overlays[best]
-
-
 def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=None,
                ass_offset_ms=0, points_csv=None, force=False, ruler_grid=None, motion_trail=None,
                som_marks=None):
@@ -437,19 +419,9 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
         if frame < 0:
             raise ValueError('Frame index must be nonnegative')
         stamp, ass_stamp, time_method = frame_time(record, ass_offset_ms)
-        matched_ass_stamp = ass_stamp
-        overlay_path = None
-        if render_report:
-            rounded_target = record.get('pts_ms_rounded')
-            if rounded_target is not None:
-                rounded_target = int(rounded_target) + int(ass_offset_ms)
-            matched_ass_stamp, overlay_path = _match_overlay_timestamp(
-                overlays, ass_stamp, rounded_ms=rounded_target, tolerance_ms=1
-            )
-            if overlay_path is None:
-                raise ValueError(
-                    f'No ASS render timestamp within ±1 ms of {ass_stamp} ms for frame {frame}; supply the correct offset/render'
-                )
+        overlay_path = overlays.get(ass_stamp)
+        if render_report and overlay_path is None:
+            raise ValueError(f'No exact ASS render timestamp {ass_stamp} ms for frame {frame}; supply the correct offset/render')
         if record.get('overlay'):
             if render_report:
                 raise ValueError('Use either frame.overlay or --render-report, not both')
@@ -464,8 +436,7 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
             with Image.open(overlay_path) as overlay:
                 if overlay.size != native_size:
                     raise ValueError('Overlay and raw dimensions differ; refusing to resize silently')
-        prepared.append({'record': record, 'frame': frame, 'stamp': stamp, 'ass_stamp': ass_stamp,
-                         'matched_ass_stamp': matched_ass_stamp, 'time_method': time_method,
+        prepared.append({'record': record, 'frame': frame, 'stamp': stamp, 'ass_stamp': ass_stamp,'time_method':time_method,
                          'raw': raw_path, 'overlay': overlay_path})
     if len({row['frame'] for row in prepared}) != len(prepared):
         raise ValueError('Duplicate frame indices in manifest')
@@ -532,16 +503,11 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
                 marker.text((tx+5,ty+2),name,fill='#00ffb4',font=font)
             sheet.paste(thumb, (left, y))
             draw.text((left+4,y+height+2),label,fill='white',font=font)
-            entry = {'frame_index_0based':row['frame'],'pts_ms_text':str(row['stamp']),
-                     'ass_render_time_ms':row['ass_stamp'],'timestamp_method':row['time_method'],'panel':label,
-                     'sheet_content_box':[left,y,left+width,y+height],
-                     'native_crop_box':list(crop),'scale_native_to_sheet':[width/crop_width,height/crop_height],
-                     'raw_file':str(row['raw']),'overlay_file':str(row['overlay']) if row['overlay'] else None}
-            if render_report and row['matched_ass_stamp'] is not None:
-                entry['ass_render_time_matched_ms'] = row['matched_ass_stamp']
-                if row['matched_ass_stamp'] != row['ass_stamp']:
-                    entry['ass_render_time_delta_ms'] = row['matched_ass_stamp'] - row['ass_stamp']
-            mapping.append(entry)
+            mapping.append({'frame_index_0based':row['frame'],'pts_ms_text':str(row['stamp']),
+                            'ass_render_time_ms':row['ass_stamp'],'timestamp_method':row['time_method'],'panel':label,
+                            'sheet_content_box':[left,y,left+width,y+height],
+                            'native_crop_box':list(crop),'scale_native_to_sheet':[width/crop_width,height/crop_height],
+                            'raw_file':str(row['raw']),'overlay_file':str(row['overlay']) if row['overlay'] else None})
     sheet.save(folder/'sheet.png')
     scaffold_path = None
     if scaffold_sheet is not None:

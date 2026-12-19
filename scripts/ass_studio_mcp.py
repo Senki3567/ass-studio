@@ -69,16 +69,16 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["qc", "series_qc", "lint_tags", "timing_qc", "font_audit", "compare", "probe_env"],
     },
     "ass_edit": {
-        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, or organize Actor taxonomy & Aegisub folds.",
-        "actions": ["inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "organize", "organize_lint", "inspect_folds", "strip_folds"],
+        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, or compile ass2ttf.",
+        "actions": ["inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf"],
     },
     "ass_visual": {
         "description": "Visual QA pipeline, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and preview burn.",
         "actions": ["visual_qa", "compare", "readability", "seam_check", "blur_calib", "preview_burn"],
     },
     "ass_motion": {
-        "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, and object_clip.",
-        "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip"],
+        "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, and fold-shading.",
+        "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading"],
     },
     "ass_font": {
         "description": "FontDB inspect/search/match-font/match-image and M7.1 Vietnamese font patch/verify/tweak.",
@@ -339,11 +339,6 @@ def dispatch_ass_edit(
     max_px_err: float = 0.25,
     verify_rgba: bool = False,
     report_path: str | None = None,
-    nest_subgroups: bool = False,
-    fold_style: str = "aegisub",
-    lang: str = "vi",
-    preserve_dialogue_actor: bool = True,
-    strict: bool = False,
     force: bool = False,
     compact: bool = True,
 ) -> str:
@@ -381,34 +376,6 @@ def dispatch_ass_edit(
         if not shapes_json or not family or not output_path:
             return _err_json("missing_arg", "shapes_json, family, and output_path are required for ass2ttf", field_path="$")
         return _run_cli("ass_tools.py", ["ass2ttf", "--shapes-json", shapes_json, "--family", family, "--output", output_path, "--upem", str(upem)], compact=compact)
-    if action == "organize":
-        if not ass_path or not output_path:
-            return _err_json("missing_arg", "ass_path and output_path are required for organize", field_path="$")
-        argv = ["organize", ass_path, "--output", output_path, "--fold-style", fold_style, "--lang", lang]
-        if nest_subgroups:
-            argv.append("--nest-subgroups")
-        argv.append("--preserve-dialogue-actor" if preserve_dialogue_actor else "--no-preserve-dialogue-actor")
-        if force:
-            argv.append("--force")
-        return _run_cli("ass_organize.py", argv, compact=compact)
-    if action == "organize_lint":
-        if not ass_path:
-            return _err_json("missing_arg", "ass_path is required for organize_lint", field_path="$.ass_path")
-        argv = ["lint", ass_path]
-        if strict:
-            argv.append("--strict")
-        return _run_cli("ass_organize.py", argv, compact=compact)
-    if action == "inspect_folds":
-        if not ass_path:
-            return _err_json("missing_arg", "ass_path is required for inspect_folds", field_path="$.ass_path")
-        return _run_cli("ass_organize.py", ["inspect-folds", ass_path], compact=compact)
-    if action == "strip_folds":
-        if not ass_path or not output_path:
-            return _err_json("missing_arg", "ass_path and output_path are required for strip_folds", field_path="$")
-        argv = ["strip-folds", ass_path, "--output", output_path]
-        if force:
-            argv.append("--force")
-        return _run_cli("ass_organize.py", argv, compact=compact)
     # optimize
     if not ass_path or not output_path:
         return _err_json("missing_arg", "ass_path and output_path are required for optimize", field_path="$")
@@ -624,34 +591,6 @@ def dispatch_ass_motion(
         if extra_args:
             argv.extend(extra_args)
         return _run_cli("motion_studio.py", argv, compact=compact)
-    if action == "surface_warp":
-        allowed_sub = ("mesh-track", "project", "adhere", "shade-fbf")
-        if not subcmd or subcmd not in allowed_sub:
-            return _err_json("missing_arg", f"subcmd ({', '.join(allowed_sub)}) is required for surface_warp", field_path="$.subcmd")
-        argv = [subcmd]
-        if spec_json and subcmd != "mesh-track":
-            argv.append(spec_json)
-        if output_ass and subcmd != "mesh-track":
-            argv.extend(["--output-ass", output_ass])
-        if output_path:
-            argv.extend(["--output", output_path])
-        if force:
-            argv.append("--force")
-        if extra_args:
-            argv.extend(extra_args)
-        return _run_cli("surface_warp.py", argv, compact=compact)
-    if action == "object_clip":
-        allowed_sub = ("probe", "segment", "apply", "qa")
-        if not subcmd or subcmd not in allowed_sub:
-            return _err_json("missing_arg", f"subcmd ({', '.join(allowed_sub)}) is required for object_clip", field_path="$.subcmd")
-        argv = [subcmd]
-        if output_path and subcmd in ("segment", "apply"):
-            argv.extend(["--output", output_path])
-        if force and subcmd in ("segment", "apply", "qa"):
-            argv.append("--force")
-        if extra_args:
-            argv.extend(extra_args)
-        return _run_cli("object_clip.py", argv, compact=compact)
     # tps_warp | per_char_warp | fold_shading
     cli_subcmd = {"tps_warp": "tps-warp", "per_char_warp": "per-char-warp", "fold_shading": "fold-shading"}[action]
     if not spec_json:
@@ -885,11 +824,6 @@ def create_mcp_server():
         max_px_err: float = 0.25,
         verify_rgba: bool = False,
         report_path: str | None = None,
-        nest_subgroups: bool = False,
-        fold_style: str = "aegisub",
-        lang: str = "vi",
-        preserve_dialogue_actor: bool = True,
-        strict: bool = False,
         force: bool = False,
         compact: bool = True,
     ) -> str:
@@ -900,8 +834,6 @@ def create_mcp_server():
             shapes_json=shapes_json, family=family, upem=upem,
             prune_invisible=prune_invisible, coalesce_gradients=coalesce_gradients,
             max_px_err=max_px_err, verify_rgba=verify_rgba, report_path=report_path,
-            nest_subgroups=nest_subgroups, fold_style=fold_style, lang=lang,
-            preserve_dialogue_actor=preserve_dialogue_actor, strict=strict,
             force=force, compact=compact,
         )
 
