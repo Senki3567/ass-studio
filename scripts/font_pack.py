@@ -408,6 +408,7 @@ def _load_agent_io():
             import agent_io as _aio
             return _aio
         except ImportError:
+            import os as _os
             class _FallbackAIO:
                 @staticmethod
                 def add_agent_flags(p):
@@ -415,7 +416,7 @@ def _load_agent_io():
                     p.add_argument("--schema", action="store_true", default=False)
                 @staticmethod
                 def is_compact(flag=False):
-                    return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+                    return bool(flag) or _os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
                 @classmethod
                 def maybe_emit_schema(cls, argv, script_name, parser, *, examples=None):
                     toks = list(sys.argv[1:] if argv is None else argv)
