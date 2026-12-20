@@ -333,7 +333,7 @@ class TestCrossTrackIntegration(unittest.TestCase):
             z_base[inside] = 1.8 - 0.5 * np.sqrt(radius ** 2 - r2[inside]) / radius
             raw16 = np.clip(np.round((z_base - 1.0) / 1e-4), 0, 65535).astype(np.uint16)
             for i in range(2):
-                Image.fromarray(raw16, mode="I;16").save(depth_dir / f"depth_{i:04d}.png")
+                Image.fromarray(raw16).save(depth_dir / f"depth_{i:04d}.png")
 
             # 2. surface_depth_worker.py -> ass-studio.surface-depth.v1 JSON
             depth_json = td_p / "surface_depth.json"

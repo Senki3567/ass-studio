@@ -50,6 +50,25 @@ def _replay_ops(pen, ops: list[list]) -> None:
             pen.endPath()
 
 
+def _clean_glyph_outline(g: fontforge.glyph, *, is_distressed: bool = False, simplify_err: float = 0.0) -> None:
+    """Normalize winding, insert missing extrema, optionally simplify, and round coordinates."""
+    if not is_distressed:
+        g.correctDirection()
+        try:
+            g.addExtrema()
+        except Exception:
+            pass
+        if simplify_err > 0.0:
+            try:
+                g.simplify(float(simplify_err), ("setstarttoextremum",))
+            except Exception:
+                pass
+        try:
+            g.round()
+        except Exception:
+            pass
+
+
 def _run_offset_contour(font: fontforge.font, ops: list[list], delta_r: float) -> list[list]:
     if abs(delta_r) < 1.0:
         return ops
@@ -76,7 +95,7 @@ def _run_offset_contour(font: fontforge.font, ops: list[list], delta_r: float) -
         return ops
     g.layers[1] = out_layer
     g.removeOverlap()
-    g.correctDirection()
+    _clean_glyph_outline(g, is_distressed=False, simplify_err=0.8)
     if len(g.layers[1]) == 0:
         return ops
     rec = _OpsRecorder()
@@ -93,7 +112,7 @@ def _run_weld(font: fontforge.font, contours_ops: list[list[list]]) -> list[list
     pen = None
     g.correctDirection()
     g.removeOverlap()
-    g.correctDirection()
+    _clean_glyph_outline(g, is_distressed=False)
     if len(g.layers[1]) == 0:
         flat = []
         for ops in contours_ops:
@@ -173,6 +192,7 @@ def _run_weld_union(
             layer += c2
     gb.layers[1] = layer
     gb.removeOverlap()
+    _clean_glyph_outline(gb, is_distressed=is_distressed)
     if len(gb.layers[1]) == 0:
         flat = []
         for ops in base_ops + add_ops:
@@ -204,7 +224,7 @@ def _run_exclude(
     gc.exclude(gb.layers[1])
     if not is_distressed:
         gc.removeOverlap()
-        gc.correctDirection()
+        _clean_glyph_outline(gc, is_distressed=False)
     if len(gc.layers[1]) == 0:
         rec = _OpsRecorder()
         gb.draw(rec)
@@ -254,7 +274,6 @@ def _run_hollow_mark(
     if wall_w < 1.5 or not outer_ops:
         return outer_ops
 
-    # Erode outer contours individually or merged
     inner_ops = _run_offset_contour(font, outer_ops, -wall_w)
     if not inner_ops:
         return outer_ops
@@ -265,7 +284,6 @@ def _run_hollow_mark(
     if len(gi.layers[1]) == 0:
         return outer_ops
 
-    # Check that inner cutout didn't vanish or exceed outer
     obb = go.boundingBox()
     ibb = gi.boundingBox()
     o_area = max(1.0, (obb[2] - obb[0]) * (obb[3] - obb[1]))
@@ -282,7 +300,6 @@ def _run_hollow_mark(
         _replay_ops(pe, outer_ops)
         _replay_ops(pe, shifted_ops)
         pe = None
-        # Force all additive shadow contours CW BEFORE removeOverlap() so FontForge unions instead of XORing
         fixed_ext = fontforge.layer()
         for c in go_ext.layers[1]:
             c2 = c.dup()
@@ -297,7 +314,7 @@ def _run_hollow_mark(
 
     gi.exclude(outer_target)
     gi.removeOverlap()
-    gi.correctDirection()
+    _clean_glyph_outline(gi, is_distressed=False)
     if len(gi.layers[1]) == 0:
         return outer_ops
     rec = _OpsRecorder()
@@ -333,7 +350,7 @@ def _run_weld_union_hollow(
         layer += c2
     gb.layers[1] = layer
     gb.removeOverlap()
-    gb.correctDirection()
+    _clean_glyph_outline(gb, is_distressed=False)
     if len(gb.layers[1]) == 0:
         return merged_ops
     rec = _OpsRecorder()
@@ -347,7 +364,7 @@ def _run_import_svg(font: fontforge.font, svg_path: str) -> list[list]:
     g.clear()
     g.importOutlines(svg_path)
     g.removeOverlap()
-    g.correctDirection()
+    _clean_glyph_outline(g, is_distressed=False)
     rec = _OpsRecorder()
     g.draw(rec)
     return rec.ops

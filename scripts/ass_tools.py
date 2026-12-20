@@ -1435,6 +1435,7 @@ def main(argv=None):
     fbf_p.add_argument('--style', help='Target style (default: all styles)')
     fbf_p.add_argument('--output', required=True, help='Output candidate ASS file')
     fbf_p.add_argument('--encoding')
+    fbf_p.add_argument('--force', action='store_true', help='Overwrite existing output file')
 
     fsub_p = sub.add_parser('font-subset', help='Subset fonts to exact glyphs used in an ASS script (preserving OpenType GPOS/GSUB/mark)')
     fsub_p.add_argument('ass')
@@ -1448,6 +1449,7 @@ def main(argv=None):
     a2t_p.add_argument('--family', required=True, help='Output TrueType font family name')
     a2t_p.add_argument('--output', required=True, help='Output .ttf path')
     a2t_p.add_argument('--upem', type=int, default=1000)
+    a2t_p.add_argument('--force', action='store_true', help='Overwrite existing output font')
 
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -1497,15 +1499,85 @@ def main(argv=None):
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
-    agent_io.add_schema_arg(edit)
+        agent_io.add_schema_arg(_sp)
+
+    _at_schemas = {
+        'inspect': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py inspect',
+            'required_args': ['ass'],
+            'optional_flags': ['--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py inspect ep.ass --compact',
+        },
+        'patch': _PATCH_PLAN_SCHEMA,
+        'compare': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py compare',
+            'required_args': ['before', 'after'],
+            'optional_flags': ['--allowed-fields', '--style-fingerprint', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py compare before.ass after.ass --allowed-fields Effect --compact',
+        },
+        'lint-tags': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py lint-tags',
+            'required_args': ['ass'],
+            'optional_flags': ['--max-vel-ratio', '--strict', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py lint-tags ep.ass --strict --compact',
+        },
+        'timing-qc': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py timing-qc',
+            'required_args': ['ass'],
+            'optional_flags': ['--styles', '--cuts-ms', '--bleed-scene-cuts', '--max-cps', '--min-duration-ms', '--min-gap-ms', '--cut-bleed-ms', '--include-non-dialogue', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py timing-qc ep.ass --styles Default --compact',
+        },
+        'font-audit': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py font-audit',
+            'required_args': ['ass'],
+            'optional_flags': ['--font-dir', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py font-audit ep.ass --font-dir Fonts/ --compact',
+        },
+        'series-audit': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py series-audit',
+            'required_args': ['ass_files'],
+            'optional_flags': ['--fail-on-style-conflict', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py series-audit ep01.ass ep02.ass --compact',
+        },
+        'sync-fbf': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py sync-fbf',
+            'required_args': ['ass', '--offset-frames', '--output'],
+            'optional_flags': ['--fps', '--rounding', '--style', '--encoding', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py sync-fbf in.ass --offset-frames 24 --output out.ass --compact',
+        },
+        'font-subset': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py font-subset',
+            'required_args': ['ass', '--font-dir', '--out-dir'],
+            'optional_flags': ['--rename-prefix', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py font-subset ep.ass --font-dir Fonts/ --out-dir subset/ --compact',
+        },
+        'ass2ttf': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py ass2ttf',
+            'required_args': ['--shapes-json', '--family', '--output'],
+            'optional_flags': ['--upem', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py ass2ttf --shapes-json shapes.json --family SignShapes --output shapes.ttf --compact',
+        },
+    }
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] in _at_schemas and '--schema' in raw_argv[1:] and set(raw_argv[1:]).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(_at_schemas[raw_argv[0]], compact=('--compact' in raw_argv[1:]))
 
     args = p.parse_args(argv)
+    if getattr(args, 'schema', False) and args.command in _at_schemas:
+        return agent_io.emit_schema(_at_schemas[args.command], compact=args.compact)
     try:
         if args.command == 'inspect':
             result = Document.read(args.ass, args.encoding).inventory()
         elif args.command == 'patch':
-            if getattr(args, 'schema', False):
-                return agent_io.emit_schema(_PATCH_PLAN_SCHEMA, compact=args.compact)
             if not args.ass or not args.plan or not args.output:
                 return agent_io.emit_error(
                     'missing_required_arguments',

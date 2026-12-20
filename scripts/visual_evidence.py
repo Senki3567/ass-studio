@@ -74,6 +74,35 @@ def parse_roi_xywh(value):
     return (x, y, x + w, y + h)
 
 
+def _parse_roi_xywh_tuple(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        if len(value) != 4:
+            raise ValueError(f'Invalid ROI {value!r}; expected 4 integers (x,y,w,h)')
+        x, y, w, h = (int(round(float(v))) for v in value)
+    else:
+        parts = [part.strip() for part in str(value).split(',')]
+        if len(parts) != 4:
+            raise ValueError(f'Invalid ROI {value!r}; use x,y,w,h')
+        try:
+            x, y, w, h = (int(round(float(part))) for part in parts)
+        except ValueError as exc:
+            raise ValueError(f'Invalid ROI {value!r}; x,y,w,h must be integers') from exc
+    if w <= 0 or h <= 0:
+        raise ValueError('ROI width and height must be positive')
+    return (x, y, w, h)
+
+
+def _clip_roi_xywh(roi_xywh, fw, fh):
+    rx0, ry0, rw0, rh0 = roi_xywh
+    x0 = max(0, min(fw - 1, int(rx0)))
+    y0 = max(0, min(fh - 1, int(ry0)))
+    x1 = max(x0 + 1, min(fw, int(rx0) + int(rw0)))
+    y1 = max(y0 + 1, min(fh, int(ry0) + int(rh0)))
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
 def parse_roi_spec(spec):
     if spec is None:
         return None
@@ -469,7 +498,7 @@ def make_sheet(manifest, output, roi=None, columns=3, width=480, render_report=N
                          'raw': raw_path, 'overlay': overlay_path})
     if len({row['frame'] for row in prepared}) != len(prepared):
         raise ValueError('Duplicate frame indices in manifest')
-    crop = checked_roi(roi, native_size)
+    crop = checked_roi(parse_roi_spec(roi), native_size)
     want_scaffold = (ruler_grid is not None) or bool(trail_pts) or bool(loaded_som_marks)
     outputs = [folder/'sheet.png', folder/'evidence.json']
     if want_scaffold:
@@ -1379,36 +1408,81 @@ def _normalize_color_matrix(color_space):
     return 'unknown'
 
 
-def _save_audit_strip(pairs, out_path):
+def _draw_native_grid_pil(tile, rx, ry, zoom, step, draw_cls, font):
+    """Draw translucent native-coordinate ruler grid onto a zoomed PIL RGB tile."""
+    if step <= 0:
+        return tile
+    draw = draw_cls.Draw(tile)
+    w, h = tile.size
+    rw = max(1, w // zoom)
+    rh = max(1, h // zoom)
+    first_x = ((rx + step - 1) // step) * step
+    for gx in range(first_x, rx + rw, step):
+        lx = (gx - rx) * zoom
+        if 0 <= lx < w:
+            draw.line([(lx, 0), (lx, h - 1)], fill=(0, 210, 220), width=1)
+            draw.text((lx + 2, 2), str(gx), fill=(255, 255, 80), font=font)
+    first_y = ((ry + step - 1) // step) * step
+    for gy in range(first_y, ry + rh, step):
+        ly = (gy - ry) * zoom
+        if 0 <= ly < h:
+            draw.line([(0, ly), (w - 1, ly)], fill=(0, 210, 220), width=1)
+            draw.text((2, max(2, ly + 2)), str(gy), fill=(255, 255, 80), font=font)
+    return tile
+
+
+def _save_audit_strip(pairs, out_path, roi=None, zoom=1, grid_step=0):
     Image, ImageDraw, ImageFont = imaging()
     gap = 8
     header_h = 20
     np = _numpy()
+    z = max(1, min(8, int(zoom)))
+    gstep = max(0, int(grid_step))
     rows = []
     max_row_w = 0
+    clamped_roi = None
     for idx, raw_p, burn_p in pairs:
         with Image.open(raw_p) as r_im, Image.open(burn_p) as b_im:
             r_rgb = r_im.convert('RGB')
             b_rgb = b_im.convert('RGB')
             if r_rgb.size != b_rgb.size:
                 raise ValueError('Audit raw and burned frame dimensions differ')
+            fw, fh = r_rgb.size
+            rx, ry, rw, rh = 0, 0, fw, fh
+            if roi is not None:
+                rx, ry, rw, rh = _clip_roi_xywh(_parse_roi_xywh_tuple(roi), fw, fh)
+                clamped_roi = [rx, ry, rw, rh]
+                r_rgb = r_rgb.crop((rx, ry, rx + rw, ry + rh))
+                b_rgb = b_rgb.crop((rx, ry, rx + rw, ry + rh))
             diff = np.abs(np.asarray(r_rgb, dtype=np.float32) - np.asarray(b_rgb, dtype=np.float32))
             heat = np.rint(np.clip(diff.max(axis=2) * 8.0, 0, 255)).astype(np.uint8)
             d_rgb = Image.fromarray(heat, mode='L').convert('RGB')
-            rows.append((idx, r_rgb, b_rgb, d_rgb, float(diff.mean()), float(diff.max())))
+            if z > 1:
+                resample = getattr(getattr(Image, 'Resampling', Image), 'NEAREST')
+                new_sz = (r_rgb.width * z, r_rgb.height * z)
+                r_rgb = r_rgb.resize(new_sz, resample=resample)
+                b_rgb = b_rgb.resize(new_sz, resample=resample)
+                d_rgb = d_rgb.resize(new_sz, resample=resample)
+            if gstep > 0:
+                font_g = ImageFont.load_default()
+                r_rgb = _draw_native_grid_pil(r_rgb, rx, ry, z, gstep, ImageDraw, font_g)
+                b_rgb = _draw_native_grid_pil(b_rgb, rx, ry, z, gstep, ImageDraw, font_g)
+            rows.append((idx, r_rgb, b_rgb, d_rgb, float(diff.mean()), float(diff.max()), clamped_roi))
             max_row_w = max(max_row_w, r_rgb.width * 3 + gap * 4)
     total_h = gap + sum(header_h + r[1].height + gap for r in rows)
     if max_row_w * total_h > 80_000_000:
-        raise ValueError('Audit crop strip exceeds 80M pixels; choose fewer --audit-frames')
+        raise ValueError('Audit crop strip exceeds 80M pixels; choose fewer --audit-frames or smaller --roi/--zoom')
     strip = Image.new('RGB', (max_row_w, total_h), '#171b22')
     draw = ImageDraw.Draw(strip)
     font = ImageFont.load_default()
     y = gap
-    for idx, r_rgb, b_rgb, d_rgb, mae, _ in rows:
+    roi_tag = f' ROI {clamped_roi[0]},{clamped_roi[1]},{clamped_roi[2]},{clamped_roi[3]}' if clamped_roi else ''
+    z_tag = f' {z}x' if z > 1 else ''
+    for idx, r_rgb, b_rgb, d_rgb, mae, _, _ in rows:
         w, h = r_rgb.size
         for col, (label, tile) in enumerate([
-            (f'f{idx} raw', r_rgb),
-            (f'f{idx} burned', b_rgb),
+            (f'f{idx} raw{roi_tag}{z_tag}', r_rgb),
+            (f'f{idx} burned{z_tag}', b_rgb),
             (f'f{idx} diff 8x (MAE {mae:.2f})', d_rgb),
         ]):
             x = gap + col * (w + gap)
@@ -1420,14 +1494,17 @@ def _save_audit_strip(pairs, out_path):
     return [{'frame_index_0based': int(r[0]), 'mae_rgb_255': r[4], 'max_diff_rgb_255': r[5]} for r in rows]
 
 
-def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_out=None,
-                 matrix='auto', force=False, tonemap='off', tonemap_npl=100):
+def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, crop_out=None,
+                 matrix='auto', force=False, tonemap='off', tonemap_npl=100,
+                 roi=None, zoom=None, grid_step=0):
     ass_path = Path(ass_file).resolve()
     video_path = Path(video).resolve()
-    out_path = Path(out).resolve()
+    out_path = Path(out).resolve() if out else None
     font_dir_path = Path(font_dir).resolve() if font_dir else None
     crop_out_path = Path(crop_out).resolve() if crop_out else None
 
+    if out_path is None and crop_out_path is None:
+        raise ValueError('preview-burn requires --out <preview.mp4> and/or --crop-out <audit.png>')
     if not ass_path.is_file():
         raise ValueError(f'ASS file does not exist: {ass_file}')
     if not video_path.is_file():
@@ -1438,6 +1515,9 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         raise ValueError('--matrix must be bt709, bt601, or auto')
     if tonemap not in ('off', 'auto'):
         raise ValueError('--tonemap must be off or auto')
+    parsed_roi = list(_parse_roi_xywh_tuple(roi)) if roi is not None else None
+    eff_zoom = (2 if parsed_roi is not None else 1) if zoom is None else max(1, min(8, int(zoom)))
+    eff_grid = max(0, int(grid_step or 0))
 
     frames_to_audit = None
     if audit_frames is not None:
@@ -1447,7 +1527,7 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
     elif crop_out_path is not None:
         frames_to_audit = [0]
 
-    outputs = [out_path] + ([crop_out_path] if crop_out_path is not None else [])
+    outputs = ([out_path] if out_path is not None else []) + ([crop_out_path] if crop_out_path is not None else [])
     protected = [ass_path, video_path] + ([font_dir_path] if font_dir_path is not None else [])
     preflight(outputs, protected, force)
 
@@ -1565,7 +1645,7 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         except (OSError, subprocess.TimeoutExpired):
             ffmpeg_version = ''
 
-        out_ext = out_path.suffix if re.fullmatch(r'\.[A-Za-z0-9]{1,8}', out_path.suffix) else '.mp4'
+        out_ext = (out_path.suffix if out_path is not None and re.fullmatch(r'\.[A-Za-z0-9]{1,8}', out_path.suffix) else '.mp4')
         staged_out = tmp / f'burned{out_ext}'
         cmd = [
             'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error',
@@ -1581,12 +1661,16 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         if proc.returncode != 0:
             raise ValueError('ffmpeg preview-burn failed:\n' + proc.stderr[-4000:])
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(staged_out), str(out_path))
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(staged_out), str(out_path))
+            burned_verify_src = out_path
+        else:
+            burned_verify_src = staged_out
 
         if frames_to_audit is not None:
             burned_link = tmp / f'verify{out_ext}'
-            os.symlink(out_path, burned_link)
+            os.symlink(burned_verify_src, burned_link)
             raw_dir = tmp / 'audit_raw'
             burn_dir = tmp / 'audit_burn'
             raw_rep = video_frames.extract(vid_link, frames_to_audit, raw_dir, force=True, tonemap=tonemap, tonemap_npl=tonemap_npl)
@@ -1596,13 +1680,23 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
                 for r, b in zip(raw_rep['frames'], burn_rep['frames'])
             ]
             if crop_out_path is not None:
-                audit_records = _save_audit_strip(pairs, crop_out_path)
+                audit_records = _save_audit_strip(
+                    pairs, crop_out_path,
+                    roi=parsed_roi, zoom=eff_zoom, grid_step=eff_grid,
+                )
             else:
                 Image, _, _ = imaging()
                 np = _numpy()
                 for idx, rp, bp in pairs:
                     with Image.open(rp) as ri, Image.open(bp) as bi:
-                        diff = np.abs(np.asarray(ri.convert('RGB'), dtype=np.float32) - np.asarray(bi.convert('RGB'), dtype=np.float32))
+                        r_im = ri.convert('RGB')
+                        b_im = bi.convert('RGB')
+                        if parsed_roi is not None:
+                            fw, fh = r_im.size
+                            rx, ry, rw, rh = _clip_roi_xywh(parsed_roi, fw, fh)
+                            r_im = r_im.crop((rx, ry, rx + rw, ry + rh))
+                            b_im = b_im.crop((rx, ry, rx + rw, ry + rh))
+                        diff = np.abs(np.asarray(r_im, dtype=np.float32) - np.asarray(b_im, dtype=np.float32))
                         audit_records.append({
                             'frame_index_0based': int(idx),
                             'mae_rgb_255': float(diff.mean()),
@@ -1615,7 +1709,7 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         'schema': 'ass-studio.preview-burn.v1',
         'ass': str(ass_path),
         'video': str(video_path),
-        'out': str(out_path),
+        'out': str(out_path) if out_path is not None else None,
         'font_dir': str(font_dir_path) if font_dir_path is not None else None,
         'requested_matrix': matrix,
         'tonemap_requested': tonemap,
@@ -1638,13 +1732,16 @@ def preview_burn(ass_file, video, out, font_dir=None, audit_frames=None, crop_ou
         'filter_vf': vf,
         'warnings': warnings,
         'audit_frames': audit_records,
+        'roi': parsed_roi,
+        'zoom': eff_zoom,
+        'grid_step': eff_grid,
         'crop_out': str(crop_out_path) if crop_out_path is not None else None,
     }
 
 
 def _normalize_compare_roi_argv(argv):
     tokens = list(argv)
-    if not tokens or tokens[0] != 'compare':
+    if not tokens or tokens[0] not in ('compare', 'sheet'):
         return tokens
     out = []
     i = 0
@@ -1663,6 +1760,107 @@ def _normalize_compare_roi_argv(argv):
     return out
 
 
+def ruler_crop(
+    image_path,
+    output_path,
+    roi=None,
+    zoom=3,
+    grid_step=0,
+    sample_points=None,
+    patch_radius=2,
+    force=False,
+):
+    """Agent-First visual measurement primitive: zoomed ROI with native-coord ruler grid & ASS color sampling."""
+    import cv2
+    import numpy as np
+
+    src_p = Path(image_path).resolve()
+    out_p = Path(output_path).resolve()
+    preflight([out_p], [src_p], force)
+    im = cv2.imread(str(src_p), cv2.IMREAD_COLOR)
+    if im is None:
+        raise ValueError(f"Could not read image: {src_p}")
+    h, w = im.shape[:2]
+
+    if roi is not None:
+        rx, ry, rw, rh = _clip_roi_xywh(_parse_roi_xywh_tuple(roi), w, h)
+    else:
+        rx, ry, rw, rh = 0, 0, w, h
+
+    z = max(1, min(8, int(zoom)))
+    step = int(grid_step)
+    if step <= 0:
+        max_dim = max(rw, rh)
+        step = 10 if max_dim <= 120 else (20 if max_dim <= 360 else (50 if max_dim <= 900 else 100))
+
+    crop = im[ry:ry + rh, rx:rx + rw].copy()
+    zoomed = cv2.resize(crop, (rw * z, rh * z), interpolation=cv2.INTER_NEAREST)
+
+    # Draw native-coordinate ruler grid
+    first_x = ((rx + step - 1) // step) * step
+    for gx in range(first_x, rx + rw, step):
+        lx = (gx - rx) * z
+        cv2.line(zoomed, (lx, 0), (lx, zoomed.shape[0] - 1), (0, 215, 225), 1)
+        cv2.putText(zoomed, str(gx), (lx + 2, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 255), 1, cv2.LINE_AA)
+
+    first_y = ((ry + step - 1) // step) * step
+    for gy in range(first_y, ry + rh, step):
+        ly = (gy - ry) * z
+        cv2.line(zoomed, (0, ly), (zoomed.shape[1] - 1, ly), (0, 215, 225), 1)
+        cv2.putText(zoomed, str(gy), (2, max(12, ly - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 255), 1, cv2.LINE_AA)
+
+    samples = []
+    if sample_points:
+        pr = max(0, int(patch_radius))
+        for idx, tok in enumerate(str(sample_points).split(";"), start=1):
+            tok = tok.strip()
+            if not tok:
+                continue
+            xy = [int(round(float(v.strip()))) for v in tok.split(",")]
+            if len(xy) != 2:
+                raise ValueError(f"Expected point x,y in --sample-points, got {tok!r}")
+            px, py = max(0, min(w - 1, xy[0])), max(0, min(h - 1, xy[1]))
+            x0, x1 = max(0, px - pr), min(w, px + pr + 1)
+            y0, y1 = max(0, py - pr), min(h, py + pr + 1)
+            patch = im[y0:y1, x0:x1]
+            mb, mg, mr = [int(round(v)) for v in np.median(patch.reshape(-1, 3), axis=0)]
+            lab_px = cv2.cvtColor(np.uint8([[[mb, mg, mr]]]), cv2.COLOR_BGR2Lab)[0, 0].tolist()
+            ass_hex = f"&H{mb:02X}{mg:02X}{mr:02X}&"
+            samples.append({
+                "id": f"S{idx}",
+                "x": px,
+                "y": py,
+                "rgb": [mr, mg, mb],
+                "bgr": [mb, mg, mr],
+                "lab": lab_px,
+                "ass_color": ass_hex,
+            })
+            if rx <= px < rx + rw and ry <= py < ry + rh:
+                sx, sy = (px - rx) * z + z // 2, (py - ry) * z + z // 2
+                cv2.drawMarker(zoomed, (sx, sy), (80, 255, 120), cv2.MARKER_CROSS, 12, 2, cv2.LINE_AA)
+                cv2.putText(zoomed, f"S{idx}", (sx + 6, max(14, sy - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 255, 120), 1, cv2.LINE_AA)
+
+    # Clean dedicated top header strip (never covers ROI pixels)
+    hh = 28
+    framed = np.zeros((zoomed.shape[0] + hh, zoomed.shape[1], 3), dtype=np.uint8)
+    framed[:hh, :] = (24, 26, 32)
+    framed[hh:, :] = zoomed
+    hdr = f"ROI {rx},{ry},{rw},{rh} | zoom {z}x | grid {step}px | src {w}x{h}"
+    cv2.putText(framed, hdr, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (238, 242, 248), 1, cv2.LINE_AA)
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_p), framed)
+    return {
+        "schema": "ass-studio.ruler-crop.v1",
+        "source": str(src_p),
+        "output": str(out_p),
+        "source_size": [int(w), int(h)],
+        "roi": [int(rx), int(ry), int(rw), int(rh)],
+        "zoom": int(z),
+        "grid_step": int(step),
+        "samples": samples,
+    }
+
 def main(argv=None):
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     norm_argv = _normalize_compare_roi_argv(raw_argv)
@@ -1673,7 +1871,7 @@ def main(argv=None):
     sheet.add_argument('manifest');sheet.add_argument('--render-report');sheet.add_argument('--points-csv')
     sheet.add_argument('--ass-offset-ms',type=int,default=0)
     sheet.add_argument('--columns',type=int,default=3);sheet.add_argument('--width',type=int,default=480)
-    sheet.add_argument('--roi',type=int,nargs=4,metavar=('LEFT','TOP','RIGHT','BOTTOM'))
+    sheet.add_argument('--roi',type=str,metavar='X,Y,W,H',help='ROI as x,y,w,h (or legacy 4 ints LEFT TOP RIGHT BOTTOM)')
     sheet.add_argument('--ruler-grid',type=int,nargs='?',const=100,default=None,help='Save companion sheet_scaffold.png with translucent Axis-Grid coordinate ruler (step in native px, default 100)')
     sheet.add_argument('--motion-trail',default=None,help='Overlay Motion-as-Prompt trajectory on sheet_scaffold.png from track JSON or ASS file')
     sheet.add_argument('--som-marks',default=None,help='JSON file of Set-of-Mark annotations to draw on sheet_scaffold.png')
@@ -1709,9 +1907,9 @@ def main(argv=None):
 
     calib=commands.add_parser('blur-calib')
     calib.add_argument('--blurs',nargs='+',required=True,help='Blur values (comma-separated or space-separated)')
-    calib.add_argument('--playres',default='1920x1080')
+    calib.add_argument('--playres','--play-res',dest='playres',default='1920x1080',help='ASS PlayRes WxH (default 1920x1080)')
     calib.add_argument('--size',default='1920x1080')
-    calib.add_argument('--storage-size',default=None,help='Optional libass storage size (defaults to --playres)')
+    calib.add_argument('--storage-size',default=None,help='Optional libass storage size (defaults to --play-res)')
     calib.add_argument('--scaled-border',choices=('yes','no'),default='yes')
     calib.add_argument('--bar-width',type=int,default=160)
     calib.add_argument('--target-sigma',type=float,default=None)
@@ -1721,14 +1919,27 @@ def main(argv=None):
     burn=commands.add_parser('preview-burn')
     burn.add_argument('ass')
     burn.add_argument('--video',required=True)
-    burn.add_argument('--out',required=True)
+    burn.add_argument('--out',default=None,help='Optional burned preview video path (required unless --crop-out is given)')
     burn.add_argument('--font-dir',default=None)
     burn.add_argument('--audit-frames',default=None,help='Comma-separated 0-based frame indices to audit')
-    burn.add_argument('--crop-out',default=None,metavar='OUT_PNG')
+    burn.add_argument('--crop-out',default=None,metavar='OUT_PNG',help='Save raw/burned/diff audit strip PNG (supports --roi and --zoom for 1-shot 2x QA)')
+    burn.add_argument('--roi',default=None,metavar='X,Y,W,H',help='Optional ROI x,y,w,h to crop audit strip around the sign/occluder')
+    burn.add_argument('--zoom',type=int,default=None,help='Nearest-neighbor zoom factor for --crop-out (1..8; defaults to 2 when --roi is set, else 1)')
+    burn.add_argument('--grid-step',type=int,default=0,help='Optional native pixel ruler grid step on --crop-out (0=off)')
     burn.add_argument('--matrix',choices=('bt709','bt601','auto'),default='auto')
     burn.add_argument('--tonemap',choices=('off','auto'),default='off',help='HDR->BT.709 Hable tone-mapping before ASS burn')
     burn.add_argument('--tonemap-npl',type=int,default=100)
     burn.add_argument('--force',action='store_true')
+
+    rc=commands.add_parser('ruler-crop',help='Zoomed ROI with native-coord ruler grid and ASS color sampling for direct Agent authoring')
+    rc.add_argument('image',help='Source frame/image PNG path')
+    rc.add_argument('--roi',default=None,help='ROI x,y,w,h in native video coordinates')
+    rc.add_argument('--zoom',type=int,default=3,help='Nearest-neighbor zoom factor (1..8, default 3)')
+    rc.add_argument('--grid-step',type=int,default=0,help='Native pixel grid interval (0=auto)')
+    rc.add_argument('--sample-points','--points',dest='sample_points',default=None,help='Optional semicolon-separated x,y points to sample ASS &HBBGGRR& colors')
+    rc.add_argument('--patch-radius',type=int,default=2,help='Median patch radius in px around each sample point (default 2)')
+    rc.add_argument('--output',required=True,help='Output ruler PNG path')
+    rc.add_argument('--force',action='store_true')
 
     scripts_dir=str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -1820,15 +2031,22 @@ def main(argv=None):
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'visual_evidence.py blur-calib',
             'required_args': ['--blurs'],
-            'optional_flags': ['--playres', '--size', '--storage-size', '--scaled-border', '--bar-width', '--target-sigma', '--report', '--force', '--compact'],
-            'minimal_example': 'python3 scripts/visual_evidence.py blur-calib --blurs 0.5,1,2,4 --playres 1920x1080 --size 1920x1080 --compact',
+            'optional_flags': ['--play-res', '--playres', '--size', '--storage-size', '--scaled-border', '--bar-width', '--target-sigma', '--report', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py blur-calib --blurs 0.5,1,2,4 --play-res 1920x1080 --size 1920x1080 --compact',
         },
         'preview-burn': {
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'visual_evidence.py preview-burn',
-            'required_args': ['ass', '--video', '--out'],
-            'optional_flags': ['--font-dir', '--audit-frames', '--crop-out', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
-            'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --out preview.mp4 --tonemap auto --compact',
+            'required_args': ['ass', '--video', '--out|--crop-out'],
+            'optional_flags': ['--out', '--crop-out', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames 0,24 --roi 1400,60,260,180 --zoom 2 --crop-out qa_2x.png --force --compact',
+        },
+        'ruler-crop': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py ruler-crop',
+            'required_args': ['image', '--output'],
+            'optional_flags': ['--roi', '--zoom', '--grid-step', '--points', '--sample-points', '--patch-radius', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py ruler-crop frame_0001.png --roi 1475,0,175,270 --zoom 3 --points "1610,20;1750,20" --output ruler.png --force --compact',
         },
     }
     _ve_tail = norm_argv[1:]
@@ -1869,10 +2087,15 @@ def main(argv=None):
             report=blur_calib(args.blurs,args.playres,args.size,args.scaled_border,args.bar_width,
                               args.target_sigma,args.storage_size,args.report,args.force)
             agent_io.emit_json(report,compact=args.compact,report_path=args.report)
+        elif args.command=='ruler-crop':
+            report=ruler_crop(args.image,args.output,roi=args.roi,zoom=args.zoom,grid_step=args.grid_step,
+                              sample_points=args.sample_points,patch_radius=args.patch_radius,force=args.force)
+            agent_io.emit_json(report,compact=args.compact)
         else:
             report=preview_burn(args.ass,args.video,args.out,args.font_dir,args.audit_frames,
                                 args.crop_out,args.matrix,args.force,
-                                tonemap=args.tonemap,tonemap_npl=args.tonemap_npl)
+                                tonemap=args.tonemap,tonemap_npl=args.tonemap_npl,
+                                roi=args.roi,zoom=args.zoom,grid_step=args.grid_step)
             agent_io.emit_json(report,compact=args.compact)
         return 0
     except (ValueError,OSError,KeyError,TypeError,InvalidOperation,subprocess.CalledProcessError) as exc:

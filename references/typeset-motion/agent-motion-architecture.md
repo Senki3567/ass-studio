@@ -4,6 +4,16 @@
 
 Công cụ và công thức ở [visual-reasoning.md](visual-reasoning.md), [perspective-motion.md](perspective-motion.md), [geometry-animation.md](geometry-animation.md) và [scene-contract.md](../core/scene-contract.md) được điều phối thống nhất bởi kiến trúc này.
 
+## 0. Ma Trận Chọn Chiến Lược Theo Độ Phức Tạp (Agent-First)
+
+Không ép mọi sign/motion đi qua đủ 4 bước RE + `scene.json` + FBF compiler khi cảnh đơn giản:
+
+| Độ phức tạp cảnh | Chiến lược tối giản khuyên dùng | Cổng nghiệm thu bắt buộc |
+|---|---|---|
+| **Tĩnh / chuyển động tuyến tính nhẹ** (sign đứng yên, `\move`, `\fad`, `\t` 1–2 đoạn) | Dùng `visual_evidence.py ruler-crop` đọc tọa độ/màu → viết trực tiếp 1–5 dòng ASS chuẩn; **không** dựng `motion_graph` hay bake FBF | `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
+| **Pan/zoom/xoay bề mặt rõ ràng** (cần khớp quỹ đạo nhiều frame) | `motion_track.py` (Lớp C) → `motion_studio.py probe`/`compile` cho phần lặp nhiều frame; Agent tự chỉnh anchor, màu nền và biên cut | Soi `qa_2x.png` đầu/giữa/cuối + điểm cực trị vận tốc |
+| **Đa pha / 3D phối cảnh / phi tuyến / KFX nhiều lớp** | Chạy đủ 4-Role Loop + Declarative Motion IR + Coordinate Descent bên dưới | `studio_pipeline.py visual-qa` + `preview-burn --roi --zoom 2` trên 5 trục Perceptual Critic |
+
 ## 1. Phân vai Nội tâm Đa nhân cách (4-Role Cognitive Loop)
 
 Một VLM/LLM không thể nhìn một ảnh raw 1920×1080 rồi viết chính xác hàng trăm dòng tag ASS trong một lượt (one-shot). Để tránh vừa nhìn hình vừa đoán mò tham số, Agent phải tách chu kỳ làm việc thành **4 vai trò độc lập** nối tiếp nhau trong vòng lặp phân tích – tổng hợp (`probe → model → compile → render → critique → revise`):

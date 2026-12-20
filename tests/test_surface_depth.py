@@ -153,7 +153,7 @@ class TestSurfaceDepthCLIAndBridge(unittest.TestCase):
             pts_samples = [(108, 4504.5), (111, 4629.625), (114, 4754.75), (117, 4879.875)]
             for idx, pts_ms in pts_samples:
                 fp = depth_dir / f"depth_{idx:06d}.png"
-                Image.fromarray(u16, mode="I;16").save(fp)
+                Image.fromarray(u16).save(fp)
                 m = np.full((h, w), 255, dtype=np.uint8)
                 # Zero out left strip to verify mask visibility filtering
                 m[:, :120] = 0
@@ -321,7 +321,7 @@ class TestSurfaceDepthCLIAndBridge(unittest.TestCase):
 
             depth_dir = td_p / "d"
             depth_dir.mkdir()
-            Image.fromarray(np.full((24, 32), 30000, dtype=np.uint16), mode="I;16").save(depth_dir / "f000.png")
+            Image.fromarray(np.full((24, 32), 30000, dtype=np.uint16)).save(depth_dir / "f000.png")
             out_j = td_p / "out.json"
             p_run = subprocess.run(
                 [

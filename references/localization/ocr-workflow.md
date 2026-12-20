@@ -1,6 +1,13 @@
 
 # Hardsub OCR ASS-native
 
+## 0. Ma Trận Chọn Chiến Lược Theo Phạm Vi (Agent-First)
+
+| Phạm vi tác vụ | Chiến lược khuyên dùng | Nghiệm thu bắt buộc |
+|---|---|---|
+| **1–5 cue/sign lẻ hoặc vài frame `[UNCERTAIN]`** | Trích đúng frame mục tiêu (`video_frames.py` + `visual_evidence.py ruler-crop`) để Agent đọc trực tiếp từ pixel thật — **không** dựng cả batch manifest nặng | Đối chiếu đúng từng chữ trên ảnh crop gốc; giữ nguyên văn, cấm suy theo EN |
+| **Cả tập / nhiều tập hardsub dài** | Chạy `scripts/ocr_worker.py` (`preflight` → `batch-extract` → Gemini OCR/rescue → checkpoint resume) cho phần lặp hàng trăm cue; Agent chỉ phán xử ngữ nghĩa & review các cue `[UNCERTAIN]` trong `review_report.json` | Kiểm coverage/provenance + rà `[UNCERTAIN]` trên ảnh thật + `ass_tools.py compare` |
+
 ## 1. Invariants
 
 - Workflow này **chỉ xử lý ASS**. Parser/export SRT legacy có thể còn trong script để tương thích cũ nhưng **không thuộc SOP này** và không được mở rộng.

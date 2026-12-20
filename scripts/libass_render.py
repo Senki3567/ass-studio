@@ -66,9 +66,23 @@ def _classify_libass_message(level, text):
     return 'info'
 
 
+def _find_libass_library():
+    """Locate libass shared library via find_library or versioned runtime SONAMEs."""
+    found = ctypes.util.find_library('ass')
+    if found:
+        return found
+    for cand in ('libass.so.9', 'libass.so.5', 'libass.so', 'libass.dylib', 'libass.9.dylib', 'ass.dll', 'libass-9.dll'):
+        try:
+            C.CDLL(cand)
+            return cand
+        except OSError:
+            continue
+    return None
+
+
 class Renderer:
     def __init__(self, size, storage, font_dirs, cache_mb=None, pixel_aspect=0, capture_messages=True):
-        library = ctypes.util.find_library('ass')
+        library = _find_libass_library()
         if not library:
             raise ValueError('libass is unavailable; preserve the ASS and use the target renderer instead')
         self.a = C.CDLL(library)
@@ -366,7 +380,26 @@ def main():
     p.add_argument('--summary-stats', action='store_true', help='Append aggregate summary_stats to JSON report')
     p.add_argument('--fail-on-font-fallback', action='store_true', help='Exit non-zero if libass logs any font fallback or missing glyph')
     agent_io.add_compact_arg(p)
+    if hasattr(agent_io, 'add_schema_arg'):
+        agent_io.add_schema_arg(p)
+    else:
+        p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+    _schema_doc = {
+        'schema': 'ass-studio.cli-schema.v1',
+        'command': 'libass_render.py',
+        'description': 'Portable libass RGBA overlay rendering and CPU profiling at exact timestamps.',
+        'required_args': ['ass', '--size', '--times-ms'],
+        'optional_flags': ['--storage-size', '--pixel-aspect', '--font-dir', '--png-dir', '--report', '--cache-mb', '--fresh', '--summary-stats', '--fail-on-font-fallback', '--force', '--compact'],
+        'minimal_example': 'python3 scripts/libass_render.py ep.ass --size 1920x1080 --times-ms 1000 2000 --png-dir rgba/ --report render.json --compact',
+    }
+    raw_argv = sys.argv[1:]
+    if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(_schema_doc, compact=('--compact' in raw_argv))
+
     args = p.parse_args(); renderer = None
+    if getattr(args, 'schema', False):
+        return agent_io.emit_schema(_schema_doc, compact=args.compact)
     try:
         if not math.isfinite(args.pixel_aspect) or args.pixel_aspect < 0:
             raise ValueError('Pixel aspect must be finite and nonnegative (0 = automatic)')

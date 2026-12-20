@@ -1254,6 +1254,10 @@ def main(argv=None):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
             @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+            @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -1266,13 +1270,37 @@ def main(argv=None):
                 else:
                     print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
+
         agent_io = _AgentIOFallback
+
+    _schema_doc = {
+        'schema': 'ass-studio.cli-schema.v1',
+        'command': 'ass_optimize.py',
+        'required_args': ['--input', '--output'],
+        'optional_flags': [
+            '--max-px-err', '--keep-fbf-actor', '--keep-fbf-layer', '--max-gap-ms',
+            '--verify-rgba', '--ref-res', '--max-mae', '--font-dir', '--verify-samples',
+            '--prune-invisible', '--prune-mode', '--coalesce-gradients', '--report',
+            '--force', '--compact', '--schema',
+        ],
+        'minimal_example': 'python3 scripts/ass_optimize.py --input ep_fbf.ass --output ep_opt.ass --verify-rgba --force --compact',
+    }
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(_schema_doc, compact=('--compact' in raw_argv))
 
     parser.add_argument('--coalesce-gradients', action='store_true', help='Merge adjacent identical-color rectangular \\clip gradient strips')
     parser.add_argument('--report', help='Optional JSON report output path')
     parser.add_argument('--force', action='store_true', help='Overwrite existing output/report')
     agent_io.add_compact_arg(parser)
-    args = parser.parse_args(argv)
+    agent_io.add_schema_arg(parser)
+    args = parser.parse_args(raw_argv)
+    if getattr(args, 'schema', False):
+        return agent_io.emit_schema(_schema_doc, compact=args.compact)
     try:
         src = Path(args.input).resolve()
         dst = Path(args.output).resolve()

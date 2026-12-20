@@ -294,8 +294,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
+        if hasattr(agent_io, "add_schema_arg"):
+            agent_io.add_schema_arg(_sp)
+        else:
+            _sp.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
+
+    _sd_schemas = {
+        "detect": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shot_detect.py detect",
+            "description": "Detect scene cuts via ffmpeg scdet or optional TransNetV2 ONNX.",
+            "required_args": ["video"],
+            "optional_flags": ["--threshold", "--start-s", "--duration-s", "--model", "--output", "--compact"],
+            "minimal_example": "python3 scripts/shot_detect.py detect video.mkv --output cuts.json --compact",
+        },
+        "sync-alass": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shot_detect.py sync-alass",
+            "description": "Sync subtitle timing against reference video/subtitle via alass.",
+            "required_args": ["reference", "input_sub", "output_sub"],
+            "optional_flags": ["--split-penalty", "--no-split", "--alass-bin", "--compact"],
+            "minimal_example": "python3 scripts/shot_detect.py sync-alass ref.mkv in.ass out.ass --compact",
+        },
+    }
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] in _sd_schemas and "--schema" in raw_argv[1:] and set(raw_argv[1:]).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(_sd_schemas[raw_argv[0]], compact=("--compact" in raw_argv[1:]))
 
     args = parser.parse_args(argv)
+    if getattr(args, "schema", False) and args.command in _sd_schemas:
+        return agent_io.emit_schema(_sd_schemas[args.command], compact=args.compact)
     try:
         if args.command == "detect":
             if args.model:

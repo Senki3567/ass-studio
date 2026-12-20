@@ -401,1329 +401,35 @@ def _inject_clip_tag(text: str, clip_tag: str) -> str:
     return "{" + clip_tag + "}" + text
 
 
-def _discover_mask_frames(
-    *,
-    masks_manifest: str | Path | None = None,
-    masks_dir: str | Path | None = None,
-    frames_dir: str | Path | None = None,
-    fps: float = 24000.0 / 1001.0,
-) -> list[dict[str, Any]]:
-    """Resolve mask PNG files paired with frame indices and PTS timestamps."""
-    from motion_track import discover_frames
-
-    frame_meta: dict[int, dict[str, Any]] = {}
-    if frames_dir is not None:
-        for rec in discover_frames(frames_dir, fallback_fps=fps):
-            frame_meta[int(rec["frame_index_0based"])] = rec
-
-    out: list[dict[str, Any]] = []
-    if masks_manifest is not None:
-        mp = Path(masks_manifest).resolve()
-        if not mp.is_file():
-            raise FileNotFoundError(f"Mask manifest not found: {mp}")
-        doc = json.loads(mp.read_text(encoding="utf-8"))
-        entries = doc.get("masks", doc.get("frames", []))
-        if not isinstance(entries, list) or not entries:
-            raise ValueError(f"No mask entries found in manifest: {mp}")
-        for idx, item in enumerate(entries):
-            fi = int(item.get("frame_index_0based", item.get("frame_index", idx)))
-            raw_path = item.get("mask_png") or item.get("mask") or item.get("file")
-            if not raw_path:
-                raise ValueError(f"Mask entry {idx} missing mask_png/file path")
-            fp = Path(raw_path)
-            if not fp.is_absolute():
-                fp = (mp.parent / fp).resolve()
-            if not fp.is_file():
-                raise FileNotFoundError(f"Mask PNG not found: {fp}")
-            raw_alpha = item.get("alpha_png") or item.get("alpha")
-            alpha_fp: Path | None = None
-            if raw_alpha:
-                cand_a = Path(raw_alpha)
-                if not cand_a.is_absolute():
-                    cand_a = (mp.parent / cand_a).resolve()
-                if cand_a.is_file():
-                    alpha_fp = cand_a
-            if "pts_ms" in item and item["pts_ms"] is not None:
-                pts_ms = float(item["pts_ms"])
-            elif fi in frame_meta:
-                pts_ms = float(frame_meta[fi]["pts_ms"])
-            else:
-                pts_ms = float(fi * (1000.0 / max(1e-6, fps)))
-            out.append({
-                "frame_index_0based": fi,
-                "pts_ms": pts_ms,
-                "mask_file": str(fp),
-                "alpha_file": str(alpha_fp) if alpha_fp is not None else None,
-                "frame_file": str(frame_meta[fi]["file"]) if fi in frame_meta else None,
-            })
-        out.sort(key=lambda r: r["frame_index_0based"])
-        return out
-
-    if masks_dir is not None:
-        md = Path(masks_dir).resolve()
-        if not md.is_dir():
-            raise ValueError(f"Masks directory does not exist: {md}")
-        imgs = [p for p in md.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTS]
-        if not imgs:
-            raise ValueError(f"No mask images found in {md}")
-        imgs.sort(key=lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.stem)])
-        for idx, img_p in enumerate(imgs):
-            fi = idx
-            pts_ms = float(frame_meta[fi]["pts_ms"]) if fi in frame_meta else float(fi * (1000.0 / max(1e-6, fps)))
-            out.append({
-                "frame_index_0based": fi,
-                "pts_ms": pts_ms,
-                "mask_file": str(img_p.resolve()),
-                "frame_file": str(frame_meta[fi]["file"]) if fi in frame_meta else None,
-            })
-        return out
-
-    raise ValueError("backend=masks requires --masks-manifest or --masks-dir")
-
-
-def _mask_iou(a, b) -> float:
-    import numpy as np
-
-    ba = a > 127
-    bb = b > 127
-    inter = int(np.logical_and(ba, bb).sum())
-    union = int(np.logical_or(ba, bb).sum())
-    if union == 0:
-        return 1.0
-    return float(inter) / float(union)
-
-
-def _clamp_roi(roi: tuple[int, int, int, int], w: int, h: int) -> tuple[int, int, int, int]:
-    rx, ry, rw, rh = roi
-    x0 = max(0, min(w - 1, rx))
-    y0 = max(0, min(h - 1, ry))
-    x1 = max(x0 + 1, min(w, rx + rw))
-    y1 = max(y0 + 1, min(h, ry + rh))
-    return (x0, y0, x1 - x0, y1 - y0)
-
-
-def _morph_mask(mask, *, open_k: int = 0, close_k: int = 0, dilate_px: int = 0, erode_px: int = 0):
-    cv2, _ = _cv2_np()
-    out = mask
-    if open_k > 0:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * open_k + 1, 2 * open_k + 1))
-        out = cv2.morphologyEx(out, cv2.MORPH_OPEN, k)
-    if close_k > 0:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * close_k + 1, 2 * close_k + 1))
-        out = cv2.morphologyEx(out, cv2.MORPH_CLOSE, k)
-    if erode_px > 0:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
-        out = cv2.erode(out, k, iterations=1)
-    if dilate_px > 0:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1))
-        out = cv2.dilate(out, k, iterations=1)
-    return out
-
-
-def _fill_mask_holes(mask):
-    """Fill interior holes via 1px-padded flood-fill while preserving concave outer corners."""
-    cv2, np = _cv2_np()
-    bin_m = (mask > 127).astype(np.uint8) * 255
-    if int(bin_m.sum()) == 0:
-        return bin_m
-    h, w = bin_m.shape[:2]
-    padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
-    padded[1:h + 1, 1:w + 1] = bin_m
-    ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
-    flooded = padded.copy()
-    cv2.floodFill(flooded, ff_mask, (0, 0), 255)
-    holes = cv2.bitwise_not(flooded[1:h + 1, 1:w + 1])
-    return cv2.bitwise_or(bin_m, holes)
-
-
-def _filter_connected_components(
-    mask,
-    *,
-    min_area: float = 16.0,
-    track_cc: bool = False,
-    prev_mask=None,
-    seed_points: Sequence[tuple[float, float]] | None = None,
-    seed_roi: tuple[int, int, int, int] | None = None,
-):
-    """Remove speckles `< min_area` and optionally keep only component(s) matching seed/prev."""
-    cv2, np = _cv2_np()
-    binary = (mask > 127).astype(np.uint8)
-    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    if n_labels <= 1:
-        return np.zeros_like(mask, dtype=np.uint8)
-
-    keep: set[int] = set()
-    candidates: list[int] = []
-    for lbl in range(1, n_labels):
-        area = float(stats[lbl, cv2.CC_STAT_AREA])
-        if area >= float(min_area):
-            candidates.append(lbl)
-    if not candidates:
-        return np.zeros_like(mask, dtype=np.uint8)
-
-    if not track_cc:
-        keep.update(candidates)
-    else:
-        if prev_mask is not None and int((prev_mask > 127).sum()) > 0:
-            prev_bin = prev_mask > 127
-            best_lbl, best_ov = None, 0
-            for lbl in candidates:
-                ov = int(np.logical_and(labels == lbl, prev_bin).sum())
-                if ov > best_ov:
-                    best_ov = ov
-                    best_lbl = lbl
-            if best_lbl is not None and best_ov > 0:
-                keep.add(best_lbl)
-        if not keep and seed_points:
-            mh, mw = labels.shape
-            for px, py in seed_points:
-                ix, iy = int(round(px)), int(round(py))
-                if 0 <= ix < mw and 0 <= iy < mh:
-                    lbl = int(labels[iy, ix])
-                    if lbl in candidates:
-                        keep.add(lbl)
-        if not keep and seed_roi is not None:
-            rx, ry, rw, rh = _clamp_roi(seed_roi, labels.shape[1], labels.shape[0])
-            roi_labels = labels[ry:ry + rh, rx:rx + rw]
-            best_lbl, best_ov = None, 0
-            for lbl in candidates:
-                ov = int((roi_labels == lbl).sum())
-                if ov > best_ov:
-                    best_ov = ov
-                    best_lbl = lbl
-            if best_lbl is not None and best_ov > 0:
-                keep.add(best_lbl)
-        if not keep:
-            # Fallback: largest component meeting min_area.
-            largest = max(candidates, key=lambda l: int(stats[l, cv2.CC_STAT_AREA]))
-            keep.add(largest)
-
-    out = np.isin(labels, list(keep)).astype(np.uint8) * 255
-    return out
-
-
-def _compute_dis_flow(prev_gray, cur_gray):
-    """Compute dense optical flow (prev -> cur) using DISOpticalFlow with Farneback fallback."""
-    cv2, np = _cv2_np()
-    try:
-        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-        return dis.calc(prev_gray, cur_gray, None)
-    except Exception:
-        return cv2.calcOpticalFlowFarneback(
-            prev_gray, cur_gray, None, 0.5, 3, 15, 3, 5, 1.2, 0
-        )
-
-
-def _warp_array_by_flow(src_arr, flow_src_to_dst, *, is_binary: bool = False):
-    """Warp `src_arr` into destination frame using backward remap or inverted forward flow.
-
-    `flow_dst_to_src` maps destination pixel `(x, y)` to source `(x + fx, y + fy)`.
-    """
-    cv2, np = _cv2_np()
-    h, w = src_arr.shape[:2]
-    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    map_x = (grid_x + flow_src_to_dst[:, :, 0]).astype(np.float32)
-    map_y = (grid_y + flow_src_to_dst[:, :, 1]).astype(np.float32)
-    interp = cv2.INTER_NEAREST if is_binary else cv2.INTER_LINEAR
-    return cv2.remap(src_arr, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-
-
-def _detect_cadence_groups(
-    imgs_bgr: list[Any],
-    *,
-    roi: tuple[int, int, int, int] | None = None,
-    diff_thresh: float = 2.5,
-) -> tuple[list[int], list[int], dict[str, Any]]:
-    """Detect held anime frames (1s/2s/3s) on ROI to prevent vector boiling and cut compute.
-
-    Returns `(unique_indices, frame_to_unique_pos, summary_dict)`.
-    """
-    cv2, np = _cv2_np()
-    n = len(imgs_bgr)
-    if n == 0:
-        return [], [], {"unique_count": 0, "total_frames": 0, "held_ratio": 0.0, "estimated_cadence": 1}
-    h, w = imgs_bgr[0].shape[:2]
-    if roi is not None:
-        rx, ry, rw, rh = _clamp_roi(roi, w, h)
-    else:
-        rx, ry, rw, rh = 0, 0, w, h
-
-    unique_indices: list[int] = [0]
-    frame_to_unique_pos: list[int] = [0]
-    prev_gray = cv2.cvtColor(imgs_bgr[0][ry:ry + rh, rx:rx + rw], cv2.COLOR_BGR2GRAY).astype(np.float32)
-    diffs: list[float] = [0.0]
-    for i in range(1, n):
-        cur_gray = cv2.cvtColor(imgs_bgr[i][ry:ry + rh, rx:rx + rw], cv2.COLOR_BGR2GRAY).astype(np.float32)
-        mad = float(np.mean(np.abs(cur_gray - prev_gray)))
-        diffs.append(round(mad, 3))
-        if mad >= float(diff_thresh):
-            unique_indices.append(i)
-            frame_to_unique_pos.append(len(unique_indices) - 1)
-            prev_gray = cur_gray
-        else:
-            frame_to_unique_pos.append(len(unique_indices) - 1)
-
-    uniq_cnt = len(unique_indices)
-    ratio = float(n) / max(1, uniq_cnt)
-    est_cadence = max(1, int(round(ratio)))
-    return unique_indices, frame_to_unique_pos, {
-        "total_frames": n,
-        "unique_count": uniq_cnt,
-        "held_frame_count": n - uniq_cnt,
-        "held_ratio": round(float(n - uniq_cnt) / max(1, n), 4),
-        "estimated_cadence": est_cadence,
-        "diff_thresh": float(diff_thresh),
-    }
-
-
-def _temporal_smooth_masks(
-    masks: list[Any],
-    window: int = 1,
-    cut_iou: float = 0.05,
-    *,
-    frames_bgr: list[Any] | None = None,
-    flow_warp: bool = True,
-) -> list[Any]:
-    """Motion-compensated (DIS flow-warped) temporal smoothing over odd window, resetting at cuts.
-
-    When `frames_bgr` is provided and `flow_warp=True`, neighboring masks are warped onto the
-    center frame via dense DIS optical flow before voting/blending so fast-moving thin anime
-    hands/swords/hair are preserved instead of erased by static-pixel majority voting.
-    """
-    cv2, np = _cv2_np()
-
-    w = int(window)
-    if w <= 1 or len(masks) < 3:
-        return masks
-    if w % 2 == 0:
-        w += 1
-    half = w // 2
-    n = len(masks)
-    cut_after = [False] * n
-    for i in range(n - 1):
-        a_on = int((masks[i] > 127).sum()) > 0
-        b_on = int((masks[i + 1] > 127).sum()) > 0
-        if a_on and b_on and _mask_iou(masks[i], masks[i + 1]) < float(cut_iou):
-            cut_after[i] = True
-
-    grays = None
-    if flow_warp and frames_bgr is not None and len(frames_bgr) == n:
-        grays = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in frames_bgr]
-
-    smoothed: list[Any] = []
-    for i in range(n):
-        lo = i
-        for _ in range(half):
-            if lo == 0 or cut_after[lo - 1]:
-                break
-            lo -= 1
-        hi = i
-        for _ in range(half):
-            if hi >= n - 1 or cut_after[hi]:
-                break
-            hi += 1
-        if hi - lo + 1 < 3:
-            smoothed.append(masks[i])
-            continue
-        warped_list = []
-        weights = []
-        for j in range(lo, hi + 1):
-            wt = 1.5 if j == i else 1.0
-            if j == i or grays is None:
-                warped_list.append(masks[j].astype(np.float32))
-            else:
-                # Flow from frame i -> frame j gives backward remap coordinates to pull mask[j] into frame i
-                flow_i_to_j = _compute_dis_flow(grays[i], grays[j])
-                wm = _warp_array_by_flow(masks[j].astype(np.float32), flow_i_to_j, is_binary=False)
-                warped_list.append(wm)
-            weights.append(wt)
-        w_sum = sum(weights)
-        acc = np.zeros_like(warped_list[0], dtype=np.float32)
-        for wm, wt in zip(warped_list, weights):
-            acc += wm * wt
-        avg = acc / max(1e-6, w_sum)
-        # Preserve soft alpha if input masks contain non-binary shades, else binarize cleanly
-        is_soft = bool(((masks[i] > 0) & (masks[i] < 255)).any())
-        if is_soft:
-            smoothed.append(np.clip(np.rint(avg), 0, 255).astype(np.uint8))
-        else:
-            smoothed.append((avg >= 127.5).astype(np.uint8) * 255)
-    return smoothed
-
-
-def _segment_grabcut_sequence(
-    records: list[dict[str, Any]],
-    roi: tuple[int, int, int, int],
-    *,
-    points: Sequence[tuple[float, float]] = (),
-    neg_points: Sequence[tuple[float, float]] = (),
-    ref_frame: int = 0,
-    iters: int = 5,
-    imgs_bgr: list[Any] | None = None,
-) -> list[Any]:
-    cv2, np = _cv2_np()
-    if not (0 <= ref_frame < len(records)):
-        raise ValueError(f"ref_frame {ref_frame} out of range [0..{len(records) - 1}]")
-    if imgs_bgr is not None and len(imgs_bgr) == len(records):
-        imgs = imgs_bgr
-    else:
-        imgs = []
-        for rec in records:
-            bgr = cv2.imread(str(rec["file"]), cv2.IMREAD_COLOR)
-            if bgr is None:
-                raise ValueError(f"Could not decode frame: {rec['file']}")
-            imgs.append(bgr)
-
-    h, w = imgs[0].shape[:2]
-    cur_roi = _clamp_roi(roi, w, h)
-    n = len(imgs)
-    masks: list[Any] = [None] * n
-
-    def _run_gc(bgr, init_rect, prev_mask=None, use_seeds=False):
-        gc_mask = np.zeros((h, w), np.uint8)
-        bgd_model = np.zeros((1, 65), np.float64)
-        fgd_model = np.zeros((1, 65), np.float64)
-        if prev_mask is not None and int((prev_mask > 127).sum()) >= 25:
-            gc_mask[:] = cv2.GC_PR_BGD
-            gc_mask[prev_mask > 127] = cv2.GC_PR_FGD
-            er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            dl_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-            sure_fg = cv2.erode(prev_mask, er_k, iterations=1)
-            loose_fg = cv2.dilate(prev_mask, dl_k, iterations=1)
-            gc_mask[loose_fg == 0] = cv2.GC_BGD
-            if int((sure_fg > 127).sum()) >= 10:
-                gc_mask[sure_fg > 127] = cv2.GC_FGD
-            mode = cv2.GC_INIT_WITH_MASK
-        else:
-            x, y, rw, rh = _clamp_roi(init_rect, w, h)
-            gc_mask[:] = cv2.GC_BGD
-            gc_mask[y:y + rh, x:x + rw] = cv2.GC_PR_FGD
-            if use_seeds and (points or neg_points):
-                for px, py in points:
-                    cv2.circle(gc_mask, (int(round(px)), int(round(py))), 3, int(cv2.GC_FGD), -1)
-                for px, py in neg_points:
-                    cv2.circle(gc_mask, (int(round(px)), int(round(py))), 3, int(cv2.GC_BGD), -1)
-                mode = cv2.GC_INIT_WITH_MASK
-            else:
-                mode = cv2.GC_INIT_WITH_RECT
-        if mode == cv2.GC_INIT_WITH_RECT:
-            cv2.grabCut(bgr, gc_mask, _clamp_roi(init_rect, w, h), bgd_model, fgd_model, iters, mode)
-        else:
-            has_fg = bool(((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD)).any())
-            has_bg = bool(((gc_mask == cv2.GC_BGD) | (gc_mask == cv2.GC_PR_BGD)).any())
-            if not (has_fg and has_bg):
-                return np.zeros((h, w), dtype=np.uint8)
-            cv2.grabCut(bgr, gc_mask, None, bgd_model, fgd_model, max(2, iters - 1), mode)
-        return np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
-
-    def _warp_mask_by_dis(prev_bgr, cur_bgr, prev_mask):
-        """Non-rigid dense DIS optical-flow propagation (handles rotation, bending arms, zoom)."""
-        if int((prev_mask > 127).sum()) < 10:
-            return prev_mask
-        g_prev = cv2.cvtColor(prev_bgr, cv2.COLOR_BGR2GRAY)
-        g_cur = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY)
-        # Backward flow cur -> prev lets remap pull exact pixels from prev_mask into cur frame
-        flow_cur_to_prev = _compute_dis_flow(g_cur, g_prev)
-        warped = _warp_array_by_flow(prev_mask, flow_cur_to_prev, is_binary=True)
-        # Guard against degenerate warp losing >85% of mask area; fallback to PyrLK translation
-        prev_area = int((prev_mask > 127).sum())
-        warped_area = int((warped > 127).sum())
-        if warped_area >= max(10, int(0.15 * prev_area)):
-            return warped
-        ys, xs = np.nonzero(prev_mask > 127)
-        step = max(1, xs.size // 200)
-        p0 = np.stack([xs[::step], ys[::step]], axis=1).astype(np.float32).reshape(-1, 1, 2)
-        p1, st, _ = cv2.calcOpticalFlowPyrLK(g_prev, g_cur, p0, None, winSize=(21, 21), maxLevel=3)
-        good = st.reshape(-1) == 1
-        if int(good.sum()) < 4:
-            return prev_mask
-        disp = p1.reshape(-1, 2)[good] - p0.reshape(-1, 2)[good]
-        dx, dy = float(np.median(disp[:, 0])), float(np.median(disp[:, 1]))
-        M = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
-        return cv2.warpAffine(prev_mask, M, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
-
-    masks[ref_frame] = _run_gc(imgs[ref_frame], cur_roi, prev_mask=None, use_seeds=True)
-    for i in range(ref_frame + 1, n):
-        shifted = _warp_mask_by_dis(imgs[i - 1], imgs[i], masks[i - 1])
-        masks[i] = _run_gc(imgs[i], cur_roi, prev_mask=shifted)
-    for i in range(ref_frame - 1, -1, -1):
-        shifted = _warp_mask_by_dis(imgs[i + 1], imgs[i], masks[i + 1])
-        masks[i] = _run_gc(imgs[i], cur_roi, prev_mask=shifted)
-    return masks
-
-
-def _segment_color_sequence(
-    records: list[dict[str, Any]],
-    *,
-    target_rgb: tuple[int, int, int] | None = None,
-    points: Sequence[tuple[float, float]] = (),
-    roi: tuple[int, int, int, int] | None = None,
-    color_space: str = "lab",
-    color_tol: float = 22.0,
-) -> list[Any]:
-    cv2, np = _cv2_np()
-    imgs = []
-    for rec in records:
-        bgr = cv2.imread(str(rec["file"]), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise ValueError(f"Could not decode frame: {rec['file']}")
-        imgs.append(bgr)
-
-    h, w = imgs[0].shape[:2]
-    if target_rgb is not None:
-        ref_bgr = np.uint8([[[target_rgb[2], target_rgb[1], target_rgb[0]]]])
-    elif points:
-        samples = []
-        for px, py in points:
-            ix = max(0, min(w - 1, int(round(px))))
-            iy = max(0, min(h - 1, int(round(py))))
-            samples.append(imgs[0][iy, ix].astype(np.float32))
-        mean_bgr = np.mean(samples, axis=0)
-        ref_bgr = np.uint8([[np.clip(mean_bgr, 0, 255)]])
-    else:
-        raise ValueError("backend=color requires --target-rgb or --points to sample color")
-
-    cs = str(color_space).lower()
-    if cs == "lab":
-        ref_val = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2Lab)[0, 0].astype(np.float32)
-    elif cs == "hsv":
-        ref_val = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2HSV)[0, 0].astype(np.float32)
-    elif cs == "bgr":
-        ref_val = ref_bgr[0, 0].astype(np.float32)
-    else:
-        raise ValueError(f"Unsupported --color-space {color_space!r}; choose lab, hsv, or bgr")
-
-    roi_mask = None
-    if roi is not None:
-        rx, ry, rw, rh = _clamp_roi(roi, w, h)
-        roi_mask = np.zeros((h, w), dtype=np.uint8)
-        roi_mask[ry:ry + rh, rx:rx + rw] = 255
-
-    masks: list[Any] = []
-    for bgr in imgs:
-        if cs == "lab":
-            arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
-            dist = np.linalg.norm(arr - ref_val, axis=2)
-        elif cs == "hsv":
-            arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-            dh = np.abs(arr[:, :, 0] - ref_val[0])
-            dh = np.minimum(dh, 180.0 - dh) * 2.0
-            ds = arr[:, :, 1] - ref_val[1]
-            dv = arr[:, :, 2] - ref_val[2]
-            dist = np.sqrt(dh * dh + ds * ds + dv * dv)
-        else:
-            arr = bgr.astype(np.float32)
-            dist = np.linalg.norm(arr - ref_val, axis=2)
-        m = (dist <= float(color_tol)).astype(np.uint8) * 255
-        if roi_mask is not None:
-            m = cv2.bitwise_and(m, roi_mask)
-        masks.append(m)
-    return masks
-
-
-def _segment_diff_sequence(
-    records: list[dict[str, Any]],
-    *,
-    clean_plate: str | Path | None = None,
-    ref_frame: int = 0,
-    diff_thresh: float = 24.0,
-    roi: tuple[int, int, int, int] | None = None,
-) -> list[Any]:
-    cv2, np = _cv2_np()
-    imgs = []
-    for rec in records:
-        bgr = cv2.imread(str(rec["file"]), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise ValueError(f"Could not decode frame: {rec['file']}")
-        imgs.append(bgr)
-
-    h, w = imgs[0].shape[:2]
-    if clean_plate is not None:
-        cp = cv2.imread(str(clean_plate), cv2.IMREAD_COLOR)
-        if cp is None:
-            raise ValueError(f"Could not read --clean-plate: {clean_plate}")
-        if cp.shape[:2] != (h, w):
-            raise ValueError(f"--clean-plate size {cp.shape[1]}x{cp.shape[0]} != frame size {w}x{h}")
-        bg = cp.astype(np.float32)
-    else:
-        if not (0 <= ref_frame < len(imgs)):
-            raise ValueError(f"ref_frame {ref_frame} out of range [0..{len(imgs) - 1}]")
-        bg = imgs[ref_frame].astype(np.float32)
-
-    roi_mask = None
-    if roi is not None:
-        rx, ry, rw, rh = _clamp_roi(roi, w, h)
-        roi_mask = np.zeros((h, w), dtype=np.uint8)
-        roi_mask[ry:ry + rh, rx:rx + rw] = 255
-
-    masks: list[Any] = []
-    for bgr in imgs:
-        diff = np.linalg.norm(bgr.astype(np.float32) - bg, axis=2)
-        m = (diff >= float(diff_thresh)).astype(np.uint8) * 255
-        if roi_mask is not None:
-            m = cv2.bitwise_and(m, roi_mask)
-        masks.append(m)
-    return masks
-
-
-def _vectorize_mask_adaptive(
-    mask,
-    *,
-    epsilon: float = 1.5,
-    max_vertices: int = 240,
-    p_scale: int = 1,
-    min_area: float = 16.0,
-    vector_backend: str = "opencv",
-    tmp_dir: Path | None = None,
-    alpha_mask=None,
-    threshold: int = 127,
-    sign_roi: tuple[float, float, float, float] | None = None,
-    outside_epsilon: float | None = None,
-) -> dict[str, Any]:
-    """Vectorize a binary or continuous-alpha uint8 mask to ASS drawing enforcing a vertex budget."""
-    import cv2
-    from shape_ops import mask_file_to_ass, mask_to_ass, mask_to_ass_bezier
-
-    if vector_backend in ("vtracer", "auto"):
-        try:
-            if tmp_dir is not None:
-                tp = tmp_dir / "_vtracer_tmp.png"
-                cv2.imwrite(str(tp), mask)
-                res = mask_file_to_ass(tp, backend=vector_backend, scale=p_scale, epsilon=epsilon, min_area=min_area, precision=0)
-                if res.get("backend") == "vtracer":
-                    st = _drawing_stats(res.get("drawing", ""), p_scale=p_scale)
-                    res["vertex_count"] = st["vertex_count"]
-                    res["epsilon_used"] = float(epsilon)
-                    res["bbox"] = st["bbox"]
-                    return res
-        except ImportError:
-            if vector_backend == "vtracer":
-                raise
-
-    if vector_backend == "bezier":
-        src = alpha_mask if alpha_mask is not None else mask
-        eps_used = max(0.25, float(epsilon))
-        best_res: dict[str, Any] | None = None
-        best_stats: dict[str, Any] | None = None
-        for _ in range(8):
-            vec = mask_to_ass_bezier(
-                src,
-                epsilon=eps_used,
-                scale=p_scale,
-                threshold=int(threshold),
-                min_area=min_area,
-                precision=0,
-                sign_roi=sign_roi,
-                outside_epsilon=outside_epsilon,
-            )
-            st = _drawing_stats(vec.get("drawing", ""), p_scale=p_scale)
-            best_res = vec
-            best_stats = st
-            if max_vertices <= 0 or st["vertex_count"] <= max_vertices or not vec.get("drawing"):
-                break
-            eps_used = max(0.5, eps_used * 1.45)
-        assert best_res is not None and best_stats is not None
-        best_res["backend"] = "bezier"
-        best_res["vertex_count"] = best_stats["vertex_count"]
-        best_res["epsilon_used"] = round(eps_used, 3)
-        best_res["bbox"] = best_stats["bbox"]
-        return best_res
-
-    eps = max(0.0, float(epsilon))
-    best_res = None
-    best_stats = None
-    eps_used = eps
-    for _ in range(8):
-        vec = mask_to_ass(mask, epsilon=eps_used, scale=p_scale, threshold=int(threshold), min_area=min_area, precision=0)
-        st = _drawing_stats(vec.get("drawing", ""), p_scale=p_scale)
-        best_res = vec
-        best_stats = st
-        if max_vertices <= 0 or st["vertex_count"] <= max_vertices or not vec.get("drawing"):
-            break
-        eps_used = max(0.5, eps_used * 1.45)
-
-    assert best_res is not None and best_stats is not None
-    best_res["backend"] = "opencv"
-    best_res["vertex_count"] = best_stats["vertex_count"]
-    best_res["epsilon_used"] = round(eps_used, 3)
-    best_res["bbox"] = best_stats["bbox"]
-    return best_res
-
-
 # ---------------------------------------------------------------------------
-# Stage-0 Subject Discovery (SoM Proposals), Depth-Order Gating & Safe-Zones
+# Extracted modules (re-exported here for 100% backwards compatibility)
 # ---------------------------------------------------------------------------
-
-_SOM_PALETTE = [
-    (255, 72, 64),
-    (0, 224, 176),
-    (255, 196, 0),
-    (80, 176, 255),
-    (224, 96, 255),
-    (120, 240, 80),
-    (255, 136, 48),
-    (140, 160, 255),
-]
-
-
-def _box_overlap_ratio(box_a: Sequence[float], box_b: Sequence[float]) -> float:
-    """Return intersection / area(box_a) for [x, y, w, h] boxes."""
-    ax0, ay0, aw, ah = [float(v) for v in box_a]
-    bx0, by0, bw, bh = [float(v) for v in box_b]
-    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-    ix1, iy1 = min(ax0 + aw, bx0 + bw), min(ay0 + ah, by0 + bh)
-    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
-    return (iw * ih) / max(1e-9, aw * ah)
-
-
-def _box_iou_xywh(box_a: Sequence[float], box_b: Sequence[float]) -> float:
-    ax0, ay0, aw, ah = [float(v) for v in box_a]
-    bx0, by0, bw, bh = [float(v) for v in box_b]
-    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-    ix1, iy1 = min(ax0 + aw, bx0 + bw), min(ay0 + ah, by0 + bh)
-    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-    return inter / max(1e-9, aw * ah + bw * bh - inter)
-
-
-def resolve_proposal_selection(
-    proposals_doc: dict[str, Any],
-    select_ids: Sequence[str],
-) -> dict[str, Any]:
-    """Pure-Python resolver: convert selected SoM mark IDs (e.g. ['M1','M3']) to ROI + pos/neg seed points."""
-    wanted = {str(s).strip().upper() for s in select_ids if str(s).strip()}
-    if not wanted:
-        raise ValueError("--select must specify at least one proposal ID (e.g. M1 or M1,M2)")
-    all_props = list(proposals_doc.get("proposals", []))
-    by_id = {str(p.get("id", "")).strip().upper(): p for p in all_props}
-    missing = sorted(wanted - set(by_id.keys()))
-    if missing:
-        raise ValueError(f"Unknown proposal IDs in --select: {missing}; available={sorted(by_id.keys())}")
-
-    selected = [by_id[k] for k in sorted(wanted)]
-    unselected = [p for k, p in by_id.items() if k not in wanted]
-
-    x0 = min(int(p["bbox"][0]) for p in selected)
-    y0 = min(int(p["bbox"][1]) for p in selected)
-    x1 = max(int(p["bbox"][0]) + int(p["bbox"][2]) for p in selected)
-    y1 = max(int(p["bbox"][1]) + int(p["bbox"][3]) for p in selected)
-    union_roi = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
-
-    pos_pts = [(float(p["centroid"][0]), float(p["centroid"][1])) for p in selected]
-    # Add negative seeds only from non-overlapping unselected marks outside all selected boxes
-    neg_pts: list[tuple[float, float]] = []
-    for up in unselected:
-        ux, uy = float(up["centroid"][0]), float(up["centroid"][1])
-        inside_any = any(
-            int(sp["bbox"][0]) <= ux <= int(sp["bbox"][0]) + int(sp["bbox"][2])
-            and int(sp["bbox"][1]) <= uy <= int(sp["bbox"][1]) + int(sp["bbox"][3])
-            for sp in selected
-        )
-        if not inside_any:
-            neg_pts.append((ux, uy))
-
-    return {
-        "selected_ids": sorted(wanted),
-        "roi": union_roi,
-        "points": pos_pts,
-        "neg_points": neg_pts,
-        "ref_frame": int(proposals_doc.get("ref_frame", 0)),
-    }
-
-
-def run_discover(
-    frames_dir: str | Path,
-    out_dir: str | Path,
-    *,
-    sign_roi: tuple[int, int, int, int] | None = None,
-    ref_frame: int | None = None,
-    model_path: str | Path | None = None,
-    arch: str = "auto",
-    detector_models: Sequence[str | Path] = (),
-    min_area: float = 144.0,
-    max_proposals: int = 16,
-    ruler_grid: int = 100,
-    fps: float = 24000.0 / 1001.0,
-    force: bool = False,
-) -> dict[str, Any]:
-    """Stage-0 Subject Discovery: auto-propose subjects/parts, export SoM marks & annotated grounding PNG."""
-    cv2, np = _cv2_np()
-    from motion_track import discover_frames
-
-    out_p = Path(out_dir).resolve()
-    if out_p.exists() and any(out_p.iterdir()) and not force:
-        raise ValueError(f"Discovery output dir not empty: {out_p} (pass --force to overwrite)")
-    out_p.mkdir(parents=True, exist_ok=True)
-
-    records = discover_frames(frames_dir, fallback_fps=fps)
-    if not records:
-        raise ValueError("No frames found for discovery")
-
-    # Load frames lazily for reference selection (subsample up to 24 frames if long clip)
-    n = len(records)
-    sample_step = max(1, n // 24)
-    sample_idxs = list(range(0, n, sample_step))
-    sample_imgs = []
-    for idx in sample_idxs:
-        im = cv2.imread(str(records[idx]["file"]), cv2.IMREAD_COLOR)
-        if im is None:
-            raise ValueError(f"Could not decode frame: {records[idx]['file']}")
-        sample_imgs.append(im)
-    h, w = sample_imgs[0].shape[:2]
-
-    # Pick ref_frame automatically as peak-activity frame inside sign_roi (or whole frame)
-    if ref_frame is None:
-        if len(sample_imgs) >= 2:
-            med_bg = np.median(np.stack(sample_imgs, axis=0), axis=0).astype(np.float32)
-            rx, ry, rw, rh = _clamp_roi(sign_roi, w, h) if sign_roi is not None else (0, 0, w, h)
-            best_i = 0
-            best_score = -1.0
-            for k, im in enumerate(sample_imgs):
-                diff = np.linalg.norm(im[ry:ry + rh, rx:rx + rw].astype(np.float32) - med_bg[ry:ry + rh, rx:rx + rw], axis=2)
-                sc = float(diff.mean())
-                if sc > best_score:
-                    best_score = sc
-                    best_i = k
-            chosen_ref = sample_idxs[best_i]
-        else:
-            chosen_ref = 0
-    else:
-        chosen_ref = max(0, min(n - 1, int(ref_frame)))
-
-    ref_bgr = cv2.imread(str(records[chosen_ref]["file"]), cv2.IMREAD_COLOR)
-    if ref_bgr is None:
-        raise ValueError(f"Could not decode ref frame: {records[chosen_ref]['file']}")
-
-    raw_props: list[dict[str, Any]] = []
-    sources_used: list[str] = []
-
-    # 1. Optional DeepGHS anime ONNX part detectors (person / head / face / hand)
-    for dm in detector_models:
-        dm_p = Path(dm)
-        if not dm_p.is_file():
-            continue
-        try:
-            from occlusion_clip import detect_anime_parts_onnx
-            dets = detect_anime_parts_onnx(ref_bgr, dm_p)
-            sources_used.append(f"detector:{dm_p.name}")
-            for d in dets:
-                bx, by, bw, bh = [int(v) for v in d["bbox"]]
-                if bw * bh < float(min_area):
-                    continue
-                raw_props.append({
-                    "label": str(d.get("label", "subject")),
-                    "source": f"onnx_detector:{dm_p.stem}",
-                    "score": float(d.get("score", 0.8)),
-                    "priority": 3,
-                    "bbox": [bx, by, bw, bh],
-                    "centroid": [round(bx + bw * 0.5, 2), round(by + bh * 0.5, 2)],
-                    "area_px": int(bw * bh),
-                })
-        except ImportError:
-            pass
-
-    # 2. Optional BiRefNet-ToonOut / ISNetIS ONNX foreground mask proposals
-    if model_path and Path(model_path).is_file():
-        try:
-            import onnxruntime as ort  # type: ignore[import-not-found]
-            from occlusion_clip import detect_model_arch, segment_frame_onnx
-            sess = ort.InferenceSession(str(Path(model_path).resolve()), providers=["CPUExecutionProvider"])
-            resolved_arch = detect_model_arch(model_path, arch=arch, session=sess)
-            fg_m = segment_frame_onnx(ref_bgr, sess, arch=resolved_arch, threshold=0.5, model_path=model_path)
-            sources_used.append(f"onnx_seg:{resolved_arch}")
-            n_lbl, _, stats, cents = cv2.connectedComponentsWithStats((fg_m > 127).astype(np.uint8), connectivity=8)
-            for lbl in range(1, n_lbl):
-                area = int(stats[lbl, cv2.CC_STAT_AREA])
-                if area < float(min_area):
-                    continue
-                bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-                by = int(stats[lbl, cv2.CC_STAT_TOP])
-                bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-                bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-                raw_props.append({
-                    "label": "fg_subject",
-                    "source": f"onnx_seg:{resolved_arch}",
-                    "score": 0.9,
-                    "priority": 2,
-                    "bbox": [bx, by, bw, bh],
-                    "centroid": [round(float(cents[lbl][0]), 2), round(float(cents[lbl][1]), 2)],
-                    "area_px": area,
-                })
-        except ImportError:
-            pass
-
-    # 3. Motion-blob proposals (temporal median clean-plate diff across sampled frames)
-    if len(sample_imgs) >= 2:
-        med_bg = np.median(np.stack(sample_imgs, axis=0), axis=0).astype(np.float32)
-        diff = np.linalg.norm(ref_bgr.astype(np.float32) - med_bg, axis=2)
-        thr = max(18.0, float(np.percentile(diff, 88)))
-        m_blob = (diff >= thr).astype(np.uint8) * 255
-        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        m_blob = cv2.morphologyEx(m_blob, cv2.MORPH_CLOSE, k_close)
-        m_blob = cv2.morphologyEx(m_blob, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-        n_lbl, _, stats, cents = cv2.connectedComponentsWithStats((m_blob > 127).astype(np.uint8), connectivity=8)
-        sources_used.append("motion_blobs")
-        for lbl in range(1, n_lbl):
-            area = int(stats[lbl, cv2.CC_STAT_AREA])
-            if area < float(min_area) or area > int(0.85 * w * h):
-                continue
-            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-            by = int(stats[lbl, cv2.CC_STAT_TOP])
-            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            raw_props.append({
-                "label": "motion_subject",
-                "source": "motion_blobs",
-                "score": round(min(0.95, 0.55 + 0.4 * (area / max(1.0, 0.25 * w * h))), 4),
-                "priority": 1,
-                "bbox": [bx, by, bw, bh],
-                "centroid": [round(float(cents[lbl][0]), 2), round(float(cents[lbl][1]), 2)],
-                "area_px": area,
-            })
-
-    # 4. Border-contrast LAB saliency fallback (handles static / single-frame discovery)
-    if len(raw_props) < 3:
-        lab = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
-        border_px = np.concatenate([lab[0, :, :], lab[-1, :, :], lab[:, 0, :], lab[:, -1, :]], axis=0)
-        bg_med = np.median(border_px, axis=0)
-        sal = np.linalg.norm(lab - bg_med, axis=2)
-        thr_s = max(18.0, float(np.percentile(sal, 85)))
-        s_blob = (sal >= thr_s).astype(np.uint8) * 255
-        s_blob = cv2.morphologyEx(s_blob, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-        n_lbl, _, stats, cents = cv2.connectedComponentsWithStats((s_blob > 127).astype(np.uint8), connectivity=8)
-        sources_used.append("lab_saliency")
-        for lbl in range(1, n_lbl):
-            area = int(stats[lbl, cv2.CC_STAT_AREA])
-            if area < float(min_area) or area > int(0.85 * w * h):
-                continue
-            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-            by = int(stats[lbl, cv2.CC_STAT_TOP])
-            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            raw_props.append({
-                "label": "salient_region",
-                "source": "lab_saliency",
-                "score": round(min(0.85, 0.45 + 0.35 * (area / max(1.0, 0.25 * w * h))), 4),
-                "priority": 0,
-                "bbox": [bx, by, bw, bh],
-                "centroid": [round(float(cents[lbl][0]), 2), round(float(cents[lbl][1]), 2)],
-                "area_px": area,
-            })
-
-    # Deduplicate overlapping proposals keeping higher priority / score
-    raw_props.sort(key=lambda p: (int(p["priority"]), float(p["score"]), int(p["area_px"])), reverse=True)
-    dedup: list[dict[str, Any]] = []
-    for cand in raw_props:
-        if any(_box_iou_xywh(cand["bbox"], prev["bbox"]) > 0.72 and cand["label"] == prev["label"] for prev in dedup):
-            continue
-        if sign_roi is not None:
-            ov_sign = _box_overlap_ratio(sign_roi, cand["bbox"])
-            ov_cand = _box_overlap_ratio(cand["bbox"], sign_roi)
-            cand["sign_roi_overlap"] = round(max(ov_sign, ov_cand), 4)
-        else:
-            cand["sign_roi_overlap"] = 0.0
-        dedup.append(cand)
-
-    # Rank: proposals overlapping sign_roi first, then priority & score
-    dedup.sort(
-        key=lambda p: (1 if p["sign_roi_overlap"] > 0.01 else 0, float(p["sign_roi_overlap"]), int(p["priority"]), float(p["score"])),
-        reverse=True,
-    )
-    dedup = dedup[: max(1, int(max_proposals))]
-
-    proposals: list[dict[str, Any]] = []
-    som_marks: list[dict[str, Any]] = []
-    for idx, item in enumerate(dedup):
-        mid = f"M{idx + 1}"
-        col = _SOM_PALETTE[idx % len(_SOM_PALETTE)]
-        bx, by, bw, bh = item["bbox"]
-        cx, cy = item["centroid"]
-        prop_entry = {
-            "id": mid,
-            "label": item["label"],
-            "source": item["source"],
-            "score": item["score"],
-            "bbox": [bx, by, bw, bh],
-            "centroid": [cx, cy],
-            "area_px": item["area_px"],
-            "sign_roi_overlap": item["sign_roi_overlap"],
-            "color_rgb": list(col),
-            "segment_hint": f"--proposals {out_p / 'proposals.json'} --select {mid}",
-            "colab_roto_hint": f"--ref-frame {chosen_ref} --box {bx},{by},{bw},{bh} --points {int(round(cx))},{int(round(cy))}",
-        }
-        proposals.append(prop_entry)
-        som_marks.append({
-            "id": f"{mid}:{item['label']}",
-            "x": float(bx),
-            "y": float(by),
-            "w": float(bw),
-            "h": float(bh),
-            "color": list(col),
-        })
-
-    # Render clean annotated Set-of-Mark discovery sheet with dedicated top header bar
-    header_h = 28
-    canvas = np.full((h + header_h, w, 3), (22, 26, 34), dtype=np.uint8)
-    vis = ref_bgr.copy()
-    step = max(32, int(ruler_grid))
-    for gx in range(step, w, step):
-        cv2.line(vis, (gx, 0), (gx, h - 1), (90, 120, 110), 1)
-        cv2.putText(vis, str(gx), (gx + 2, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (180, 235, 220), 1, cv2.LINE_AA)
-    for gy in range(step, h, step):
-        cv2.line(vis, (0, gy), (w - 1, gy), (90, 120, 110), 1)
-        cv2.putText(vis, str(gy), (2, gy + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (180, 235, 220), 1, cv2.LINE_AA)
-    if sign_roi is not None:
-        sx, sy, sw, sh = _clamp_roi(sign_roi, w, h)
-        cv2.rectangle(vis, (sx, sy), (sx + sw, sy + sh), (255, 220, 0), 2)
-        cv2.putText(vis, "SIGN_ROI", (sx + 3, max(14, sy - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 235, 100), 1, cv2.LINE_AA)
-    for prop in proposals:
-        bx, by, bw, bh = prop["bbox"]
-        cx, cy = int(round(prop["centroid"][0])), int(round(prop["centroid"][1]))
-        r_c, g_c, b_c = prop["color_rgb"]
-        bgr_c = (b_c, g_c, r_c)
-        cv2.rectangle(vis, (bx, by), (bx + bw, by + bh), bgr_c, 2)
-        cv2.circle(vis, (cx, cy), 4, bgr_c, -1)
-        badge = f"{prop['id']} {prop['label']}"
-        ty = max(16, by - 4)
-        (tw, th_t), _ = cv2.getTextSize(badge, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-        cv2.rectangle(vis, (bx, max(0, ty - th_t - 4)), (min(w - 1, bx + tw + 6), min(h - 1, ty + 2)), (18, 20, 28), -1)
-        cv2.putText(vis, badge, (bx + 3, ty - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
-
-    hdr_text = f"DISCOVER ref=f{chosen_ref} | {w}x{h} | proposals={len(proposals)} | sources={','.join(sources_used)}"
-    cv2.putText(canvas, hdr_text, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 245, 255), 1, cv2.LINE_AA)
-    canvas[header_h:, :] = vis
-    som_png = out_p / "discovery_som.png"
-    cv2.imwrite(str(som_png), canvas)
-
-    som_json = out_p / "som_marks.json"
-    som_json.write_text(json.dumps({"marks": som_marks}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    payload = {
-        "schema": "ass-studio.subject-proposals.v1",
-        "frames_dir": str(Path(frames_dir).resolve()),
-        "ref_frame": int(chosen_ref),
-        "ref_frame_file": str(records[chosen_ref]["file"]),
-        "video_size": [int(w), int(h)],
-        "sign_roi": list(sign_roi) if sign_roi is not None else None,
-        "sources_used": sources_used,
-        "proposal_count": len(proposals),
-        "proposals": proposals,
-        "som_marks_json": str(som_json),
-        "discovery_som_png": str(som_png),
-    }
-    props_json = out_p / "proposals.json"
-    props_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    payload["proposals_json"] = str(props_json)
-    return payload
-
-
-def evaluate_depth_order_gate(
-    subject_mask,
-    sign_roi: tuple[int, int, int, int],
-    *,
-    depth_map=None,
-    prev_bgr=None,
-    cur_bgr=None,
-    depth_margin: float = 0.03,
-    depth_higher_is_closer: bool = True,
-    gate_mode: str = "auto",
-) -> dict[str, Any]:
-    """Decide whether segmented subject is IN FRONT OF sign (foreground -> clip) or BEHIND sign (background -> skip).
-
-    Supports:
-    - `depth`: compares median normalized depth in `(subject ∩ sign_roi)` vs `(sign_roi \\ subject)`.
-    - `flow`: local CPU fallback checking optical-flow discontinuity between subject and sign background.
-    - `off`: always passes as foreground.
-    """
-    mode = str(gate_mode or "off").lower()
-    if mode == "off":
-        return {"is_foreground": True, "method": "off", "confidence": 1.0, "delta": None}
-
-    cv2, np = _cv2_np()
-    h, w = subject_mask.shape[:2]
-    sx, sy, sw, sh = _clamp_roi(sign_roi, w, h)
-    subj_in = (subject_mask[sy:sy + sh, sx:sx + sw] > 127)
-    bg_in = ~subj_in
-    n_subj = int(subj_in.sum())
-    n_bg = int(bg_in.sum())
-    if n_subj < 12:
-        return {"is_foreground": False, "method": mode, "confidence": 1.0, "delta": 0.0, "reason": "no_sign_overlap"}
-    if n_bg < 12:
-        return {"is_foreground": True, "method": mode, "confidence": 0.5, "delta": None, "reason": "full_sign_covered"}
-
-    if mode in ("depth", "auto") and depth_map is not None:
-        dm = depth_map.astype(np.float32)
-        if dm.shape[:2] != (h, w):
-            dm = cv2.resize(dm, (w, h), interpolation=cv2.INTER_LINEAR)
-        # Normalize depth map to [0, 1] robustly across frame (fallback to min/max if flat)
-        d_lo, d_hi = float(np.percentile(dm, 2)), float(np.percentile(dm, 98))
-        if d_hi - d_lo < 1e-4:
-            d_lo, d_hi = float(dm.min()), float(dm.max())
-        denom = max(1e-6, d_hi - d_lo)
-        dm_norm = np.clip((dm - d_lo) / denom, 0.0, 1.0)
-        roi_d = dm_norm[sy:sy + sh, sx:sx + sw]
-        subj_med = float(np.median(roi_d[subj_in]))
-        bg_med = float(np.median(roi_d[bg_in]))
-        # Positive `delta` always means subject is CLOSER than sign background
-        delta = (subj_med - bg_med) if depth_higher_is_closer else (bg_med - subj_med)
-        is_fg = bool(delta >= -abs(float(depth_margin)))
-        # High confidence when |delta| exceeds margin clearly
-        conf = round(min(1.0, abs(delta) / max(1e-4, float(depth_margin) * 2.0)), 4)
-        return {
-            "is_foreground": is_fg,
-            "method": "depth",
-            "depth_higher_is_closer": bool(depth_higher_is_closer),
-            "subject_depth_med": round(subj_med, 4),
-            "sign_bg_depth_med": round(bg_med, 4),
-            "delta": round(delta, 4),
-            "confidence": conf,
-        }
-
-    if mode in ("flow", "auto") and prev_bgr is not None and cur_bgr is not None:
-        g0 = cv2.cvtColor(prev_bgr[sy:sy + sh, sx:sx + sw], cv2.COLOR_BGR2GRAY)
-        g1 = cv2.cvtColor(cur_bgr[sy:sy + sh, sx:sx + sw], cv2.COLOR_BGR2GRAY)
-        flow = _compute_dis_flow(g0, g1)
-        f_subj = flow[subj_in]
-        f_bg = flow[bg_in]
-        med_s = np.median(f_subj, axis=0)
-        med_b = np.median(f_bg, axis=0)
-        rel_motion = float(np.linalg.norm(med_s - med_b))
-        # Boundary motion discontinuity: pixels inside subject boundary move differently from sign
-        # Note: flow-only cannot prove behind-sign unless subject is strictly static with background moving over it.
-        is_fg = True
-        if rel_motion > 1.2:
-            # Check gradient correlation on sign vs subject: if bg has stronger parallax than subject, may be behind
-            mag_s = float(np.linalg.norm(med_s))
-            mag_b = float(np.linalg.norm(med_b))
-            if mag_b > 2.5 and mag_s < 0.35 * mag_b:
-                is_fg = False
-        return {
-            "is_foreground": is_fg,
-            "method": "flow",
-            "rel_motion_px": round(rel_motion, 3),
-            "delta": round(rel_motion, 3),
-            "confidence": round(min(1.0, rel_motion / 3.0), 4),
-        }
-
-    return {"is_foreground": True, "method": "passthrough", "confidence": 0.0, "delta": None}
-
-
-def _load_depth_maps_for_frames(
-    depth_dir: str | Path,
-    records: Sequence[dict[str, Any]],
-    *,
-    depth_convention: str = "auto",
-) -> tuple[dict[int, Any], bool]:
-    """Load per-frame depth arrays from a `surface_depth_worker.py` output dir or PNG/NPY directory."""
-    cv2, np = _cv2_np()
-    ddir = Path(depth_dir).resolve()
-    higher_is_closer = True
-    manifest_p = ddir / "depth_manifest.json"
-    frame_files: dict[int, Path] = {}
-    if manifest_p.is_file():
-        mdoc = json.loads(manifest_p.read_text(encoding="utf-8"))
-        backend_name = str(mdoc.get("backend", "")).lower()
-        if "moge" in backend_name or "metric" in str(mdoc.get("depth_convention", "")).lower():
-            higher_is_closer = False
-        for item in mdoc.get("frames", []):
-            fi = int(item.get("frame_index_0based", item.get("frame_index", 0)))
-            dp = item.get("depth_npy") or item.get("depth_png") or item.get("file")
-            if dp:
-                p = Path(dp)
-                if not p.is_absolute():
-                    p = (ddir / p).resolve()
-                if p.is_file():
-                    frame_files[fi] = p
-    if not frame_files and ddir.is_dir():
-        cands = sorted(p for p in ddir.iterdir() if p.is_file() and p.suffix.lower() in ({".npy"} | _IMAGE_EXTS))
-        for idx, rec in enumerate(records):
-            if idx < len(cands):
-                frame_files[int(rec["frame_index_0based"])] = cands[idx]
-
-    if depth_convention == "disparity":
-        higher_is_closer = True
-    elif depth_convention == "metric":
-        higher_is_closer = False
-
-    loaded: dict[int, Any] = {}
-    for fi, fp in frame_files.items():
-        if fp.suffix.lower() == ".npy":
-            loaded[fi] = np.load(str(fp))
-        else:
-            im = cv2.imread(str(fp), cv2.IMREAD_UNCHANGED)
-            if im is not None:
-                loaded[fi] = im[:, :, 0] if im.ndim == 3 else im
-    return loaded, higher_is_closer
-
-
-def evaluate_subject_quality_gate(
-    frames: Sequence[dict[str, Any]],
-    play_res: Sequence[int],
-    *,
-    max_vertices: int = 240,
-) -> dict[str, Any]:
-    """Pure-Python Subject Quality Gate (`PASS` | `WARN` | `FAIL`) with actionable agent hints."""
-    prx, pry = int(play_res[0]), int(play_res[1])
-    active_flags = [bool(f.get("active")) for f in frames]
-    verts = [int(f.get("vertex_count", 0)) for f in frames if f.get("active")]
-    entry_frames: list[int] = []
-    exit_frames: list[int] = []
-    mid_ious: list[float] = []
-    low_iou_frames: list[int] = []
-    area_jitters: list[float] = []
-    vertex_over_budget: list[int] = []
-    gated_bg_frames: list[int] = []
-
-    for i, f in enumerate(frames):
-        fi = int(f["frame_index_0based"])
-        if f.get("gated_by_depth_order"):
-            gated_bg_frames.append(fi)
-        if i > 0 and not active_flags[i - 1] and active_flags[i]:
-            entry_frames.append(fi)
-        if i > 0 and active_flags[i - 1] and not active_flags[i]:
-            exit_frames.append(fi)
-        if active_flags[i] and int(f.get("vertex_count", 0)) > int(max_vertices) > 0:
-            vertex_over_budget.append(fi)
-        if active_flags[i] and i > 0 and active_flags[i - 1]:
-            if f.get("iou_prev") is not None:
-                val = float(f["iou_prev"])
-                mid_ious.append(val)
-                if val < 0.30:
-                    low_iou_frames.append(fi)
-            a_prev = max(1, int(frames[i - 1].get("area_px", 0)))
-            a_cur = max(1, int(f.get("area_px", 0)))
-            area_jitters.append(abs(a_cur - a_prev) / float(max(a_prev, a_cur)))
-
-    empty_spikes: list[int] = []
-    for i in range(1, len(frames) - 1):
-        if active_flags[i - 1] and not active_flags[i] and active_flags[i + 1]:
-            empty_spikes.append(int(frames[i]["frame_index_0based"]))
-
-    oob_frames: list[int] = []
-    for f in frames:
-        bb = f.get("bbox")
-        if bb and (bb[0] < -2 or bb[1] < -2 or bb[2] > prx + 2 or bb[3] > pry + 2):
-            oob_frames.append(int(f["frame_index_0based"]))
-
-    verts_sorted = sorted(verts)
-    ious_sorted = sorted(mid_ious)
-    jit_sorted = sorted(area_jitters)
-    p95_verts = verts_sorted[int(0.95 * (len(verts_sorted) - 1))] if verts_sorted else 0
-    p05_iou = ious_sorted[int(0.05 * (len(ious_sorted) - 1))] if ious_sorted else None
-    p95_jitter = jit_sorted[int(0.95 * (len(jit_sorted) - 1))] if jit_sorted else 0.0
-
-    warnings: list[str] = []
-    agent_hints: list[str] = []
-    hard_fail = False
-
-    if oob_frames:
-        hard_fail = True
-        warnings.append(f"oob_frames: {oob_frames} (mask bbox outside PlayRes {prx}x{pry})")
-        agent_hints.append("Re-run segment with matching --play-res or --ass so contours stay inside PlayRes.")
-    if empty_spikes:
-        warnings.append(f"empty_spike_frames: {empty_spikes} (1-frame dropout between active frames)")
-        agent_hints.append("Enable --temporal-window 3 (flow-warped) or --cadence-dedup to heal 1-frame mask dropouts.")
-    if low_iou_frames:
-        warnings.append(f"low_mid_span_iou: min={ious_sorted[0]:.4f} < 0.30 at frames {low_iou_frames}")
-        agent_hints.append("Tracking jumped mid-span; consider --track-cc, --neg-points, or Colab GPU SAM 2.1/SAMURAI roto.")
-    if p95_jitter > 0.35 and len(area_jitters) >= 3:
-        warnings.append(f"high_area_jitter: p95={p95_jitter:.3f} > 0.35")
-        agent_hints.append("Mask silhouette is boiling; enable --cadence-dedup, --vector-backend bezier --p-scale 2, or MatAnyone 2.")
-    if vertex_over_budget:
-        warnings.append(f"vertex_budget_exceeded: {len(vertex_over_budget)} frames > {max_vertices} vertices")
-        agent_hints.append("Use --vector-backend bezier with --sign-roi adaptive simplification or increase --epsilon.")
-
-    status = "FAIL" if hard_fail else ("WARN" if warnings else "PASS")
-    return {
-        "status": status,
-        "entry_frames": entry_frames,
-        "exit_frames": exit_frames,
-        "empty_spike_frames": empty_spikes,
-        "low_iou_frames": low_iou_frames,
-        "oob_frames": oob_frames,
-        "vertex_over_budget_frames": vertex_over_budget,
-        "gated_background_frames": gated_bg_frames,
-        "iou_prev_min": round(ious_sorted[0], 4) if ious_sorted else None,
-        "iou_prev_p05": round(p05_iou, 4) if p05_iou is not None else None,
-        "area_jitter_p95": round(p95_jitter, 4),
-        "vertex_count_p95": int(p95_verts),
-        "vertex_count_max": max(verts_sorted) if verts_sorted else 0,
-        "warnings": warnings,
-        "agent_hints": agent_hints,
-    }
-
-
-def compute_safe_zones(
-    proposals_doc: dict[str, Any],
-    *,
-    protect_labels: Sequence[str] = ("face", "head", "mouth", "eye", "hand", "fg_subject", "person"),
-    margin_px: int = 16,
-    check_box: Sequence[float] | None = None,
-) -> dict[str, Any]:
-    """Pure-Python safe-zone calculator to avoid placing signs/dialogue over character faces or active subjects."""
-    w, h = [int(v) for v in proposals_doc.get("video_size", [1920, 1080])]
-    wanted = {str(lbl).strip().lower() for lbl in protect_labels if str(lbl).strip()}
-    protected_boxes: list[dict[str, Any]] = []
-    for prop in proposals_doc.get("proposals", []):
-        lbl = str(prop.get("label", "")).strip().lower()
-        if wanted and lbl not in wanted:
-            continue
-        bx, by, bw, bh = [int(v) for v in prop["bbox"]]
-        px0 = max(0, bx - int(margin_px))
-        py0 = max(0, by - int(margin_px))
-        px1 = min(w, bx + bw + int(margin_px))
-        py1 = min(h, by + bh + int(margin_px))
-        protected_boxes.append({
-            "id": prop.get("id"),
-            "label": lbl,
-            "raw_bbox": [bx, by, bw, bh],
-            "padded_bbox": [px0, py0, max(1, px1 - px0), max(1, py1 - py0)],
-        })
-
-    # Compute largest unobstructed full-width top/bottom and full-height left/right margins
-    if protected_boxes:
-        min_x = min(b["padded_bbox"][0] for b in protected_boxes)
-        min_y = min(b["padded_bbox"][1] for b in protected_boxes)
-        max_x = max(b["padded_bbox"][0] + b["padded_bbox"][2] for b in protected_boxes)
-        max_y = max(b["padded_bbox"][1] + b["padded_bbox"][3] for b in protected_boxes)
-    else:
-        min_x, min_y, max_x, max_y = w, h, 0, 0
-
-    bands = {
-        "top_strip": [0, 0, w, max(0, min_y)],
-        "bottom_strip": [0, min(h, max_y), w, max(0, h - max_y)],
-        "left_strip": [0, 0, max(0, min_x), h],
-        "right_strip": [min(w, max_x), 0, max(0, w - max_x), h],
-    }
-    best_band = max(bands.items(), key=lambda kv: kv[1][2] * kv[1][3])[0]
-
-    collision_report = None
-    if check_box is not None and len(check_box) == 4:
-        cb = [float(v) for v in check_box]
-        hits = []
-        for pb in protected_boxes:
-            ov = _box_overlap_ratio(cb, pb["padded_bbox"])
-            if ov > 0.0:
-                hits.append({"id": pb["id"], "label": pb["label"], "overlap_ratio": round(ov, 4), "bbox": pb["padded_bbox"]})
-        collision_report = {
-            "candidate_box": [int(round(v)) for v in cb],
-            "collides": bool(hits),
-            "hit_count": len(hits),
-            "hits": hits,
-        }
-
-    return {
-        "schema": "ass-studio.subject-safe-zones.v1",
-        "video_size": [w, h],
-        "margin_px": int(margin_px),
-        "protected_count": len(protected_boxes),
-        "protected_regions": protected_boxes,
-        "clear_strips": bands,
-        "recommended_strip": best_band,
-        "check_box_result": collision_report,
-    }
+from object_clip_temporal import (  # noqa: E402
+    _clamp_roi,
+    _compute_dis_flow,
+    _detect_cadence_groups,
+    _discover_mask_frames,
+    _fill_mask_holes,
+    _filter_connected_components,
+    _mask_iou,
+    _morph_mask,
+    _segment_color_sequence,
+    _segment_diff_sequence,
+    _segment_grabcut_sequence,
+    _temporal_smooth_masks,
+    _vectorize_mask_adaptive,
+    _warp_array_by_flow,
+)
+from object_clip_perception import (  # noqa: E402
+    _box_iou_xywh,
+    _box_overlap_ratio,
+    _load_depth_maps_for_frames,
+    compute_safe_zones,
+    evaluate_depth_order_gate,
+    evaluate_subject_quality_gate,
+    resolve_proposal_selection,
+    run_discover,
+)
 
 
 def _probe_backends(model_path: str | None = None, detector_models: Sequence[str] = ()) -> dict[str, Any]:
@@ -1762,10 +468,8 @@ def cmd_probe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         rec_backend = "birefnet"
     elif caps["local_backends"]["isnetis"]:
         rec_backend = "isnetis"
-    elif caps["local_backends"]["sam3_local"]:
-        rec_backend = "sam3_local"
-    elif caps["local_backends"]["sam2_local"]:
-        rec_backend = "sam2_local"
+    # Note: sam2_local/sam3_local require external Colab/roto manifest export (`backend=masks`),
+    # so recommended_backend only emits backends directly callable via `object_clip.py segment`.
 
     rep: dict[str, Any] = {
         "schema": "ass-studio.object-clip-probe.v1",
@@ -1855,6 +559,8 @@ def run_segment(
     target_rgb: tuple[int, int, int] | None = None,
     color_space: str = "lab",
     color_tol: float = 22.0,
+    include_outline: bool = False,
+    outline_px: int = 3,
     clean_plate: str | Path | None = None,
     ref_frame: int = 0,
     diff_thresh: float = 24.0,
@@ -1884,6 +590,7 @@ def run_segment(
     min_area: float = 16.0,
     epsilon: float = 1.5,
     outside_epsilon: float | None = None,
+    smooth_contour: float = 0.0,
     max_vertices: int = 240,
     p_scale: int = 1,
     vector_backend: str = "opencv",
@@ -1989,8 +696,9 @@ def run_segment(
             uniq_alphas = [None] * len(uniq_masks)
         elif backend == "color":
             uniq_masks = _segment_color_sequence(
-                active_records, target_rgb=target_rgb, points=points, roi=roi,
-                color_space=color_space, color_tol=color_tol,
+                active_records, target_rgb=target_rgb, points=points, neg_points=neg_points,
+                ref_frame=active_ref, roi=roi, color_space=color_space, color_tol=color_tol,
+                include_outline=include_outline, outline_px=outline_px, imgs_bgr=active_imgs,
             )
             uniq_alphas = [None] * len(uniq_masks)
         elif backend == "diff":
@@ -2198,6 +906,7 @@ def run_segment(
                     threshold=int(round(max(0.0, min(1.0, float(threshold))) * 255.0)),
                     sign_roi=scaled_sign_roi,
                     outside_epsilon=outside_epsilon,
+                    smooth_contour=smooth_contour,
                 )
                 if soft_n > 1 and scaled_al is not None and vec.get("drawing"):
                     band_drawings: list[dict[str, Any]] = []
@@ -2248,7 +957,13 @@ def run_segment(
                 entry["soft_band_drawings"] = vec["soft_band_drawings"]
             frames_out.append(entry)
 
-    q_gate = evaluate_subject_quality_gate(frames_out, [int(target_w), int(target_h)], max_vertices=max_vertices)
+    q_gate = evaluate_subject_quality_gate(
+        frames_out,
+        [int(target_w), int(target_h)],
+        max_vertices=max_vertices,
+        vector_backend=vector_backend,
+        sign_roi=scaled_sign_roi,
+    )
 
     return {
         "schema": "ass-studio.object-clip-masks.v1",
@@ -2281,8 +996,11 @@ def run_segment(
             "min_area": float(min_area),
             "epsilon": float(epsilon),
             "outside_epsilon": outside_epsilon,
+            "smooth_contour": float(smooth_contour),
             "max_vertices": int(max_vertices),
             "vector_backend": vector_backend,
+            "include_outline": bool(include_outline),
+            "outline_px": int(outline_px),
         },
         "frame_count": len(frames_out),
         "active_frame_count": active_count,
@@ -2921,7 +1639,13 @@ def run_qa(
         else (masks_data.get("params") or {}).get("max_vertices", 240)
     )
 
-    gate = evaluate_subject_quality_gate(frames, [prx, pry], max_vertices=eff_max_verts)
+    vb_used = str((masks_data.get("params") or {}).get("vector_backend", "opencv"))
+    sr_raw = masks_data.get("sign_roi")
+    sr_scaled = None
+    if sr_raw and len(sr_raw) == 4:
+        vw, vh = [int(v) for v in masks_data.get("video_size", [prx, pry])]
+        sr_scaled = (sr_raw[0] * prx / max(1, vw), sr_raw[1] * pry / max(1, vh), sr_raw[2] * prx / max(1, vw), sr_raw[3] * pry / max(1, vh))
+    gate = evaluate_subject_quality_gate(frames, [prx, pry], max_vertices=eff_max_verts, vector_backend=vb_used, sign_roi=sr_scaled)
     active_count = sum(1 for f in frames if f.get("active"))
 
     # Optional frame path mapping override.
@@ -3067,6 +1791,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_seg.add_argument("--target-rgb", help="Target RGB color r,g,b or #RRGGBB (backend=color)")
     p_seg.add_argument("--color-space", choices=["lab", "hsv", "bgr"], default="lab")
     p_seg.add_argument("--color-tol", type=float, default=22.0)
+    p_seg.add_argument("--include-outline", action="store_true", help="Absorb adjacent dark anime cel-ink outlines (backend=color)")
+    p_seg.add_argument("--outline-px", type=int, default=3, help="Max outline dilation radius in px when --include-outline is set")
     p_seg.add_argument("--clean-plate", help="Static background PNG path (backend=diff)")
     p_seg.add_argument("--ref-frame", type=int, default=0)
     p_seg.add_argument("--diff-thresh", type=float, default=24.0)
@@ -3096,8 +1822,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_seg.add_argument("--min-area", type=float, default=16.0)
     p_seg.add_argument("--epsilon", type=float, default=1.5)
     p_seg.add_argument("--outside-epsilon", type=float, help="Coarser RDP epsilon outside --sign-roi for compact contours")
+    p_seg.add_argument("--smooth-contour", type=float, default=0.0, help="Sub-pixel Gaussian contour smoothing sigma (e.g. 1.5-2.5) before Bezier fitting to eliminate raster sawtooth")
     p_seg.add_argument("--max-vertices", type=int, default=240)
-    p_seg.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3])
+    p_seg.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
     p_seg.add_argument("--vector-backend", choices=["opencv", "bezier", "vtracer", "auto"], default="opencv")
     p_seg.add_argument("--play-res", help="Target ASS PlayRes WxH (overrides --ass)")
     p_seg.add_argument("--ass", help="Optional .ass file to read PlayResX/PlayResY automatically")
@@ -3125,7 +1852,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_app.add_argument("--no-keep-source", dest="keep_source", action="store_false")
     p_app.add_argument("--on-existing-clip", choices=["error", "replace", "intersect", "difference"], default="error")
     p_app.add_argument("--soft-bands", type=int, default=1, choices=[1, 2, 3], help="Emit stacked multi-band feathered \\iclip layers (requires soft_band_drawings in masks)")
-    p_app.add_argument("--p-scale", type=int, choices=[1, 2, 3])
+    p_app.add_argument("--p-scale", type=int, choices=[1, 2, 3, 4])
     p_app.add_argument("--fps", type=float)
     p_app.add_argument("--pts-tol-ms", type=float, default=25.0)
     p_app.add_argument("--no-coalesce", action="store_true")
@@ -3249,6 +1976,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_rgb=_parse_rgb_arg(args.target_rgb),
                 color_space=args.color_space,
                 color_tol=args.color_tol,
+                include_outline=args.include_outline,
+                outline_px=args.outline_px,
                 clean_plate=args.clean_plate,
                 ref_frame=eff_ref,
                 diff_thresh=args.diff_thresh,
@@ -3278,6 +2007,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_area=args.min_area,
                 epsilon=args.epsilon,
                 outside_epsilon=args.outside_epsilon,
+                smooth_contour=args.smooth_contour,
                 max_vertices=args.max_vertices,
                 p_scale=args.p_scale,
                 vector_backend=args.vector_backend,

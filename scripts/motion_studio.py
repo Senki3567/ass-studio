@@ -944,6 +944,8 @@ def text_to_ass_shape(
     anchor="an7",
     shaper="auto",
     language="vi",
+    line_spacing=1.22,
+    align="center",
 ):
     """Convert a text string (including Vietnamese diacritics) into an exact ASS \\p1..\\p4 vector drawing
     using fontTools glyph outlines and TrueType quadratic-to-cubic Bezier degree elevation (Yutils / ILL equivalent).
@@ -966,6 +968,7 @@ def text_to_ass_shape(
     except ImportError as exc:
         raise ValueError("text-to-shape requires fontTools in this Python interpreter") from exc
 
+    import re
     import unicodedata
 
     fpath = Path(font_path).resolve()
@@ -1040,68 +1043,95 @@ def text_to_ass_shape(
             def _closePath(self):
                 self.raw_cmds.append(("c", []))
 
-        cursor_x = 0.0
         raw_cmds = []
         missing_chars = []
+        lines = re.split(r"\\N|\n", str(text))
+        line_step = float(fontsize) * float(line_spacing) * p_mult
 
+        hb_font = None
+        glyph_order = None
         if hb_mod is not None:
-            norm_text = unicodedata.normalize("NFC", text)
             blob = hb_mod.Blob.from_file_path(str(fpath))
             face = hb_mod.Face(blob, 0)
             hb_font = hb_mod.Font(face)
-            buf = hb_mod.Buffer()
-            buf.add_str(norm_text)
-            buf.guess_segment_properties()
-            if language:
-                buf.language = language
-            features = {"kern": True, "liga": True, "mark": True, "mkmk": True}
-            hb_mod.shape(hb_font, buf, features)
             glyph_order = tt.getGlyphOrder()
-            infos = buf.glyph_infos
-            positions = buf.glyph_positions
             shaper_used = "uharfbuzz"
-            for info, pos in zip(infos, positions):
-                gid = int(info.codepoint)
-                if gid == 0 or gid >= len(glyph_order):
-                    cl = int(info.cluster)
-                    if 0 <= cl < len(norm_text):
-                        missing_chars.append(norm_text[cl])
-                    continue
-                gname = glyph_order[gid]
-                ox = cursor_x + float(pos.x_offset) * scale
-                oy = baseline_y - float(pos.y_offset) * scale
-                pen = _AssPen(gset, ox, oy)
-                gset[gname].draw(pen)
-                if pen.raw_cmds:
-                    raw_cmds.extend(pen.raw_cmds)
-                adv = float(pos.x_advance) * scale
-                # Add extra tracking spacing only on non-zero-advance base glyphs (keeps combining marks anchored).
-                cursor_x += adv + (float(spacing) * p_mult if pos.x_advance > 0 else 0.0)
-        else:
-            kern_map = {}
+
+        kern_map = {}
+        hmtx = {}
+        if hb_mod is None:
             if kern and "kern" in tt:
                 for kt in tt["kern"].kernTables:
                     if hasattr(kt, "kernTable"):
                         kern_map.update(kt.kernTable)
-
             hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
-            prev_gname = None
-            for ch in text:
-                cp = ord(ch)
-                if cp not in cmap:
-                    missing_chars.append(ch)
-                    prev_gname = None
-                    continue
-                gname = cmap[cp]
-                if prev_gname is not None and (prev_gname, gname) in kern_map:
-                    cursor_x += float(kern_map[(prev_gname, gname)]) * scale
-                pen = _AssPen(gset, cursor_x, baseline_y)
-                gset[gname].draw(pen)
-                if pen.raw_cmds:
-                    raw_cmds.extend(pen.raw_cmds)
-                adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
-                cursor_x += adv_units * scale + float(spacing) * p_mult
-                prev_gname = gname
+
+        line_results = []
+        max_line_w = 0.0
+        for line_idx, line_str in enumerate(lines):
+            cx = 0.0
+            ly = baseline_y + float(line_idx) * line_step
+            l_cmds = []
+            if hb_mod is not None and hb_font is not None:
+                norm_line = unicodedata.normalize("NFC", line_str)
+                buf = hb_mod.Buffer()
+                buf.add_str(norm_line)
+                buf.guess_segment_properties()
+                if language:
+                    buf.language = language
+                features = {"kern": True, "liga": True, "mark": True, "mkmk": True}
+                hb_mod.shape(hb_font, buf, features)
+                for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
+                    gid = int(info.codepoint)
+                    if gid == 0 or gid >= len(glyph_order):
+                        cl = int(info.cluster)
+                        if 0 <= cl < len(norm_line):
+                            missing_chars.append(norm_line[cl])
+                        continue
+                    gname = glyph_order[gid]
+                    ox = cx + float(pos.x_offset) * scale
+                    oy = ly - float(pos.y_offset) * scale
+                    pen = _AssPen(gset, ox, oy)
+                    gset[gname].draw(pen)
+                    if pen.raw_cmds:
+                        l_cmds.extend(pen.raw_cmds)
+                    adv = float(pos.x_advance) * scale
+                    cx += adv + (float(spacing) * p_mult if pos.x_advance > 0 else 0.0)
+            else:
+                prev_gname = None
+                for ch in line_str:
+                    cp = ord(ch)
+                    if cp not in cmap:
+                        missing_chars.append(ch)
+                        prev_gname = None
+                        continue
+                    gname = cmap[cp]
+                    if prev_gname is not None and (prev_gname, gname) in kern_map:
+                        cx += float(kern_map[(prev_gname, gname)]) * scale
+                    pen = _AssPen(gset, cx, ly)
+                    gset[gname].draw(pen)
+                    if pen.raw_cmds:
+                        l_cmds.extend(pen.raw_cmds)
+                    adv_units = float(hmtx.get(gname, (upm * 0.5, 0))[0])
+                    cx += adv_units * scale + float(spacing) * p_mult
+                    prev_gname = gname
+            line_results.append((cx, l_cmds))
+            if cx > max_line_w:
+                max_line_w = cx
+
+        for cx, l_cmds in line_results:
+            if len(lines) > 1 and align == "center":
+                dx = 0.5 * (max_line_w - cx)
+            elif len(lines) > 1 and align == "right":
+                dx = max_line_w - cx
+            else:
+                dx = 0.0
+            if abs(dx) > 1e-6:
+                for cmd, pts in l_cmds:
+                    raw_cmds.append((cmd, [(px + dx, py) for px, py in pts]))
+            else:
+                raw_cmds.extend(l_cmds)
+        cursor_x = max_line_w
     finally:
         if ttc is not None:
             ttc.close()

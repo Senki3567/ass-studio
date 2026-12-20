@@ -6,6 +6,21 @@ Nguồn bổ trợ: [geometry-animation.md](geometry-animation.md), [sign-fx-rec
 
 ---
 
+## 0. Nguyên Tắc Cốt Lõi — Agent Suy Nghĩ Trước, Script Chỉ Là Đòn Bẩy
+
+`object_clip.py` **không phải nút bấm "1-click ra sản phẩm hoàn hảo"**. Nhiệm vụ của script là tự động hóa các thao tác lặp lại tốn thời gian (trích frame, chống sôi nét cadence, bám biên nhiều frame, tiêm centisecond FBF), còn **khả năng quan sát, phán đoán hình học và quyết định phương pháp phải thuộc về Agent**:
+
+1. **Quan sát cảnh trước khi chọn cách cắt**:
+   - **Vật cản tĩnh hoặc hình học anime đơn giản** (1–3 lọn tóc nhọn tĩnh, cạnh tường, khung cửa, vai nhân vật đứng yên): **ĐỪNG** dùng phân vùng pixel raster thô rồi vector hóa ra đường răng cưa 40+ đỉnh. Hãy chạy `visual_evidence.py ruler-crop frame.png --roi x,y,w,h --zoom 3 --sample-points "..." --output ruler.png --force --compact` để đọc trực tiếp tọa độ biên + mã màu ASS rồi viết thẳng đường Bézier sạch (`\iclip` chỉ 5–15 lệnh `m/l/b`) — vừa sắc tuyệt đối, vừa nhẹ, vừa không bao giờ răng cưa.
+   - **Vật cản chuyển động cel-shaded** (tóc lắc, tay vẫy nhiều frame): Dùng script để tự động hóa phần lặp FBF, nhưng luôn bật `--smooth-contour 1.8` (hoặc `2.0–2.5`) + `--vector-backend bezier --p-scale 4` + `--cadence-dedup` để triệt tiêu răng cưa pixel; ưu tiên `color` + `--include-outline` + `--morph-close` thay vì `diff` nếu nền chữ gốc có rung 1px gây đốm đen bám mép.
+2. **Không bao giờ tin mù vào `IoU` hay `quality_gate = PASS`**:
+   - Một mask có `IoU = 0.90+` vẫn có thể **nham nhở, răng cưa, hoặc lộ đốm chữ gốc** khi burn thật qua `libass`.
+   - Bắt buộc mở ảnh burn-in `libass` phóng to 2× (crop đúng vùng sign + mép vật cản) bằng 1 lệnh `visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png --force --compact` để tự kiểm bằng mắt. Nếu thấy mép cắt răng cưa, lộ viền chữ cũ hoặc miếng đè nền bị phẳng thô — **tuyệt đối không bàn giao**, phải sửa phương pháp cắt / làm mượt biên / xử lý nền đè rồi render kiểm lại.
+3. **Miếng đè nền (paint-over) phải hòa vào khung anime**:
+   - Không dán một hình chữ nhật đơn sắc phẳng lên bảng gỗ/tường có vân sáng tối; luôn lấy mẫu màu đa vùng/gradient, làm mềm biên (`\blur`) vừa đủ và khớp độ mềm nét chữ (`\blur`) của khung hình gốc.
+
+---
+
 ## 1. Quy Trình 6 Giai Đoạn Chuẩn (Stage 0 → Stage 5)
 
 ```

@@ -1,5 +1,12 @@
 # Karaoke có thiết kế, nhịp và nguồn chỉnh được
 
+## 0. Ma Trận Chọn Chiến Lược Theo Độ Phức Tạp (Agent-First)
+
+| Dạng karaoke / KFX | Chiến lược khuyên dùng | Cổng nghiệm thu bắt buộc |
+|---|---|---|
+| **Sửa nhỏ / kiểm timing / đổi style hoặc fade đơn giản** | Dùng `kfx_inspect.py` kiểm cấu trúc & clock → sửa trực tiếp source/native tag (`\k`, `\t`, `gradient-by-char`, `reveal-phantom`); **không** bake FBF toàn bài | `ass_tools.py compare` + `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` tại nốt ngắn/dài |
+| **KFX nhiều lớp / biến hình từng grapheme / đa tập OP-ED** | Tách rõ `sung_start/end` (content clock) khỏi visibility clock; dùng generator deterministic / `motion_studio.py compile` cho phần lặp nhiều syllable | Soi `qa_2x.png` đầu/giữa/cuối highlight, đoạn giao 2 câu + đo `libass_render.py --summary-stats` |
+
 ## Đọc nguồn và chốt ngôn ngữ hình
 
 Tìm editable source, source comments, generator, config và output hiện hành. Nếu chỉ có rendered ASS, dựng lại nguồn từ các lớp chữ/nhịp bằng đối chiếu; không dùng mọi Dialogue effect như một cue lời riêng. Xác nhận câu, syllable, ngôn ngữ, chính tả, font/layout và timing. Giữ rendered master để so sánh khi thay dịch/font.

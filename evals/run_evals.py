@@ -265,6 +265,62 @@ def _eval_mcp_and_colab_contract() -> dict[str, Any]:
     return {"mcp_tools": len(ass_studio_mcp.TOOL_CATALOG), "colab_workers_verified": workers}
 
 
+def _eval_agent_first_primitives() -> dict[str, Any]:
+    """Case 7: Agent-First primitives (ruler-crop, 0-based rebasing, direct frames.json, Layer A/B/D --schema)."""
+    import motion_track
+    import surface_warp
+    import visual_evidence
+    from PIL import Image
+    import numpy as np
+
+    schema_checks = [
+        ("video_frames.py", ["--schema", "--compact"]),
+        ("visual_evidence.py", ["ruler-crop", "--schema", "--compact"]),
+        ("visual_evidence.py", ["preview-burn", "--schema", "--compact"]),
+        ("scan_layout_overflow.py", ["--schema", "--compact"]),
+        ("shape_ops.py", ["normalize", "--schema", "--compact"]),
+        ("ass_optimize.py", ["--schema", "--compact"]),
+        ("studio_check.py", ["--schema", "--compact"]),
+    ]
+    for script, args in schema_checks:
+        p = subprocess.run([sys.executable, str(SCRIPTS_DIR / script), *args], capture_output=True, text=True, check=True)
+        d = json.loads(p.stdout)
+        assert d.get("schema") == "ass-studio.cli-schema.v1", f"Unexpected schema for {script}: {d}"
+
+    with tempfile.TemporaryDirectory(prefix="eval_af_") as td:
+        td_p = Path(td)
+        # 1-based ffmpeg export rebasing -> 0-based across motion_track & surface_warp
+        f1 = td_p / "one_based"
+        f1.mkdir()
+        for idx in (1, 2, 3):
+            arr = np.full((40, 60, 3), (200, 40, 10), dtype=np.uint8)
+            Image.fromarray(arr).save(f1 / f"frame_{idx:04d}.png")
+        mt_recs = motion_track.discover_frames(f1, fallback_fps=24.0)
+        sw_recs = surface_warp._load_frame_records(f1, fps=24.0)
+        assert [r["frame_index_0based"] for r in mt_recs] == [0, 1, 2]
+        assert [r["frame_index_0based"] for r in sw_recs] == [0, 1, 2]
+
+        # Direct frames.json manifest path accepted
+        mf = f1 / "frames.json"
+        mf.write_text(json.dumps({"frames": [{"frame_index_0based": 0, "pts_time_s": 0.0, "file": "frame_0001.png"}]}), encoding="utf-8")
+        mf_recs = motion_track.discover_frames(mf, fallback_fps=24.0)
+        assert len(mf_recs) == 1 and mf_recs[0]["frame_index_0based"] == 0
+
+        # ruler-crop native coordinate & ASS &HBBGGRR& sampling
+        ruler_out = td_p / "ruler.png"
+        rc_rep = visual_evidence.ruler_crop(f1 / "frame_0001.png", ruler_out, roi="5,5,50,30", zoom=2, sample_points="20,20", force=True)
+        assert rc_rep["schema"] == "ass-studio.ruler-crop.v1"
+        assert rc_rep["samples"][0]["ass_color"] == "&H0A28C8&"
+        assert ruler_out.is_file()
+
+    return {
+        "schemas_verified": len(schema_checks),
+        "rebased_1based_to_0based": True,
+        "direct_manifest_supported": True,
+        "ruler_crop_ass_color": "&H0A28C8&",
+    }
+
+
 CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("field_edit_effect_only", _eval_field_edit_effect_only),
     ("layoutres_3d_trap", _eval_layoutres_3d_trap),
@@ -272,6 +328,7 @@ CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("tps_cloth_warp_budget", _eval_tps_cloth_warp_budget),
     ("visual_metrics_som", _eval_visual_metrics_som),
     ("mcp_and_colab_contract", _eval_mcp_and_colab_contract),
+    ("agent_first_primitives", _eval_agent_first_primitives),
 ]
 
 

@@ -130,6 +130,29 @@ def _parse_play_res(val: str | tuple[int, int] | None) -> tuple[int, int] | None
     return (w, h)
 
 
+def _parse_roi_tokens(raw: Sequence[str] | str | None) -> tuple[int, int, int, int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in raw.split(",") if t.strip() != ""]
+    else:
+        tokens = []
+        for item in raw:
+            for part in str(item).split(","):
+                part = part.strip()
+                if part != "":
+                    tokens.append(part)
+    if len(tokens) != 4:
+        raise ValueError(f"Invalid --roi {raw!r}; expected x,y,w,h or 4 integers X Y W H")
+    try:
+        x, y, w, h = (int(round(float(t))) for t in tokens)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --roi {raw!r}; x,y,w,h must be integers") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"--roi width and height must be positive, got {w}x{h}")
+    return (x, y, w, h)
+
+
 def detect_model_arch(
     model_path: str | Path | None = None,
     *,
@@ -765,7 +788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--frames-dir", help="Directory of frames (or frames.json)")
     p_run.add_argument("--model", help="Path to local birefnet-toonout.onnx or isnetis.onnx")
     p_run.add_argument("--arch", choices=SUPPORTED_ARCHS, default="auto", help="Model architecture: auto|birefnet|isnetis")
-    p_run.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"), help="Sign ROI bounding box")
+    p_run.add_argument("--roi", nargs="+", metavar="X,Y,W,H", help="Sign ROI as x,y,w,h (or legacy 4 ints X Y W H)")
     p_run.add_argument("--threshold", type=float, default=0.5)
     p_run.add_argument("--epsilon", type=float, default=1.5)
     p_run.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3])
@@ -852,7 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_occlusion_clip(
             args.frames_dir,
             args.model,
-            roi=tuple(args.roi) if args.roi else None,
+            roi=_parse_roi_tokens(args.roi),
             arch=args.arch,
             threshold=args.threshold,
             epsilon=args.epsilon,

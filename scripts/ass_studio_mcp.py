@@ -73,8 +73,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds"],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and preview burn.",
-        "actions": ["visual_qa", "compare", "readability", "seam_check", "blur_calib", "preview_burn"],
+        "description": "Visual QA pipeline, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and 1-shot preview burn + 2x ROI crop.",
+        "actions": ["visual_qa", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "preview_burn"],
     },
     "ass_motion": {
         "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, and object_clip.",
@@ -85,8 +85,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["inspect", "search", "match_font", "match_image", "vi_patch", "verify", "tweak"],
     },
     "ass_colab": {
-        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, depth_surface, ocr_sr, sign_scan, param_opt, embed, vector).",
-        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_param_opt", "run_embed", "run_vector"],
+        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, vector).",
+        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_curved_text", "run_param_opt", "run_embed", "run_vector"],
     },
 }
 
@@ -443,11 +443,35 @@ def dispatch_ass_edit(
     return _run_cli("ass_optimize.py", argv, compact=compact)
 
 
+def _coerce_str_tokens(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [t.strip() for t in val.replace(";", ",").split(",") if t.strip() != ""]
+    if isinstance(val, (int, float)):
+        return [str(val)]
+    out: list[str] = []
+    for item in val:
+        for t in str(item).split(","):
+            t = t.strip()
+            if t != "":
+                out.append(t)
+    return out
+
+
+def _coerce_roi_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return ",".join(str(v) for v in val)
+    return str(val)
+
+
 def dispatch_ass_visual(
     action: str,
     ass_path: str | None = None,
     video_path: str | None = None,
-    frames: list[int] | None = None,
+    frames: list[int] | str | None = None,
     out_dir: str | None = None,
     before_png: str | None = None,
     after_png: str | None = None,
@@ -458,35 +482,47 @@ def dispatch_ass_visual(
     tonemap: str = "auto",
     ruler_grid: int | None = 100,
     som_marks: str | None = None,
-    roi: str | None = None,
+    roi: str | list[int] | None = None,
     ring_px: int = 6,
     strict_3d_headers: bool = False,
-    boundaries_ms: list[int] | None = None,
+    boundaries_ms: list[int] | str | None = None,
     window_ms: int = 15,
     max_mae: float = 0.5,
-    blurs: list[float] | None = None,
+    blurs: list[float] | str | None = None,
     playres: str = "1920x1080",
+    play_res: str | None = None,
     target_sigma: float | None = None,
     out_video: str | None = None,
     matrix: str = "auto",
+    image_path: str | None = None,
+    output_path: str | None = None,
+    points: str | None = None,
+    zoom: int | None = None,
+    grid_step: int = 0,
+    patch_radius: int = 2,
+    audit_frames: list[int] | str | None = None,
+    crop_out: str | None = None,
     force: bool = False,
     compact: bool = True,
 ) -> str:
     bad = _require_action("ass_visual", action)
     if bad:
         return bad
+    roi_str = _coerce_roi_str(roi)
+    eff_play_res = play_res or playres
     if action == "visual_qa":
-        if not ass_path or not video_path or not frames or not out_dir:
+        frame_tokens = _coerce_str_tokens(frames)
+        if not ass_path or not video_path or not frame_tokens or not out_dir:
             return _err_json("missing_arg", "ass_path, video_path, frames, and out_dir are required for visual_qa", field_path="$")
-        argv = ["visual-qa", ass_path, "--video", video_path, "--frames", *[str(f) for f in frames], "--out-dir", out_dir, "--tonemap", tonemap, "--ring-px", str(ring_px)]
+        argv = ["visual-qa", ass_path, "--video", video_path, "--frames", *[str(int(f)) for f in frame_tokens], "--out-dir", out_dir, "--tonemap", tonemap, "--ring-px", str(ring_px)]
         if size:
             argv.extend(["--size", size])
         if ruler_grid is not None:
             argv.extend(["--ruler-grid", str(ruler_grid)])
         if som_marks:
             argv.extend(["--som-marks", som_marks])
-        if roi:
-            argv.extend(["--roi", roi])
+        if roi_str:
+            argv.extend(["--roi", roi_str])
         if strict_3d_headers:
             argv.append("--strict-3d-headers")
         for fd in font_dirs or []:
@@ -498,8 +534,8 @@ def dispatch_ass_visual(
         if not before_png or not after_png or not out_dir:
             return _err_json("missing_arg", "before_png, after_png, and out_dir are required for compare", field_path="$")
         argv = ["compare", before_png, after_png, "--output", out_dir]
-        if roi:
-            argv.extend(["--roi", roi])
+        if roi_str:
+            argv.extend(["--roi", roi_str])
         else:
             argv.append("--auto-roi")
         if ruler_grid is not None:
@@ -513,35 +549,65 @@ def dispatch_ass_visual(
         if not overlay_png or not background_png:
             return _err_json("missing_arg", "overlay_png and background_png are required for readability", field_path="$")
         argv = ["readability-check", overlay_png, background_png, "--ring-px", str(ring_px)]
-        if roi:
-            argv.extend(["--roi", roi])
+        if roi_str:
+            argv.extend(["--roi", roi_str])
         return _run_cli("visual_evidence.py", argv, compact=compact)
     if action == "seam_check":
-        if not ass_path or not boundaries_ms:
+        b_tokens = _coerce_str_tokens(boundaries_ms)
+        if not ass_path or not b_tokens:
             return _err_json("missing_arg", "ass_path and boundaries_ms are required for seam_check", field_path="$")
-        argv = ["seam-check", ass_path, "--boundaries-ms", *[str(b) for b in boundaries_ms], "--window-ms", str(window_ms), "--size", size or "1920x1080", "--max-mae", str(max_mae)]
+        argv = ["seam-check", ass_path, "--boundaries-ms", *[str(int(b)) for b in b_tokens], "--window-ms", str(window_ms), "--size", size or "1920x1080", "--max-mae", str(max_mae)]
         for fd in font_dirs or []:
             argv.extend(["--font-dir", fd])
-        if roi:
-            argv.extend(["--roi", roi])
+        if roi_str:
+            argv.extend(["--roi", roi_str])
         if force:
             argv.append("--force")
         return _run_cli("visual_evidence.py", argv, compact=compact)
     if action == "blur_calib":
-        if not blurs:
+        blur_tokens = _coerce_str_tokens(blurs)
+        if not blur_tokens:
             return _err_json("missing_arg", "blurs is required for blur_calib", field_path="$.blurs")
-        argv = ["blur-calib", "--blurs", *[str(b) for b in blurs], "--playres", playres, "--size", size or playres]
+        argv = ["blur-calib", "--blurs", *[str(float(b)) for b in blur_tokens], "--play-res", eff_play_res, "--size", size or eff_play_res]
         if target_sigma is not None:
             argv.extend(["--target-sigma", str(target_sigma)])
         if force:
             argv.append("--force")
         return _run_cli("visual_evidence.py", argv, compact=compact)
+    if action == "ruler_crop":
+        if not image_path or not output_path:
+            return _err_json("missing_arg", "image_path and output_path are required for ruler_crop", field_path="$")
+        argv = ["ruler-crop", image_path, "--output", output_path, "--patch-radius", str(patch_radius)]
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        if zoom is not None:
+            argv.extend(["--zoom", str(zoom)])
+        if grid_step:
+            argv.extend(["--grid-step", str(grid_step)])
+        if points:
+            argv.extend(["--points", points])
+        if force:
+            argv.append("--force")
+        return _run_cli("visual_evidence.py", argv, compact=compact)
     # preview_burn
-    if not ass_path or not video_path or not out_video:
-        return _err_json("missing_arg", "ass_path, video_path, and out_video are required for preview_burn", field_path="$")
-    argv = ["preview-burn", ass_path, "--video", video_path, "--out", out_video, "--matrix", matrix, "--tonemap", tonemap]
+    if not ass_path or not video_path or (not out_video and not crop_out):
+        return _err_json("missing_arg", "ass_path, video_path, and out_video (or crop_out) are required for preview_burn", field_path="$")
+    argv = ["preview-burn", ass_path, "--video", video_path, "--matrix", matrix, "--tonemap", tonemap]
+    if out_video:
+        argv.extend(["--out", out_video])
     if font_dirs:
         argv.extend(["--font-dir", font_dirs[0]])
+    audit_tokens = _coerce_str_tokens(audit_frames)
+    if audit_tokens:
+        argv.extend(["--audit-frames", ",".join(str(int(f)) for f in audit_tokens)])
+    if crop_out:
+        argv.extend(["--crop-out", crop_out])
+    if roi_str:
+        argv.extend(["--roi", roi_str])
+    if zoom is not None:
+        argv.extend(["--zoom", str(zoom)])
+    if grid_step:
+        argv.extend(["--grid-step", str(grid_step)])
     if force:
         argv.append("--force")
     return _run_cli("visual_evidence.py", argv, compact=compact)
@@ -826,6 +892,7 @@ def dispatch_ass_colab(
         "run_depth_surface": "depth-surface",
         "run_ocr_sr": "ocr-sr",
         "run_sign_scan": "sign-scan",
+        "run_curved_text": "curved-text",
         "run_param_opt": "param-opt",
         "run_embed": "embed",
         "run_vector": "vector",
@@ -949,11 +1016,20 @@ def create_mcp_server():
         boundaries_ms: list[int] | None = None,
         window_ms: int = 15,
         max_mae: float = 0.5,
-        blurs: list[float] | None = None,
+        blurs: list[float] | str | None = None,
         playres: str = "1920x1080",
+        play_res: str | None = None,
         target_sigma: float | None = None,
         out_video: str | None = None,
         matrix: str = "auto",
+        image_path: str | None = None,
+        output_path: str | None = None,
+        points: str | None = None,
+        zoom: int | None = None,
+        grid_step: int = 0,
+        patch_radius: int = 2,
+        audit_frames: list[int] | str | None = None,
+        crop_out: str | None = None,
         force: bool = False,
         compact: bool = True,
     ) -> str:
@@ -964,8 +1040,11 @@ def create_mcp_server():
             size=size, tonemap=tonemap, ruler_grid=ruler_grid, som_marks=som_marks,
             roi=roi, ring_px=ring_px, strict_3d_headers=strict_3d_headers,
             boundaries_ms=boundaries_ms, window_ms=window_ms, max_mae=max_mae,
-            blurs=blurs, playres=playres, target_sigma=target_sigma,
-            out_video=out_video, matrix=matrix, force=force, compact=compact,
+            blurs=blurs, playres=playres, play_res=play_res, target_sigma=target_sigma,
+            out_video=out_video, matrix=matrix, image_path=image_path,
+            output_path=output_path, points=points, zoom=zoom, grid_step=grid_step,
+            patch_radius=patch_radius, audit_frames=audit_frames, crop_out=crop_out,
+            force=force, compact=compact,
         )
 
     @mcp2.tool(description=TOOL_CATALOG["ass_motion"]["description"])

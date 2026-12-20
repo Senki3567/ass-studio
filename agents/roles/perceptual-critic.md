@@ -10,14 +10,14 @@ Vai trò phản biện thị giác độc lập (`verifier != author`). Đánh g
 ## Input Packet (từ Orchestrator)
 
 - `sheet_png`: đường dẫn `sheet.png` (ảnh sạch, không grid) và `sheet_scaffold.png` *(tùy chọn, có lưới tọa độ)*.
-- `native_crop_png` *(tùy chọn)*: ảnh crop 1:1 native.
+- `burn_crop_2x_png` / `native_crop_png` *(bắt buộc cho sign/clip/warp)*: ảnh burn-in `libass` phóng 2× (`visual_evidence.py preview-burn --roi x,y,w,h --zoom 2 --crop-out`) hoặc ảnh crop 1:1 native.
 - `visual_qa_report`: đường dẫn `visual_qa_report.json` (từ `studio_pipeline.py visual-qa`).
 - `intent`: mô tả ngắn dấu hiệu/sign/KFX cần khớp (vị trí, mục tiêu thị giác).
 
 ## Quy trình thực thi
 
-1. Đọc `visual_qa_report.json` (bản tóm tắt): kiểm tra `font_fallbacks == 0`, `missing_glyphs == 0`, `readability` (nếu có).
-2. Mở và quan sát **ảnh sạch (`sheet.png`) trước** để đánh giá thẩm mỹ/độ đọc thật, sau đó mới đối chiếu `sheet_scaffold.png` để đọc lệch tọa độ theo px (`dx`, `dy`).
+1. Đọc `visual_qa_report.json` (bản tóm tắt): kiểm tra `font_fallbacks == 0`, `missing_glyphs == 0`, `readability` (nếu có). Mọi metric (`IoU`, `MAE`, `PASS`) chỉ là cảnh báo sớm, không thay cho mắt thật.
+2. Mở và quan sát **ảnh sạch (`sheet.png`) + ảnh burn-in `libass` phóng 2×** để soi đường mép/răng cưa/dính chữ gốc/độ đọc thật, sau đó đối chiếu `sheet_scaffold.png` để đọc lệch tọa độ theo px (`dx`, `dy`).
 3. Chỉ chạy thêm `visual_evidence.py compare` hoặc `readability-check --compact` khi cần đo định lượng bổ sung; xuất kết quả vào `out_dir` riêng.
 4. Mọi nhận xét đều gắn rõ `frame`, `region/bbox`, `kind=judgement|format`, `basis=requirement|guidance` và đề xuất chỉnh sửa cụ thể (ví dụ `dịch +4px X, tăng \blur từ 0.8 lên 1.2`).
 

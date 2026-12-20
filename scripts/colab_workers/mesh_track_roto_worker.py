@@ -11,6 +11,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -311,20 +312,43 @@ def _load_frame_records(frames_dir: str | Path, fps: float = 24000 / 1001) -> li
             fp = Path(rec["file"])
             if not fp.is_absolute():
                 fp = (p.parent / fp).resolve()
+            fidx = int(rec.get("frame_index_0based", idx))
+            pts_val = rec.get("pts_ms_rounded")
+            if pts_val is None and rec.get("pts_time_s") is not None:
+                pts_val = round(float(rec["pts_time_s"]) * 1000.0)
+            if pts_val is None:
+                pts_val = round(fidx * 1000.0 / fps)
             out.append({
-                "frame_index": int(rec.get("frame_index_0based", idx)),
-                "time_ms": int(rec.get("pts_ms_rounded", round(idx * 1000.0 / fps))),
+                "frame_index": fidx,
+                "frame_index_0based": fidx,
+                "time_ms": int(pts_val),
                 "file": str(fp),
             })
+        out.sort(key=lambda r: r["frame_index"])
         return out
     if not p.is_dir():
         raise ValueError(f"frames_dir does not exist: {p}")
-    files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS)
+    manifest = p / "frames.json"
+    if manifest.is_file():
+        return _load_frame_records(manifest, fps=fps)
+    files = [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
     if not files:
         raise ValueError(f"No frame images found in {p}")
+    ordered = sorted(files, key=lambda fp: [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", fp.stem)])
+    extracted = [int(nums[-1]) if (nums := re.findall(r"\d+", fp.stem)) else None for fp in ordered]
+    if all(v is not None for v in extracted) and len(set(extracted)) == len(extracted):
+        raw_nums = [int(v) for v in extracted if v is not None]
+        if raw_nums == list(range(1, len(ordered) + 1)):
+            indices = list(range(len(ordered)))
+        else:
+            pairs = sorted(zip(raw_nums, ordered), key=lambda t: t[0])
+            ordered = [fp for _, fp in pairs]
+            indices = [idx for idx, _ in pairs]
+    else:
+        indices = list(range(len(ordered)))
     return [
-        {"frame_index": i, "time_ms": int(round(i * 1000.0 / fps)), "file": str(f.resolve())}
-        for i, f in enumerate(files)
+        {"frame_index": int(fidx), "frame_index_0based": int(fidx), "time_ms": int(round(fidx * 1000.0 / fps)), "file": str(f.resolve())}
+        for fidx, f in zip(indices, ordered)
     ]
 
 

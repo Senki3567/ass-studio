@@ -565,5 +565,154 @@ class TestObjectClipPipeline(unittest.TestCase):
         self.assertEqual(rep["split_source_count"], 2)
 
 
+    def test_color_multiseed_neg_points_ref_frame_and_outline(self) -> None:
+        """Multi-seed color matches lit+shaded regions, rejects neg_points, honors ref_frame, and captures cel outlines."""
+        import cv2
+        import numpy as np
+        from object_clip_temporal import _segment_color_sequence
+
+        # Frame 0 is blank white; Frame 1 (ref_frame=1) has lit hair (70,65,75), shadowed spike (42,40,48),
+        # dark cel outline (25,25,25) around hair, and a negative-seeded calligraphy stroke (30,30,30) on right.
+        f0 = np.full((120, 160, 3), 230, dtype=np.uint8)
+        f1 = np.full((120, 160, 3), 230, dtype=np.uint8)
+        # Hair block with 2px dark outline
+        f1[18:62, 18:52] = (25, 25, 25)  # outline
+        f1[20:40, 20:50] = (75, 65, 70)  # lit top (BGR)
+        f1[40:60, 20:50] = (48, 40, 42)  # shadowed lower spike (BGR)
+        # Separate negative-seeded brown calligraphy block on right
+        f1[20:60, 100:130] = (30, 50, 75)  # brown ink (BGR)
+
+        p0, p1 = self.root / "c_f0.png", self.root / "c_f1.png"
+        cv2.imwrite(str(p0), f0)
+        cv2.imwrite(str(p1), f1)
+        recs = [{"file": str(p0)}, {"file": str(p1)}]
+
+        masks = _segment_color_sequence(
+            recs,
+            points=[(35, 30), (35, 50)],
+            neg_points=[(115, 40)],
+            ref_frame=1,
+            color_space="lab",
+            color_tol=18.0,
+            include_outline=True,
+            outline_px=2,
+        )
+        m1 = masks[1]
+        self.assertGreater(int(m1[30, 35]), 127)  # lit top matched
+        self.assertGreater(int(m1[50, 35]), 127)  # shadowed spike matched
+        self.assertGreater(int(m1[19, 35]), 127)  # dark cel outline captured
+        self.assertEqual(int(m1[40, 115]), 0)     # neg_point brown calligraphy excluded
+
+    def test_grabcut_roi_cropped_sequence(self) -> None:
+        """ROI-cropped GrabCut produces accurate mask inside ROI without leaking outside crop."""
+        import cv2
+        import numpy as np
+        from object_clip_temporal import _segment_grabcut_sequence
+
+        im = np.full((240, 320, 3), (220, 210, 190), dtype=np.uint8)
+        cv2.rectangle(im, (120, 80), (190, 160), (40, 30, 180), -1)
+        p0 = self.root / "gc_f0.png"
+        cv2.imwrite(str(p0), im)
+        masks = _segment_grabcut_sequence(
+            [{"file": str(p0)}, {"file": str(p0)}],
+            roi=(110, 70, 90, 100),
+            points=[(155, 120)],
+            neg_points=[(112, 72), (198, 168)],
+            ref_frame=0,
+        )
+        self.assertEqual(len(masks), 2)
+        self.assertEqual(masks[0].shape, (240, 320))
+        self.assertGreater(int(masks[0][120, 155]), 127)
+        self.assertEqual(int(masks[0][10, 10]), 0)
+
+    def test_quality_gate_bezier_oob_empty_and_roi_flood(self) -> None:
+        """Quality gate allows Bezier handle overshoot near edges, FAILs empty sequences, and WARNs on >90% ROI flood."""
+        from object_clip_perception import evaluate_subject_quality_gate
+
+        # 1) Empty sequence -> FAIL
+        empty_frames = [{"frame_index_0based": i, "active": False, "area_px": 0, "vertex_count": 0} for i in range(5)]
+        g_empty = evaluate_subject_quality_gate(empty_frames, [1920, 1080])
+        self.assertEqual(g_empty["status"], "FAIL")
+        self.assertTrue(any("empty_mask_sequence" in w for w in g_empty["warnings"]))
+
+        # 2) Bezier control handle y=-48 near top border -> PASS (no false OOB FAIL)
+        bez_frames = [
+            {"frame_index_0based": 0, "active": True, "area_px": 5000, "vertex_count": 12, "bbox": [800, -48.5, 1050, 180]}
+        ]
+        g_bez = evaluate_subject_quality_gate(bez_frames, [1920, 1080], vector_backend="bezier")
+        self.assertEqual(g_bez["status"], "PASS")
+        self.assertEqual(g_bez["oob_frames"], [])
+
+        # 3) >90% sign_roi flood -> WARN (roi_flood_suspected)
+        flood_frames = [
+            {"frame_index_0based": i, "active": True, "area_px": 9500, "vertex_count": 8, "bbox": [100, 100, 200, 200]}
+            for i in range(4)
+        ]
+        g_flood = evaluate_subject_quality_gate(flood_frames, [1920, 1080], sign_roi=(100, 100, 100, 100))
+        self.assertEqual(g_flood["status"], "WARN")
+        self.assertTrue(any("roi_flood_suspected" in w for w in g_flood["warnings"]))
+
+    def test_cadence_dedup_p99_thin_strand_guard(self) -> None:
+        """p99 guard in _detect_cadence_groups detects thin moving hair tips even when mean ROI MAD < diff_thresh."""
+        import numpy as np
+        from object_clip_temporal import _detect_cadence_groups
+
+        base = np.full((200, 200, 3), 200, dtype=np.uint8)
+        moved = base.copy()
+        # Change only 1.5% of pixels (thin hair strand tip): mean MAD ~ 1.5 < 2.5, but p99 = 100 >= 18!
+        moved[10:20, 10:70] = 100
+        uniq, _, info = _detect_cadence_groups([base, moved], diff_thresh=2.5)
+        self.assertEqual(uniq, [0, 1])
+        self.assertEqual(info["unique_count"], 2)
+
+    def test_smooth_contour_and_bounded_bezier_handles(self) -> None:
+        """smooth_contour eliminates staircase and Bezier handles never explode out of PlayRes."""
+        import cv2
+        import numpy as np
+        from object_clip_temporal import _vectorize_mask_adaptive
+
+        mask = np.zeros((240, 320), dtype=np.uint8)
+        cv2.ellipse(mask, (160, 120), (65, 45), 18.0, 0, 360, 255, -1)
+        vec = _vectorize_mask_adaptive(
+            mask, epsilon=1.5, p_scale=4, vector_backend="bezier", smooth_contour=2.0
+        )
+        self.assertTrue(vec.get("drawing"))
+        bb = vec["bbox"]
+        self.assertGreaterEqual(bb[0], 0.0)
+        self.assertGreaterEqual(bb[1], 0.0)
+        self.assertLessEqual(bb[2], 320.0)
+        self.assertLessEqual(bb[3], 240.0)
+
+    def test_visual_evidence_ruler_crop_primitive(self) -> None:
+        """visual_evidence.py ruler-crop emits zoomed ruler PNG and exact ASS &HBBGGRR& color samples."""
+        import cv2
+        import numpy as np
+        import visual_evidence
+
+        im = np.full((120, 160, 3), (180, 140, 100), dtype=np.uint8)  # BGR(180,140,100) -> &HB48C64&
+        im[40:80, 50:110] = (30, 60, 210)  # BGR(30,60,210) -> &H1E3CD2&
+        src_p = self.root / "rc_src.png"
+        out_p = self.root / "rc_out.png"
+        cv2.imwrite(str(src_p), im)
+
+        rep = visual_evidence.ruler_crop(
+            src_p,
+            out_p,
+            roi="40,30,80,60",
+            zoom=3,
+            grid_step=20,
+            sample_points="10,10;75,55",
+            force=True,
+        )
+        self.assertEqual(rep["schema"], "ass-studio.ruler-crop.v1")
+        self.assertEqual(rep["roi"], [40, 30, 80, 60])
+        self.assertEqual(len(rep["samples"]), 2)
+        self.assertEqual(rep["samples"][0]["ass_color"], "&HB48C64&")
+        self.assertEqual(rep["samples"][1]["ass_color"], "&H1E3CD2&")
+        out_im = cv2.imread(str(out_p))
+        self.assertIsNotNone(out_im)
+        # Width = 80*3 = 240, Height = 60*3 + 28 header = 208
+        self.assertEqual(out_im.shape[:2], (208, 240))
+
 if __name__ == "__main__":
     unittest.main()

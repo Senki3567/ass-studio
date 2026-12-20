@@ -41,12 +41,15 @@ def _ensure_venv() -> None:
     except ImportError:
         pass
     here = Path(__file__).resolve().parent
-    for cand in (
+    env_db = os.environ.get("ASS_STUDIO_FONT_DB_DIR")
+    cands = [
         here.parent / ".venv/bin/python",
         here / ".venv/bin/python",
         Path.home() / ".local/share/ass-studio/.venv/bin/python",
-        Path("/media/cuongba956/Download/Fonts DB/.venv/bin/python"),
-    ):
+    ]
+    if env_db:
+        cands.append(Path(env_db) / ".venv/bin/python")
+    for cand in cands:
         if cand.exists() and Path(sys.executable).resolve() != cand.resolve():
             os.environ["VI_PATCH_NO_REEXEC"] = "1"
             os.execv(str(cand), [str(cand), *sys.argv])
@@ -70,7 +73,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 # Locate sibling font_db.py and font_vi_ff_ops.py
 _HERE = Path(__file__).resolve().parent
-for _p in (_HERE, _HERE.parent, Path("/media/cuongba956/Download/Fonts DB")):
+_ENV_DB = os.environ.get("ASS_STUDIO_FONT_DB_DIR")
+_SEARCH_DIRS = [_HERE, _HERE.parent] + ([Path(_ENV_DB)] if _ENV_DB else [])
+for _p in _SEARCH_DIRS:
     if (_p / "font_db.py").exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
         break
@@ -80,7 +85,7 @@ import font_db  # noqa: E402
 FF_OPS_SCRIPT = next(
     (
         str(_p / "font_vi_ff_ops.py")
-        for _p in (_HERE, _HERE.parent, Path("/media/cuongba956/Download/Fonts DB"))
+        for _p in _SEARCH_DIRS
         if (_p / "font_vi_ff_ops.py").exists()
     ),
     str(_HERE / "font_vi_ff_ops.py"),
@@ -629,7 +634,12 @@ def build_glyph_from_contours(tt: TTFont, contours: list[list[Any]], adv_w: int 
         g.recalcBounds(tt["glyf"])
         return g
     top = tt["CFF "].cff.topDictIndex[0]
-    t2pen = T2CharStringPen(int(round(adv_w)), None)
+    priv = getattr(top, "Private", None)
+    nom_w = int(round(getattr(priv, "nominalWidthX", 0) or 0))
+    def_w = int(round(getattr(priv, "defaultWidthX", 0) or 0))
+    adv_int = int(round(adv_w))
+    cs_w = None if adv_int == def_w else (adv_int - nom_w)
+    t2pen = T2CharStringPen(cs_w, None)
     q2c = Qu2CuPen(t2pen, max_err=0.5, all_cubic=True)
     s2p = PointToSegmentPen(q2c)
     rpen = ReverseContourPointPen(s2p)
@@ -830,7 +840,10 @@ def _run_ff_batch(upem: int, tasks: dict[str, dict[str, Any]]) -> dict[str, list
         in_p, out_p = os.path.join(td, "in.json"), os.path.join(td, "out.json")
         with open(in_p, "w", encoding="utf-8") as f:
             json.dump({"upem": int(upem), "tasks": tasks}, f)
-        subprocess.run([SYS_PYTHON, FF_OPS_SCRIPT, in_p, out_p], capture_output=True, text=True, check=True)
+        proc = subprocess.run([SYS_PYTHON, FF_OPS_SCRIPT, in_p, out_p], capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not Path(out_p).exists():
+            sys.stderr.write(f"[font_vi_patch] Warning: FontForge ops unavailable ({(proc.stderr or '').strip()[:160]}); using fallback contours.\n")
+            return {}
         with open(out_p, "r", encoding="utf-8") as f:
             res = json.load(f).get("results", {})
     out: dict[str, list[list[Any]]] = {}
@@ -1431,7 +1444,21 @@ def _measure_metrics_m7(
     except Exception:
         pass
 
-    hv = float((src_meta or {}).get("o_hv_contrast") or 1.15)
+    hv_meta = (src_meta or {}).get("o_hv_contrast")
+    if hv_meta is not None:
+        hv = float(hv_meta)
+    else:
+        hv = 1.15
+        try:
+            import font_vi_geometry
+            sm_meas = font_vi_geometry.measure_self_median_strokes(tt)
+            if sm_meas.get("available") and sm_meas.get("stroke_contrast"):
+                hl_u = float(sm_meas.get("hairline_median_u") or 0.0)
+                upem_m = float(sm_meas.get("units_per_em") or upem or 1000.0)
+                if upem_m > 0 and (hl_u / upem_m) <= 0.11:
+                    hv = max(1.0, float(sm_meas["stroke_contrast"]))
+        except Exception:
+            pass
     bar_h = max(0.18 * stem_w, min(0.85 * stem_w, bar_h)) if hv >= 2.0 else max(0.45 * stem_w, min(0.95 * stem_w, bar_h))
 
     post_it = -float(getattr(tt["post"], "italicAngle", 0.0) or 0.0) if "post" in tt else 0.0
@@ -1457,7 +1484,7 @@ def _measure_metrics_m7(
         eff_slant = med_slant if abs(med_slant) >= 2.5 else post_it
     elif is_distressed_raw or is_blackletter_name:
         eff_slant = 0.0
-    elif abs(med_slant) >= 5.5 and spread_slant <= 4.0:
+    elif abs(med_slant) >= 3.0 and spread_slant <= 3.5:
         eff_slant = med_slant
     else:
         eff_slant = 0.0
@@ -2090,8 +2117,9 @@ def _make_modulated_hookabove_m6(
 
     if m_style in ("angular_geometric", "blackletter_nib"):
         t = max(target_t * 0.96, 0.56 * stem)
-        w, h = max(t * 2.8, 0.24 * ref_h), max(t * 3.0, 0.27 * ref_h)
-        t = min(t, 0.34 * w)
+        w = min(max(t * 2.8, 0.24 * ref_h), 0.30 * ref_h)
+        h = min(max(t * 3.0, 0.27 * ref_h), 0.32 * ref_h)
+        t = min(t, 0.34 * w, 0.30 * h)
         cx_foot = 0.44 * w
         if m_style == "blackletter_nib":
             raw = [[
@@ -2154,7 +2182,8 @@ def _make_modulated_hookabove_m6(
             (cx_foot + 0.52 * t_thin, 0.0, "line", True, None),
         ]]
     bb = contours_bbox(raw)
-    cx = 0.5 * (bb[0] + bb[2])
+    # Anchor horizontal origin slightly toward the foot stem (0.45*w) so narrow bases (ỉ/Ỉ/Ử) stay optically centered
+    cx = bb[0] + 0.45 * (bb[2] - bb[0])
     return ensure_cw(transform_contours(raw, shear_xy=mark_shear, dx=-cx, dy=-bb[1], pivot=(cx, bb[1])))
 
 
@@ -2246,6 +2275,7 @@ def _make_horn_m6(
     tan_s: float = 0.0,
     gcfg: dict[str, Any] | None = None,
     prof_params: dict[str, Any] | None = None,
+    target_top_y: float | None = None,
 ) -> tuple[list[list[Any]], float]:
     gcfg = gcfg or {}
     pp = prof_params or PROFILE_DEFAULTS
@@ -2279,13 +2309,21 @@ def _make_horn_m6(
         y_frac = 0.74 if is_round_o else (0.87 if metrics["tip_roundness"] >= 1.5 else 0.82)
 
     attach_y = b_bb[1] + y_frac * base_h + h_dy
-    runs = horizontal_slice_runs(b_cs, attach_y)
-    if runs:
-        rx0, rx = runs[-1]
-        wall_w = max(stem * 0.35, rx - rx0)
+    slice_rxs: list[float] = []
+    slice_walls: list[float] = []
+    for dy_probe in (-0.02 * base_h, 0.0, 0.02 * base_h):
+        r_probe = horizontal_slice_runs(b_cs, attach_y + dy_probe)
+        if r_probe:
+            rx0_p, rx_p = r_probe[-1]
+            slice_rxs.append(float(rx_p))
+            slice_walls.append(max(stem * 0.35, float(rx_p - rx0_p)))
+    if slice_rxs:
+        rx = float(np.median(slice_rxs))
+        wall_w = float(np.median(slice_walls))
     else:
         rx, wall_w = b_bb[2] - (0.09 if is_round_o else 0.03) * base_w, stem
-    attach_x = rx - min(0.45 * stem, 0.58 * wall_w) + h_dx
+    embed_in = min(0.38 * stem, 0.45 * wall_w)
+    attach_x = rx - embed_in + h_dx
 
     if h_attach == "didone_ball" or w_mode == "didone_contrast":
         ht_neck = max(metrics["bar_h"], 0.25 * stem, floor_u)
@@ -2301,9 +2339,13 @@ def _make_horn_m6(
         ht_neck = max(target_t * 1.02, min(0.76 * stem, max(0.50 * stem, target_t)))
         ht_bulb = ht_neck
 
-    hh = max(ht_bulb * 1.50, (b_bb[3] + 0.035 * base_h) - attach_y) * h_sc
+    ref_top_y = float(target_top_y) if target_top_y is not None else float(b_bb[3])
+    hh = max(ht_bulb * 1.50, (ref_top_y + 0.035 * base_h) - attach_y) * h_sc
     cond_f = 0.84 if (h_attach == "tight_condensed" or metrics["cond_sx"] < 0.85) else 1.0
-    hw = max(ht_bulb * 1.90, min(0.30 * base_h, 0.24 * base_w)) * cond_f * h_sc
+    min_vis_protrude = max(0.65 * ht_bulb, 0.08 * base_h)
+    hw_base = max(ht_bulb * 1.90, min(0.30 * base_h, 0.24 * base_w)) * cond_f * h_sc
+    # Ensure horn visibly clears the right edge of the stem even on heavy/condensed/script bases
+    hw = max(hw_base, (rx - attach_x) + min_vis_protrude)
 
     if h_attach in ("angular_chamfer", "blackletter_nib"):
         raw = [[
@@ -2327,7 +2369,8 @@ def _make_horn_m6(
             (0.46 * hw, 0.24 * hh, "qcurve", True, None), (0.24 * hw, 0.14 * ht_neck, None, False, None),
             (-0.35 * ht_neck, 0.26 * ht_neck, "qcurve", True, None),
         ]]
-    horn_shear = 0.65 * tan_s if abs(metrics["slant_deg"]) >= 14.0 else tan_s
+    shear_damp = max(0.65, 1.0 - 0.025 * max(0.0, abs(float(metrics["slant_deg"])) - 6.0))
+    horn_shear = shear_damp * tan_s
     placed = ensure_cw(transform_contours(raw, shear_xy=horn_shear, dx=attach_x, dy=attach_y, pivot=(0.0, 0.0)))
     pbb = contours_bbox(placed)
     return placed, max(0.0, pbb[2] - b_bb[2])
@@ -2347,6 +2390,13 @@ def _get_base_contours(tt: TTFont, base_ch: str, marks: list[str], metrics: dict
             return extract_decomposed_contours(tt, di), float(hmtx[di][0])
         cs = extract_decomposed_contours(tt, gname)
         if len(cs) >= 2:
+            # Drop the entire upper tittle cluster (outer + any inner hollow contour) above the stem
+            bbs = [(contours_bbox([c]) or (0.0, 0.0, 0.0, 0.0), c) for c in cs]
+            stem_ref = max(bbs, key=lambda item: (item[0][3] - item[0][1]))
+            stem_top = stem_ref[0][3]
+            kept = [c for bb, c in bbs if bb[1] < stem_top - 2.0]
+            if kept and len(kept) < len(cs):
+                return kept, adv
             return sorted(cs, key=lambda c: (contours_bbox([c]) or (0, 0, 0, 0))[1])[:-1], adv
     return extract_decomposed_contours(tt, gname), adv
 
@@ -2364,6 +2414,8 @@ def _finalize_patched_font(
     base_map: dict[int, int],
     all_caps_aliases: dict[int, int] | None = None,
     keep_style_flags: bool = False,
+    compat_word: bool = False,
+    autokern_horn: bool = False,
 ) -> None:
     tt = TTFont(work_path, fontNumber=work_idx, recalcBBoxes=False)
     is_cff = "CFF " in tt and "glyf" not in tt
@@ -2406,7 +2458,14 @@ def _finalize_patched_font(
                 gorder.append(gname)
             glyf[gname] = glyph_obj
             glyph_obj.recalcBounds(glyf)
-            lsb = int(getattr(glyph_obj, "xMin", 0))
+            base_off = 0
+            bcp_lsb = base_map.get(cp)
+            if bcp_lsb and bcp_lsb in cm:
+                bg_lsb = cm[bcp_lsb]
+                if bg_lsb in glyf and bg_lsb in hmtx.metrics and glyf[bg_lsb].numberOfContours != 0:
+                    # Never call recalcBounds on an untouched source base glyph (mutating glyf[bg_lsb].xMin shifts base glyph rendering in FreeType/libass)
+                    base_off = int(hmtx[bg_lsb][1]) - int(getattr(glyf[bg_lsb], "xMin", 0))
+            lsb = int(getattr(glyph_obj, "xMin", 0)) + base_off
         hmtx[gname] = (int(round(adv_w)), lsb)
         cp_to_new_gname[cp] = gname
         if cp in horn_cps:
@@ -2520,8 +2579,21 @@ def _finalize_patched_font(
         top.FamilyName = new_family_name
         top.FullName = f"{new_family_name} {sub_name}".strip()
 
-    assert int(tt["OS/2"].usWinAscent) == orig_winA
-    assert int(tt["OS/2"].usWinDescent) == orig_winD
+    try:
+        import font_vi_qa
+        font_vi_qa.fix_windows_compat(tt, compat_word=compat_word)
+    except Exception:
+        pass
+    if autokern_horn:
+        try:
+            import font_vi_geometry
+            font_vi_geometry.autokern_horn_pairs(tt)
+        except Exception:
+            pass
+
+    if not compat_word:
+        assert int(tt["OS/2"].usWinAscent) == orig_winA
+        assert int(tt["OS/2"].usWinDescent) == orig_winD
     assert int(tt["hhea"].ascent) == orig_hheaA
     assert int(tt["hhea"].descent) == orig_hheaD
 
@@ -2540,6 +2612,8 @@ def run_localization_m7(
     recipe: dict[str, Any] | None = None,
     keep_style_flags: bool = False,
     profile: str | None = None,
+    compat_word: bool = False,
+    autokern_horn: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     rec = copy.deepcopy(recipe) if recipe else default_recipe()
     if profile:
@@ -2707,7 +2781,13 @@ def run_localization_m7(
                         in_bar = make_rect_contour(bbb[0] + hollow_wall_w, bbb[1] + hollow_wall_w, bbb[2] - hollow_wall_w, bbb[3] - hollow_wall_w)
                         dcroat_inner_map[(base_ch, struct_mark)] = ensure_cw([in_bar])
             else:
-                add_cs, protrude = _make_horn_m6(base_ch, b_cs, b_bb, metrics, target_mark_t, tan_s=tan_s, gcfg=gcfg, prof_params=eff_p)
+                u_pair_w = "U" if base_ch == "O" else ("u" if base_ch == "o" else None)
+                u_top_w = None
+                if u_pair_w and ord(u_pair_w) in cm:
+                    u_bb_w = contours_bbox(_get_base_contours(tt, u_pair_w, [], metrics)[0])
+                    if u_bb_w:
+                        u_top_w = float(u_bb_w[3])
+                add_cs, protrude = _make_horn_m6(base_ch, b_cs, b_bb, metrics, target_mark_t, tan_s=tan_s, gcfg=gcfg, prof_params=eff_p, target_top_y=u_top_w)
                 if is_distressed:
                     add_cs = ensure_cw(_apply_chalk_edge_texture(add_cs, f"horn_{base_ch}", amp_u=tex_amp_factor * metrics["cap_h"]))
                 elif is_hollow:
@@ -2896,10 +2976,8 @@ def run_localization_m7(
                 mbb, tbb = contours_bbox(mod_part), contours_bbox(tone_part)
                 if abs(slant_deg) >= 3.0 and mbb and tbb:
                     mw = max(1.0, mbb[2] - mbb[0])
-                    if abs(slant_deg) >= 16.0:
-                        extra_dx = 0.0
-                    else:
-                        extra_dx = 0.04 * mw * math.copysign(1.0, tan_s) + 0.14 * tan_s * max(0.0, 0.5 * (tbb[1] + tbb[3]) - 0.5 * (mbb[1] + mbb[3]))
+                    slant_fade = max(0.0, 1.0 - max(0.0, abs(slant_deg) - 12.0) / 8.0)
+                    extra_dx = slant_fade * (0.04 * mw * math.copysign(1.0, tan_s) + 0.14 * tan_s * max(0.0, 0.5 * (tbb[1] + tbb[3]) - 0.5 * (mbb[1] + mbb[3])))
                     if extra_dx != 0.0:
                         tone_part = transform_contours(tone_part, dx=extra_dx)
                         tbb = contours_bbox(tone_part)
@@ -3060,7 +3138,13 @@ def run_localization_m7(
                 if (base_ch, "horn") in welded_bases:
                     out_cs, adv_w = [list(c) for c in welded_bases[(base_ch, "horn")][0]], welded_bases[(base_ch, "horn")][1]
                 else:
-                    h_cs, protrude = _make_horn_m6(base_ch, b_cs, b_bb, metrics, target_mark_t, tan_s=tan_s, gcfg=gcfg, prof_params=eff_p)
+                    u_pair = "U" if base_ch == "O" else ("u" if base_ch == "o" else None)
+                    u_top_y = None
+                    if u_pair and ord(u_pair) in cm:
+                        u_bb = contours_bbox(_get_base_contours(tt, u_pair, [], metrics)[0])
+                        if u_bb:
+                            u_top_y = float(u_bb[3])
+                    h_cs, protrude = _make_horn_m6(base_ch, b_cs, b_bb, metrics, target_mark_t, tan_s=tan_s, gcfg=gcfg, prof_params=eff_p, target_top_y=u_top_y)
                     out_cs.extend(h_cs)
                     adv_w += protrude * 0.92
 
@@ -3138,14 +3222,22 @@ def run_localization_m7(
                     pmod_cx, pmod_cy = 0.5 * (pmod_bb[0] + pmod_bb[2]), 0.5 * (pmod_bb[1] + pmod_bb[3])
                     out_cs.extend(placed_mod)
 
-                    tone_cs = _pick_mark(tone, is_upper, ref_h)
                     if is_pixel_mode:
                         t_sc = 1.0
                     elif stack_layout == "compact_side" and mod == "circumflex" and tone in ("acute", "grave", "hookabove"):
                         t_sc = 0.84
                     else:
                         t_sc = 0.88 if (mod == "circumflex" and tone in ("acute", "grave", "hookabove")) else 0.92
-                    tone_cs = _fit_adv(transform_contours(tone_cs, sx=t_sc, sy=t_sc), adv_w)
+                    eff_ck_t = "upper" if (is_upper or is_all_caps) else "lower"
+                    if tone == "hookabove" and not is_pixel_mode and tone not in merged.get(eff_ck_t, {}) and tone not in merged.get("spacing", {}):
+                        # Regenerate stacked hookabove at stacked_target_t so shrinking height does not thin its stroke
+                        tone_cs = _make_modulated_hookabove_m6(metrics, stacked_target_t, ref_h * t_sc, mark_shear=mark_shear, prof_params=eff_p)
+                        if is_distressed:
+                            tone_cs = ensure_cw(_apply_chalk_edge_texture(tone_cs, f"hook_s_{eff_ck_t}", amp_u=tex_amp_factor * ref_h))
+                        tone_cs = _fit_adv(_apply_mark_recipe(tone_cs, tone), adv_w)
+                    else:
+                        tone_cs = _pick_mark(tone, is_upper, ref_h)
+                        tone_cs = _fit_adv(transform_contours(tone_cs, sx=t_sc, sy=t_sc), adv_w)
                     t_bb = contours_bbox(tone_cs)
                     t_h = t_bb[3] - t_bb[1]
 
@@ -3156,8 +3248,10 @@ def run_localization_m7(
                         sdir = (0.72 + 0.4 * tan_s, 0.68)
                     elif use_side and tone == "grave":
                         y_t = max(pmod_bb[1] + 0.48 * mod_h, pmod_bb[3] - 0.30 * mod_h)
-                        x_t = pmod_cx - 0.40 * mod_w + 0.72 * tan_s * ((y_t + 0.5 * t_h) - pmod_cy)
-                        sdir = (-0.72 + 0.4 * tan_s, 0.68)
+                        # Counteract italic lean pushing grave into circumflex peak on ề/ồ
+                        italic_grave_comp = -0.18 * tan_s * mod_h if abs(slant_deg) >= 3.0 else 0.0
+                        x_t = pmod_cx - 0.40 * mod_w + italic_grave_comp + 0.72 * tan_s * ((y_t + 0.5 * t_h) - pmod_cy)
+                        sdir = (-0.72 + 0.25 * tan_s, 0.68)
                     else:
                         y_t = pmod_bb[3] + gap_stack
                         x_t = pmod_cx + 0.72 * tan_s * ((y_t + 0.5 * t_h) - pmod_cy)
@@ -3185,7 +3279,7 @@ def run_localization_m7(
                     all_caps_aliases[ord(ch)] = ord(ch.upper())
 
         tt.close()
-        _finalize_patched_font(work_path, work_idx, out_path, new_family_name, new_glyphs, base_map, all_caps_aliases=all_caps_aliases or None, keep_style_flags=keep_style_flags)
+        _finalize_patched_font(work_path, work_idx, out_path, new_family_name, new_glyphs, base_map, all_caps_aliases=all_caps_aliases or None, keep_style_flags=keep_style_flags, compat_word=compat_word, autokern_horn=autokern_horn)
 
     rec["source_path"] = str(Path(orig_path).resolve())
     rec["face_idx"] = int(face_idx)
@@ -3213,6 +3307,9 @@ def run_localization_m7(
         "hollow_shadow_dx": round(eff_shadow_dx, 2),
         "hollow_shadow_dy": round(eff_shadow_dy, 2),
     }
+    rec["keep_style_flags"] = bool(keep_style_flags)
+    rec["compat_word"] = bool(compat_word)
+    rec["autokern_horn"] = bool(autokern_horn)
     return summary, rec
 
 
@@ -3434,8 +3531,10 @@ def run_verify(orig_path: str, orig_idx: int, patched_path: str, text: str, out_
         lib.ass_set_storage_size(ren, W, H)
         lib.ass_set_fonts(ren, None, None, 0, None, 0)
         sub_low = pat_sub.lower()
-        bf = -1 if any(k in sub_low for k in ("bold", "heavy", "black")) else 0
-        itf = -1 if any(k in sub_low for k in ("italic", "oblique")) else 0
+        pat_fs = int(getattr(tt_p["OS/2"], "fsSelection", 0)) if "OS/2" in tt_p else 0
+        pat_mac = int(getattr(tt_p["head"], "macStyle", 0)) if "head" in tt_p else 0
+        bf = -1 if (bool(pat_fs & 0x0020) or bool(pat_mac & 0x01) or any(k in sub_low for k in ("bold", "heavy", "black"))) else 0
+        itf = -1 if (bool(pat_fs & 0x0001) or bool(pat_mac & 0x02) or any(k in sub_low for k in ("italic", "oblique"))) else 0
         ass_b = f"[Script Info]\nScriptType: v4.00+\nPlayResX: {W}\nPlayResY: {H}\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: T,{pat_fam},64,&H00FFFFFF,&H000000FF,&H00551A0A,&H00000000,{bf},{itf},0,0,100,100,0,0,1,4.0,0,4,16,16,8,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,T,,0,0,0,,{text}\n".encode()
         tr = lib.ass_read_memory(al, ass_b, len(ass_b), None)
         chg = C.c_int()
@@ -3458,6 +3557,15 @@ def run_verify(orig_path: str, orig_idx: int, patched_path: str, text: str, out_
 
     tt_o.close()
     tt_p.close()
+    win_compat = None
+    diac_consistency = None
+    qa_error = None
+    try:
+        import font_vi_qa
+        win_compat = font_vi_qa.audit_windows_compat(patched_path, orig_path, face_idx=orig_idx)
+        diac_consistency = font_vi_qa.audit_diacritic_consistency(patched_path, face_idx=0)
+    except Exception as exc:
+        qa_error = str(exc)
     return {
         "win_locked": win_locked,
         "baseline_delta_px": base_delta,
@@ -3471,6 +3579,9 @@ def run_verify(orig_path: str, orig_idx: int, patched_path: str, text: str, out_
         "weld_audit": weld_audit,
         "out_sheet": out_sheet,
         "out_bord4": out_bord4,
+        **({"windows_compat": win_compat} if win_compat is not None else {}),
+        **({"diacritic_consistency": diac_consistency} if diac_consistency is not None else {}),
+        **({"qa_error": qa_error} if qa_error is not None else {}),
     }
 
 
@@ -3586,6 +3697,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
         },
         "eula_advisory": "RESTRICTED" if sfnt_info.get("eula_restricted") else ("PREVIEW_PRINT" if sfnt_info.get("eula_preview_print") else "CHECK_LICENSE_STR"),
     }
+    try:
+        import font_vi_qa, font_vi_geometry
+        _tt_plan = TTFont(args.font, fontNumber=args.face_idx, recalcBBoxes=False)
+        try:
+            payload["license_info"] = font_vi_qa.inspect_font_license(_tt_plan)
+            payload["self_median_strokes"] = font_vi_geometry.measure_self_median_strokes(_tt_plan)
+            payload["acute_grave_slant"] = font_vi_geometry.measure_acute_grave_slant(_tt_plan)
+        finally:
+            _tt_plan.close()
+    except Exception:
+        pass
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
@@ -3623,7 +3745,7 @@ def cmd_patch(args: argparse.Namespace) -> int:
 
     rec["scope"] = args.scope
     summary, updated_rec = run_localization_m7(
-        args.font, args.face_idx, out_font, new_fam, target_chars, db_path, recipe=rec, keep_style_flags=args.keep_style_flags
+        args.font, args.face_idx, out_font, new_fam, target_chars, db_path, recipe=rec, keep_style_flags=args.keep_style_flags, compat_word=bool(getattr(args, 'compat_word', False)), autokern_horn=bool(getattr(args, 'autokern_horn', False))
     )
 
     if args.save_recipe:
@@ -3671,9 +3793,22 @@ def cmd_tweak(args: argparse.Namespace) -> int:
 
     if args.rebuild:
         db_path = font_db.resolve_db_path(args.db)
-        out_font = args.out_font or str(rec_path.with_suffix(".ttf"))
+        src_sfnt = _inspect_sfnt_flags(rec["source_path"], int(rec.get("face_idx") or 0))
+        def_ext = ".otf" if src_sfnt.get("outline_format") == "CFF" else ".ttf"
+        out_font = args.out_font or str(rec_path.with_suffix(def_ext))
         tchars = {c for c in rec.get("target_chars", "") if c in VI_DECOMP} or set(VI_DECOMP.keys())
-        summary, updated_rec = run_localization_m7(rec["source_path"], int(rec.get("face_idx") or 0), out_font, rec["new_family_name"], tchars, db_path, recipe=rec)
+        summary, updated_rec = run_localization_m7(
+            rec["source_path"],
+            int(rec.get("face_idx") or 0),
+            out_font,
+            rec["new_family_name"],
+            tchars,
+            db_path,
+            recipe=rec,
+            keep_style_flags=bool(rec.get("keep_style_flags", False)),
+            compat_word=bool(rec.get("compat_word", False)),
+            autokern_horn=bool(rec.get("autokern_horn", False)),
+        )
         rec_path.write_text(json.dumps(updated_rec, indent=2, ensure_ascii=False), encoding="utf-8")
         out["rebuild"] = summary
         if args.verify_sheet or args.verify_bord4:
@@ -3687,7 +3822,7 @@ def cmd_tweak(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     res = run_verify(args.orig_font, args.face_idx, args.patched_font, args.text or DEFAULT_QA_PHRASE, out_sheet=args.out_sheet, out_bord4=args.out_bord4)
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0 if (res["win_locked"] and res["base_px_diff"] == 0 and not res["missing_vi"] and res["collisions"] == 0) else 1
+    return 0 if (res["win_locked"] and res["base_px_diff"] == 0 and not res["missing_vi"] and not res["fake_cmap"] and res["collisions"] == 0) else 1
 
 
 def cmd_export_svg(args: argparse.Namespace) -> int:
@@ -3774,6 +3909,57 @@ def cmd_render_p1(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_qa(args: argparse.Namespace) -> int:
+    import font_vi_qa
+    import font_vi_geometry
+
+    target = Path(args.font)
+    src = Path(args.src) if args.src else None
+    fix_info = None
+    kern_info = None
+    out_path = Path(args.out_font) if args.out_font else target
+
+    if args.fix or args.compat_word or args.autokern_horn:
+        tt = TTFont(str(target), fontNumber=args.face_idx, recalcBBoxes=False)
+        try:
+            if args.fix or args.compat_word:
+                fix_info = font_vi_qa.fix_windows_compat(tt, compat_word=bool(args.compat_word))
+            if args.autokern_horn:
+                kern_info = font_vi_geometry.autokern_horn_pairs(tt, min_gap=float(args.min_gap))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tt.save(str(out_path))
+        finally:
+            tt.close()
+        audit_target = out_path
+    else:
+        audit_target = target
+
+    tt_ro = TTFont(str(audit_target), fontNumber=args.face_idx, recalcBBoxes=False)
+    try:
+        lic = font_vi_qa.inspect_font_license(tt_ro)
+        slant = font_vi_geometry.measure_acute_grave_slant(tt_ro)
+        strokes = font_vi_geometry.measure_self_median_strokes(tt_ro)
+    finally:
+        tt_ro.close()
+
+    win_rep = font_vi_qa.audit_windows_compat(audit_target, src, face_idx=args.face_idx)
+    cons_rep = font_vi_qa.audit_diacritic_consistency(audit_target, face_idx=args.face_idx)
+    payload = {
+        "schema": "ass-studio.vi-font-qa.v1",
+        "font": str(audit_target),
+        "passed": bool(win_rep["passed"] and cons_rep["passed"]),
+        "windows_compat": win_rep,
+        "diacritic_consistency": cons_rep,
+        "license_info": lic,
+        "acute_grave_slant": slant,
+        "self_median_strokes": strokes,
+        **({"fixes_applied": fix_info} if fix_info is not None else {}),
+        **({"horn_autokern": kern_info} if kern_info is not None else {}),
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if payload["passed"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Vietnamese Font Localization & Refinement CLI for ASS Studio (M7)")
     p.add_argument("--list-profiles", action="store_true", help="List available M7 archetype profiles and parameters as JSON")
@@ -3807,6 +3993,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_patch.add_argument("--save-recipe", help="Save editable recipe JSON for interactive `tweak`")
     sp_patch.add_argument("--patch-ass", help="Output path for SHA256-guarded patched .ass")
     sp_patch.add_argument("--keep-style-flags", action="store_true")
+    sp_patch.add_argument("--compat-word", action="store_true", help="Raise usWinAscent/Descent to true ink & clear USE_TYPO_METRICS if clipping (for Word/GDI outside locked-metric ASS)")
+    sp_patch.add_argument("--autokern-horn", action="store_true", help="Generate optical PairPos kerning after protruding horn glyphs (ơ/ư/Ơ/Ư)")
     sp_patch.add_argument("--allow-block-override", action="store_true")
     sp_patch.add_argument("--db")
 
@@ -3842,6 +4030,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_p1.add_argument("--text", required=True)
     sp_p1.add_argument("--fontsize", type=float, default=64.0)
 
+    sp_qa = sub.add_parser("qa", help="Audit (and optionally repair) Windows/GDI/Word compat, diacritic consistency & horn kerning on any VI font")
+    sp_qa.add_argument("font")
+    sp_qa.add_argument("--src", help="Optional original non-VI source font for baseline lsb delta comparison")
+    sp_qa.add_argument("--face-idx", type=int, default=0)
+    sp_qa.add_argument("--fix", action="store_true", help="Apply safe OpenType fixes (CP1258 bit 8, VI Unicode ranges, GSUB/GPOS feature dedup)")
+    sp_qa.add_argument("--compat-word", action="store_true", help="Also raise usWinAscent/Descent to true ink & clear USE_TYPO_METRICS if clipping")
+    sp_qa.add_argument("--autokern-horn", action="store_true", help="Add horizontal-slice PairPos kerning after horn letters (ơ/ư/Ơ/Ư)")
+    sp_qa.add_argument("--min-gap", type=float, default=50.0, help="Minimum horizontal gap (font units) for horn kerning")
+    sp_qa.add_argument("--out-font", help="Output font path when applying fixes (default: overwrite input)")
+
     return p
 
 
@@ -3870,6 +4068,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_export_svg(args)
     if args.cmd == "render-p1":
         return cmd_render_p1(args)
+    if args.cmd == "qa":
+        return cmd_qa(args)
     return 1
 
 

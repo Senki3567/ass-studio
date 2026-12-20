@@ -84,11 +84,16 @@ def _pts_from_record(rec, fallback_fps):
 
 
 def discover_frames(frames_dir, fallback_fps=24000.0 / 1001.0):
-    """Discover frames from frames.json manifest if present, else sorted images."""
-    folder = Path(frames_dir).resolve()
-    if not folder.is_dir():
-        raise ValueError(f'Frames directory does not exist: {folder}')
-    manifest = folder / 'frames.json'
+    """Discover frames from frames.json manifest (or direct manifest path) if present, else sorted images."""
+    target = Path(frames_dir).resolve()
+    if target.is_file() and target.suffix.lower() == '.json':
+        manifest = target
+        folder = target.parent
+    elif target.is_dir():
+        folder = target
+        manifest = folder / 'frames.json'
+    else:
+        raise ValueError(f'Frames directory or manifest does not exist: {target}')
     records = []
     if manifest.is_file():
         data = json.loads(manifest.read_text(encoding='utf-8'))
@@ -112,19 +117,29 @@ def discover_frames(frames_dir, fallback_fps=24000.0 / 1001.0):
         if not imgs:
             raise ValueError(f'No image frames found in {folder}')
 
-        def _nat_key(p):
-            return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', p.stem)]
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        try:
+            import agent_io as _aio
+            ordered_imgs, indices, _rebased = _aio.normalize_frame_indices_0based(imgs)
+        except Exception:
+            def _nat_key(p):
+                return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', p.stem)]
 
-        imgs.sort(key=_nat_key)
-        extracted = []
-        for p in imgs:
-            nums = re.findall(r'\d+', p.stem)
-            extracted.append(int(nums[-1]) if nums else None)
-        if all(v is not None for v in extracted) and len(set(extracted)) == len(extracted):
-            indices = extracted
-        else:
-            indices = list(range(len(imgs)))
-        for idx, p in zip(indices, imgs):
+            ordered_imgs = sorted(imgs, key=_nat_key)
+            extracted = []
+            for p in ordered_imgs:
+                nums = re.findall(r'\d+', p.stem)
+                extracted.append(int(nums[-1]) if nums else None)
+            if all(v is not None for v in extracted) and len(set(extracted)) == len(extracted):
+                if extracted == list(range(1, len(ordered_imgs) + 1)):
+                    indices = list(range(len(ordered_imgs)))
+                else:
+                    indices = extracted
+            else:
+                indices = list(range(len(ordered_imgs)))
+        for idx, p in zip(indices, ordered_imgs):
             records.append({
                 'frame_index_0based': int(idx),
                 'pts_ms': float(idx * (1000.0 / fallback_fps)),
@@ -1056,7 +1071,32 @@ def main(argv=None):
     parser.add_argument('--out', help='Output track.json path (prints full JSON to stdout if omitted)')
     parser.add_argument('--force', action='store_true', help='Overwrite existing --out file')
     agent_io.add_compact_arg(parser)
+    if hasattr(agent_io, 'add_schema_arg'):
+        agent_io.add_schema_arg(parser)
+    else:
+        parser.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+    _mt_schema = {
+        'schema': 'ass-studio.cli-schema.v1',
+        'command': 'motion_track.py',
+        'description': 'Hybrid CV planar tracker (PyrLK + ECC + occlusion guard) & ambient color tracker emitting ass-studio.motion.v1 JSON.',
+        'required_args': ['--frames-dir', '--roi', '--ref-frame (or --color-track / --extrapolate-json)'],
+        'optional_flags': ['--mode', '--model', '--channel', '--fb-thresh', '--ransac-thresh', '--ecc-iters', '--ecc-eps', '--fps', '--occlusion-guard', '--reanchor-onnx', '--extrapolate-start', '--extrapolate-end', '--extrapolate-degree', '--extrapolate-json', '--color-track', '--ring-px', '--color-tag', '--out', '--force', '--compact'],
+        'minimal_example': 'python3 scripts/motion_track.py --frames-dir frames/ --roi 100,80,400,200 --ref-frame 0 --mode hybrid --model euclidean --out track.json --compact',
+    }
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
+        if hasattr(agent_io, 'emit_schema'):
+            return agent_io.emit_schema(_mt_schema, compact=('--compact' in raw_argv))
+        agent_io.emit_json(_mt_schema, compact=('--compact' in raw_argv))
+        return 0
+
     args = parser.parse_args(argv)
+    if getattr(args, 'schema', False):
+        if hasattr(agent_io, 'emit_schema'):
+            return agent_io.emit_schema(_mt_schema, compact=args.compact)
+        agent_io.emit_json(_mt_schema, compact=args.compact)
+        return 0
     try:
         out_path = None
         if args.out:

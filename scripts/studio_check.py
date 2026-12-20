@@ -119,6 +119,15 @@ def inspect_environment(probe=False):
                 commands[name]['probe_error'] = str(exc)
 
     libass = ctypes.util.find_library('ass')
+    if not libass:
+        import ctypes as _ct
+        for _cand in ('libass.so.9', 'libass.so.5', 'libass.so', 'libass.dylib', 'libass.9.dylib', 'ass.dll', 'libass-9.dll'):
+            try:
+                _ct.CDLL(_cand)
+                libass = _cand
+                break
+            except OSError:
+                continue
     return {
         'schema': 'ass-studio.environment.v1',
         'skill_root': str(skill_root),
@@ -170,6 +179,10 @@ def main(argv=None):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
             @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+            @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -182,12 +195,27 @@ def main(argv=None):
                 else:
                     print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
+
         agent_io = _AgentIOFallback
 
+    _schema_doc = {
+        'schema': 'ass-studio.cli-schema.v1',
+        'command': 'studio_check.py',
+        'required_args': [],
+        'optional_flags': ['--probe', '--compact', '--schema'],
+        'minimal_example': 'python3 scripts/studio_check.py --probe --compact',
+    }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--probe', action='store_true', help='Also run bounded ffmpeg/ffprobe/Blender version probes')
     agent_io.add_compact_arg(parser)
+    agent_io.add_schema_arg(parser)
     args = parser.parse_args(argv)
+    if getattr(args, 'schema', False):
+        return agent_io.emit_schema(_schema_doc, compact=args.compact)
     agent_io.emit_json(inspect_environment(args.probe), compact=args.compact)
     return 0
 

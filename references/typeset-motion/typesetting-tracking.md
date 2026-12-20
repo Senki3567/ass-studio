@@ -8,6 +8,8 @@ Hiểu chức năng sign: bảng trong cảnh, credit, điện thoại, title ha
 
 Đo vị trí sign và camera, vùng che chữ gốc, nền phía sau, occlusion, màu/opacity, outline và blur. Làm mock composite ở frame rõ trước khi thiết kế động. Hiệu ứng xuất hiện nên theo ngôn ngữ đường hình: nét ráp, film cells, zoom, invert hay strip box phải có cơ chế cụ thể; đừng thêm glow/particle/bounce vì thiếu ý tưởng.
 
+- **Đo nhanh trước khi mở tracker (`ruler-crop`)**: Với sign tĩnh, cạnh thẳng, hoặc cần lấy mẫu tọa độ/màu nền chính xác (kể cả ghép miếng đè nhiều dải màu/gradient), chạy `python3 scripts/visual_evidence.py ruler-crop frame.png --roi x,y,w,h --zoom 3 --sample-points "x1,y1;x2,y2" --output ruler.png --force --compact` để nhìn trực tiếp tọa độ gốc và nhận mã màu ASS `&HBBGGRR&` trước khi cân nhắc chạy tracker FBF.
+
 ## Chọn mô hình tracking vừa đủ
 
 - Translation: landmark chạy đều mà kích thước/góc không đổi; thử pos/move native.

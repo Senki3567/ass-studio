@@ -30,9 +30,22 @@ AssImage._fields_ = [
 ]
 
 
+def _find_libass_library():
+    found = ctypes.util.find_library('ass')
+    if found:
+        return found
+    for candidate in ('libass.so.9', 'libass.so.5', 'libass.so', 'libass.9.dylib', 'libass.dylib', 'ass.dll'):
+        try:
+            C.CDLL(candidate)
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
 class LibassScanner:
     def __init__(self, font_dir=None):
-        lib_path = ctypes.util.find_library('ass')
+        lib_path = _find_libass_library()
         if not lib_path:
             raise RuntimeError('libass library not found on system')
         self.a = C.CDLL(lib_path)
@@ -280,30 +293,72 @@ def scan_overflows(file_path, font_dir=None, style_prefix='Dial'):
     return overflows, play_res_x, play_res_y
 
 
-def main():
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+
+            @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                print(json.dumps(data, ensure_ascii=False, separators=(',', ':') if compact else None, indent=None if compact else 2), file=out)
+
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
+
+        agent_io = _AgentIOFallback
+
+    _schema_doc = {
+        'schema': 'ass-studio.cli-schema.v1',
+        'command': 'scan_layout_overflow.py',
+        'required_args': ['ass'],
+        'optional_flags': ['--font-dir', '--style-prefix', '--json', '--compact', '--schema'],
+        'minimal_example': 'python3 scripts/scan_layout_overflow.py ep.ass --font-dir Fonts/ --json - --compact',
+    }
+    if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(_schema_doc, compact=('--compact' in raw_argv))
+
     parser = argparse.ArgumentParser(description='Scan ASS dialogue lines for layout margin overflow.')
     parser.add_argument('ass', help='Path to .ass file')
     parser.add_argument('--font-dir', action='append', default=[], help='Optional font directory for libass (repeatable)')
     parser.add_argument('--style-prefix', help='Style prefix to filter (default: Dial, use * for all)', default='Dial')
     parser.add_argument('--json', nargs='?', const='-', default=None,
                         help='Output results in JSON format (optionally provide file path)')
-    args = parser.parse_args()
+    agent_io.add_compact_arg(parser)
+    agent_io.add_schema_arg(parser)
+    args = parser.parse_args(raw_argv)
+    if getattr(args, 'schema', False):
+        return agent_io.emit_schema(_schema_doc, compact=args.compact)
 
     overflows, prx, pry = scan_overflows(args.ass, args.font_dir or None, args.style_prefix)
 
-    if args.json is not None:
-        payload = json.dumps({
+    if args.json is not None or args.compact:
+        report = {
             'file': args.ass,
             'play_res_x': prx,
             'play_res_y': pry,
             'total_overflows': len(overflows),
-            'items': overflows
-        }, ensure_ascii=False, indent=2)
-        if args.json != '-':
+            'items': overflows,
+        }
+        if args.json not in (None, '-'):
             out_path = Path(args.json).resolve()
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(payload + '\n', encoding='utf-8')
-        print(payload)
+            out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        agent_io.emit_json(report, compact=args.compact)
     else:
         print(f"=== ASS Layout Margin Scanner: {args.ass} ===")
         print(f"Canvas: {prx}x{pry} | Total overflow lines: {len(overflows)}\n")
@@ -311,7 +366,8 @@ def main():
             print(f"Line {item['line_num']:5d} [{item['start']}] Actor: {item['actor']:12s} | Avail: {item['avail_w']:4d}px, Need: {item['measured_w']:4d}px (+{item['overflow_px']:3d}px) | CenterX: {item['center_x']}")
             print(f"   Text: {item['text']}")
             print()
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

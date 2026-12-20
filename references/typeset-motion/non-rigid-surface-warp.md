@@ -20,7 +20,9 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 | Da / vai / áo ít nhăn, không có nếp gấp sắc cắt ngang nét chữ | `mild_nonrigid` | `surface_warp.py mesh-track` → `surface_warp.py adhere` (`"mode": "per-char"` hoặc `"mls_rigid"`) | Jacobian cục bộ từng grapheme + advance thật từ `fontTools` (hoặc MLS rigid bảo toàn góc/tỷ lệ chữ không méo xiên); nhẹ hơn 5–10× `\p1` |
 | Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ (Mocha PowerMesh / Lockdown) | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "delaunay"`, `"tps"`, hoặc `"mls_rigid"`) | `delaunay` piecewise-affine từng tam giác (`scipy` hoặc Bowyer-Watson thuần NumPy, bỏ tam giác có đỉnh che khuất chống co kéo qua nếp gấp) / TPS / Schaefer 2006 MLS Rigid/Similarity |
 
-> **Ưu tiên tự động hóa để tiết kiệm token AI**: toàn bộ bước cơ khí (loại frame giữ nhịp `1s/2s/3s`, trích ribbon dày $N_u$ cột, chuẩn hóa chiều cao, paint-over bảo toàn nếp nhăn, xuất QA contact sheet toàn bộ unique frame) chạy bằng CLI tất định `surface_warp.py auto-ribbon`. AI chỉ quyết định phần sáng tạo/ngữ nghĩa (text, font, màu, chiến lược) và soi 1 tấm ảnh QA sheet gọn thay vì viết script ad-hoc hay mở lẻ từng frame.
+> **Cân bằng Agent-First & Tự động hóa có chừng mực**:
+> - Dùng CLI tất định (`auto-ribbon`, `mesh-track`) cho **phần cơ khí lặp nhiều frame** (dedup nhịp `1s/2s/3s`, trích ribbon/lưới theo frame, chuẩn hóa chiều cao, xuất contact sheet) — **không** biến nó thành hộp đen 1-click.
+> - **Agent quyết định & xử lý ngoại lệ**: tự quan sát cảnh bằng `visual_evidence.py ruler-crop` trước để chốt mô hình tối giản nhất (bảng phẳng 2D/zoom thì không ép dùng ribbon vải mềm); tự quyết bố cục chữ (`\N`), màu đè hòa vân nền, độ `\blur`, và tách đoạn tại frame nhảy cut (`whip_jump_frames`); luôn tự soi ảnh burn-in `libass` phóng 2× thay vì chỉ nhìn `quality_gate = PASS`.
 
 ---
 

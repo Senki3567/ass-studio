@@ -2,6 +2,14 @@
 
 Đọc khi cắt outline theo clip, chuyển font thành drawing, tracking nhiều phần hoặc ghép FBF/native animation. Nguồn bổ trợ: [agent-motion-architecture.md](agent-motion-architecture.md), [typesetting-tracking.md](typesetting-tracking.md), [font-reconstruction.md](../fonts/font-reconstruction.md).
 
+## 0. Ma Trận Chọn Chiến Lược Theo Độ Phức Tạp (Agent-First)
+
+| Dạng hình học / animation | Chiến lược tối giản khuyên dùng | Cổng nghiệm thu bắt buộc |
+|---|---|---|
+| **Khung/mảnh/đường cắt tĩnh đơn giản** (4–15 đỉnh: bảng chữ nhật, góc tường, lọn tóc tĩnh) | `visual_evidence.py ruler-crop` đo tọa độ trực tiếp → Agent tự viết `\p1`/`\clip`/`\iclip` sạch (5–15 lệnh `m/l/b`); **tránh** rasterize rồi vector hóa răng cưa | `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
+| **Biến hình/Boolean giải tích trên glyph hoặc SVG** | Dùng `shape_ops.py` (`boolean`, `offset`, `stroke-to-outline`) hoặc `craft_bridge.py svg-to-ass`; khóa gốc `[0..w]×[0..h]` cho `\an5` | Soi `qa_2x.png` tại dấu tiếng Việt, lỗ counter & đường cắt |
+| **Animation nhiều pha / FBF nhiều frame** | Biên dịch qua `motion_studio.py compile` (clock PTS tuyệt đối, biên CFR midpoint) thay vì copy-paste `\t`/`\fad` | `seam-check` tại biên pha + soi `qa_2x.png` đầu/giữa/cuối |
+
 ## Gọt shape theo clip
 
 “Shape clipper” có thể nghĩa là thêm tag clip, hoặc cắt trực tiếp đường bao để bỏ tag. Xác định từ yêu cầu; nếu muốn gọt shape thì thêm `\clip` chưa hoàn tất nhiệm vụ.

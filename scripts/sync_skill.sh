@@ -96,7 +96,7 @@ if (( SKILL_BYTES > 10240 )); then
   echo "ERROR: SKILL.md vượt ngân sách 10240 bytes (hiện tại: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
-python3 -m py_compile "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/surface_warp.py" "$SRC/scripts/object_clip.py" "$SRC/scripts/ass_organize.py" "$SRC"/scripts/colab_workers/*.py
+python3 -m py_compile "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
 echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=10240B), core+Track1-3+MCP+Colab scripts compiled"
 
 validate_target_name() {
@@ -327,7 +327,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 PRIMARY_DST="${DEST_PATHS[0]}"
-python3 -m py_compile "$PRIMARY_DST/scripts/studio_pipeline.py" "$PRIMARY_DST/scripts/agent_io.py" "$PRIMARY_DST/scripts/colab_bridge.py" "$PRIMARY_DST/scripts/ass_studio_mcp.py" "$PRIMARY_DST/scripts/surface_warp.py" "$PRIMARY_DST/scripts/object_clip.py" "$PRIMARY_DST/scripts/ass_organize.py" "$PRIMARY_DST"/scripts/colab_workers/*.py
+python3 -m py_compile "$PRIMARY_DST/scripts/studio_pipeline.py" "$PRIMARY_DST/scripts/agent_io.py" "$PRIMARY_DST/scripts/colab_bridge.py" "$PRIMARY_DST/scripts/ass_studio_mcp.py" "$PRIMARY_DST/scripts/bezier_fit.py" "$PRIMARY_DST"/scripts/surface_warp*.py "$PRIMARY_DST"/scripts/object_clip*.py "$PRIMARY_DST/scripts/ass_organize.py" "$PRIMARY_DST"/scripts/font_vi_*.py "$PRIMARY_DST"/scripts/colab_workers/*.py
 echo "POST-SYNC OK: $PRIMARY_DST"
 python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB chưa khởi tạo trên máy này"
 python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py chưa sẵn sàng trên máy này"

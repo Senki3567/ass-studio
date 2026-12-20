@@ -249,7 +249,32 @@ def main():
                    help='HDR->BT.709 Hable tone-mapping (default: off; auto converts PQ/HLG streams)')
     p.add_argument('--tonemap-npl', type=int, default=100, help='Nominal peak luminance for zscale HDR tone-map (default: 100)')
     p.add_argument('--compact', action='store_true', help='Summarize frames list on stdout (full manifest remains in frames.json)')
-    p.add_argument('--force', action='store_true'); args = p.parse_args()
+    p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+    p.add_argument('--force', action='store_true')
+
+    _schema_doc = {
+        'schema': 'ass-studio.cli-schema.v1',
+        'command': 'video_frames.py',
+        'description': 'Probe a video and extract exact 0-based native frame PNGs + frames.json PTS manifest.',
+        'required_args': ['video', '--frames|--range', '--output'],
+        'optional_flags': ['--step', '--tonemap', '--tonemap-npl', '--force', '--compact'],
+        'minimal_example': 'python3 scripts/video_frames.py video.mkv --frames 0 24 48 --tonemap auto --output frames/ --compact',
+    }
+    raw_argv = sys.argv[1:]
+    if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
+        if _is_compact_mode('--compact' in raw_argv):
+            print(json.dumps(_schema_doc, ensure_ascii=False, separators=(',', ':')))
+        else:
+            print(json.dumps(_schema_doc, ensure_ascii=False, indent=2))
+        return 0
+
+    args = p.parse_args()
+    if args.schema:
+        if _is_compact_mode(args.compact):
+            print(json.dumps(_schema_doc, ensure_ascii=False, separators=(',', ':')))
+        else:
+            print(json.dumps(_schema_doc, ensure_ascii=False, indent=2))
+        return 0
     try:
         if args.step < 1:
             raise ValueError('--step must be positive')

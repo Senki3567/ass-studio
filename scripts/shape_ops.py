@@ -764,7 +764,7 @@ def _rings_to_ass_bezier(
     cusp_angle_deg: float = 38.0,
 ) -> str:
     """Serialize closed rings into smooth ASS cubic Bezier `m ... b ...` paths via Schneider (1990)."""
-    from surface_warp import _fit_cubic_bezier_schneider
+    from bezier_fit import _fit_cubic_bezier_schneider
 
     factor = _scale_factor(scale)
     parts: list[str] = []
@@ -1997,6 +1997,10 @@ def _get_agent_io():
                 p.add_argument("--compact", action="store_true", help="Emit compact JSON summary")
 
             @staticmethod
+            def add_schema_arg(p):
+                p.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
+
+            @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
@@ -2008,6 +2012,11 @@ def _get_agent_io():
                     print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=out)
                 else:
                     print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
 
         return _AgentIOFallback
 
@@ -2130,8 +2139,81 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent_io = _get_agent_io()
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
+        agent_io.add_schema_arg(_sp)
 
-    args = parser.parse_args(argv)
+    _shape_schemas = {
+        "normalize": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py normalize",
+            "required_args": ["--drawing"],
+            "optional_flags": ["--p-scale", "--precision", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py normalize --drawing "m 10 20 l 50 20 50 60 10 60" --compact',
+        },
+        "mask-to-ass": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py mask-to-ass",
+            "required_args": ["--input"],
+            "optional_flags": ["--backend", "--epsilon", "--scale", "--threshold", "--invert", "--min-area", "--precision", "--channel", "--sign-roi", "--output", "--compact"],
+            "minimal_example": "python3 scripts/shape_ops.py mask-to-ass --input mask.png --backend bezier --scale 2 --compact",
+        },
+        "clip-halfplane": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py clip-halfplane",
+            "required_args": ["--drawing", "--a", "--b", "--c"],
+            "optional_flags": ["--p-scale", "--precision", "--bezier-steps", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py clip-halfplane --drawing "m 0 0 l 100 0 100 100 0 100" --a 1 --b 0 --c -50 --compact',
+        },
+        "feathered-wipe": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py feathered-wipe",
+            "required_args": ["--angle", "--pos", "--width", "--bands"],
+            "optional_flags": ["--alpha-ramp", "--span", "--origin", "--scale", "--precision", "--output", "--compact"],
+            "minimal_example": "python3 scripts/shape_ops.py feathered-wipe --angle 0 --pos 960 --width 80 --bands 6 --compact",
+        },
+        "boolean": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py boolean",
+            "required_args": ["--op", "--a", "--b"],
+            "optional_flags": ["--backend", "--p-scale", "--precision", "--bezier-steps", "--fallback-raster", "--raster-scale", "--raster-epsilon", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py boolean --op difference --a "m 0 0 l 100 0 100 100 0 100" --b "m 25 25 l 75 25 75 75 25 75" --compact',
+        },
+        "merge-drawings": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py merge-drawings",
+            "required_args": ["--spec"],
+            "optional_flags": ["--p-scale", "--precision", "--normalize", "--output", "--compact"],
+            "minimal_example": "python3 scripts/shape_ops.py merge-drawings --spec drawings.json --normalize --compact",
+        },
+        "flip-mask": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py flip-mask",
+            "required_args": ["--drawing"],
+            "optional_flags": ["--frame-box", "--p-scale", "--precision", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py flip-mask --drawing "m 10 10 l 90 10 90 90 10 90" --frame-box 0 0 1920 1080 --compact',
+        },
+        "offset": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py offset",
+            "required_args": ["--drawing", "--delta"],
+            "optional_flags": ["--join", "--end", "--miter-limit", "--p-scale", "--precision", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py offset --drawing "m 0 0 l 100 0 100 100 0 100" --delta 4 --compact',
+        },
+        "stroke-to-outline": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py stroke-to-outline",
+            "required_args": ["--drawing", "--width"],
+            "optional_flags": ["--join", "--end", "--p-scale", "--precision", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py stroke-to-outline --drawing "m 0 0 l 100 0" --width 6 --compact',
+        },
+    }
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    _tail = raw_argv[1:]
+    if raw_argv and raw_argv[0] in _shape_schemas and "--schema" in _tail and set(_tail).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(_shape_schemas[raw_argv[0]], compact=("--compact" in _tail))
+
+    args = parser.parse_args(raw_argv)
+    if getattr(args, "schema", False) and args.command in _shape_schemas:
+        return agent_io.emit_schema(_shape_schemas[args.command], compact=args.compact)
     try:
         if args.command == "normalize":
             result = normalize_drawing(

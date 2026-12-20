@@ -123,6 +123,13 @@ class TestAssStudioMCP(unittest.TestCase):
         self.assertTrue(col_depth["dry_run"])
         self.assertEqual(col_depth["worker"], "depth-surface")
 
+        col_curved = json.loads(ass_studio_mcp.dispatch_ass_colab("run_curved_text", dry_run=True))
+        self.assertEqual(col_curved["schema"], "ass-studio.colab-run-plan.v1")
+        self.assertEqual(col_curved["worker"], "curved-text")
+        import colab_bridge
+        expected_run_actions = {f"run_{w.replace('-', '_')}" for w in colab_bridge.WORKER_REGISTRY}
+        mcp_colab_actions = set(ass_studio_mcp.TOOL_CATALOG["ass_colab"]["actions"])
+        self.assertTrue(expected_run_actions.issubset(mcp_colab_actions))
         col_embed = json.loads(ass_studio_mcp.dispatch_ass_colab("run_embed", worker_args=["specimens.zip", "emb.npz"], dry_run=True, compact=True))
         self.assertTrue(col_embed["dry_run"])
         self.assertEqual(col_embed["forwarded_args"], ["specimens.zip", "emb.npz"])

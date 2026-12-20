@@ -186,3 +186,92 @@ def emit_error(
     payload = {"ok": False, "error": err}
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
     return int(exit_code)
+
+
+def parse_roi_xywh(val: Any) -> tuple[float, float, float, float]:
+    """Parse canonical `--roi x,y,w,h` (or 4-element sequence) into finite positive `(x, y, w, h)`."""
+    import math as _math
+    if isinstance(val, (list, tuple)):
+        parts = [float(v) for v in val]
+    else:
+        try:
+            parts = [float(t.strip()) for t in str(val).split(",") if t.strip() != ""]
+        except ValueError as exc:
+            raise ValueError(f"Invalid --roi {val!r}; expected x,y,w,h") from exc
+    if len(parts) != 4:
+        raise ValueError(f"Invalid --roi {val!r}; expected x,y,w,h")
+    if not all(_math.isfinite(p) for p in parts):
+        raise ValueError(f"ROI values must be finite: {val!r}")
+    x, y, w, h = parts
+    if w <= 0 or h <= 0:
+        raise ValueError(f"ROI width and height must be positive, got {w}x{h}")
+    return (x, y, w, h)
+
+
+def parse_points_list(val: str | None) -> list[tuple[float, float]]:
+    """Parse canonical `--points "x1,y1;x2,y2"` string into a list of `(x, y)` floats."""
+    import math as _math
+    if not val:
+        return []
+    pts: list[tuple[float, float]] = []
+    for chunk in str(val).split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            xy = [float(v.strip()) for v in chunk.split(",")]
+        except ValueError as exc:
+            raise ValueError(f"Invalid point {chunk!r}; expected x,y") from exc
+        if len(xy) != 2 or not all(_math.isfinite(v) for v in xy):
+            raise ValueError(f"Invalid point {chunk!r}; expected finite x,y")
+        pts.append((xy[0], xy[1]))
+    return pts
+
+
+def parse_play_res(val: str | tuple[int, int] | list[int]) -> tuple[int, int]:
+    """Parse canonical `--play-res WxH` (e.g. `1920x1080`) into positive `(w, h)`."""
+    if isinstance(val, (tuple, list)) and len(val) == 2:
+        w, h = int(val[0]), int(val[1])
+    else:
+        s = str(val).strip().lower().replace(",", "x")
+        parts = s.split("x")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid --play-res {val!r}; expected WxH (e.g. 1920x1080)")
+        w, h = int(parts[0].strip()), int(parts[1].strip())
+    if w <= 0 or h <= 0:
+        raise ValueError(f"--play-res must be positive, got {w}x{h}")
+    return (w, h)
+
+
+def natural_sort_key(path: Path | str) -> list[Any]:
+    """Natural sort key for image frame filenames (e.g. frame_2.png before frame_10.png)."""
+    import re as _re
+    stem = Path(path).stem
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in _re.split(r"(\d+)", stem)]
+
+
+def normalize_frame_indices_0based(paths: list[Path]) -> tuple[list[Path], list[int], bool]:
+    """Natural-sort frame image paths and derive canonical 0-based frame indices.
+
+    Prevents the off-by-1 bug when frames were extracted by plain ffmpeg as
+    1-based `frame_0001.png .. frame_000N.png` without a `frames.json` manifest:
+    - If extracted trailing numbers are strictly contiguous `1..N`, rebases to `0..N-1`
+      and sets `rebased_from_1based=True`.
+    - If numbers start at 0 or are sparse/native (e.g. `frame_0039.png..frame_0128.png`
+      or `frame_0000.png..`), preserves them directly.
+    - If non-numeric or duplicate numbers appear, assigns `0..N-1`.
+    """
+    import re as _re
+    ordered = sorted(paths, key=natural_sort_key)
+    extracted: list[int | None] = []
+    for p in ordered:
+        nums = _re.findall(r"\d+", p.stem)
+        extracted.append(int(nums[-1]) if nums else None)
+    if all(v is not None for v in extracted) and len(set(extracted)) == len(extracted):
+        raw_nums = [int(v) for v in extracted if v is not None]
+        if raw_nums == list(range(1, len(ordered) + 1)):
+            return ordered, list(range(len(ordered))), True
+        pairs = sorted(zip(raw_nums, ordered), key=lambda t: t[0])
+        return [p for _, p in pairs], [idx for idx, _ in pairs], False
+    return ordered, list(range(len(ordered))), False
+

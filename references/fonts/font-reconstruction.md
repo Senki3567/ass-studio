@@ -11,6 +11,8 @@ Khi có sẵn file font gốc (`.ttf`/`.otf`/`.ttc`) thiếu dấu Việt và ng
 | **Tầng 1: Việt hóa thô tự động (`M7.1`)** | Luồng E1 (`font-selection.md`) — tạo nền tảng sạch topology/metrics hàng loạt hoặc từng sign | `font_vi_patch.py plan` → `patch --scope sign --profile auto --save-recipe` → `verify` | `Orig_VI_xxxxxx.ttf` + `sign_recipe.json` + `qa_sheet.png` & `qa_bord4.png` |
 | **Tầng 2: Tinh chỉnh tương tác theo phản hồi** | [vi-font-refinement.md](vi-font-refinement.md) — nắn dáng dấu, vị trí chồng, bóng 3D, hạt rỗ hoặc vẽ tay glyph theo mắt người / yêu cầu user | `font_vi_patch.py tweak <recipe.json> --profile / --set ... --rebuild --verify-sheet` hoặc `export-svg` → VectorCraft → `svg_path` | Font đã tinh chỉnh + `recipe.json` cập nhật + ảnh QA mới đã xem qua `read_file` |
 
+> **Vai trò Agent trong quy trình 2 Tầng**: Tầng 1 (`font_vi_patch.py`) là đòn bẩy tự động hóa 85–90% công đoạn lặp (khóa `OS/2`, hàn boolean, căn dấu hàng loạt); **không** coi `PASS` kỹ thuật là kết thúc. Agent bắt buộc mở `qa_sheet.png` và `qa_bord4.png` soi bằng mắt các tổ hợp khó (`Đ/đ`, `ư/ơ`, dấu chồng `Ấ/Ế/Ố/Ự`) rồi chủ động chuyển sang Tầng 2 (`tweak`/`export-svg`) hoặc đổi chiến lược khi dáng dấu chưa hòa vào nét gốc.
+
 ### Quy tắc kỹ thuật cốt lõi của động cơ M7.1
 1. **Kiểm tra Tier 0 & Phân luồng (`plan --profile auto`)**:
    - Nếu đã có bản Việt hóa thật trong DB (`USE_EXISTING_VI`) hoặc trên `fonts.typesetting.cc` / `https://vietfont.vn/cua-hang/rows.json?n=2045`, dùng lại trực tiếp (vẫn kiểm `cap_scale` và `usWinAscent`).
@@ -48,3 +50,18 @@ Cần xem silhouette/counter khi blur=0 trước, sau đó render blur thực t�
 ## Đưa font vào target
 
 Font bên cạnh ASS không đảm bảo player/editor tự nạp. Nạp trực tiếp khi render thử, attach font khi mux nếu phù hợp target, hoặc cài font khi được yêu cầu. Font nhúng trong ASS cần đúng mã hóa/section và phải thử trên target thật; không coi mọi player hỗ trợ như nhau. Xem [render-performance.md](../qc-delivery/render-performance.md) và [geometry-animation.md](../typeset-motion/geometry-animation.md).
+
+## 6. Kiểm định Tương thích Windows/GDI, Hình học Dấu & Auto-Kerning (`font_vi_qa.py`, `font_vi_geometry.py`)
+
+- **Luôn tự động bật khi `patch`:** `OS/2.ulCodePageRange1` bit 8 (Windows-1258 Vietnamese) + dải Unicode Việt, và gộp trùng feature tag trong `GSUB`/`GPOS` `LangSys` mà **không** phá khóa `usWinAscent`/`usWinDescent` của ASS.
+- **Khóa dòng ASS vs Tương thích Word/GDI:** Mặc định giữ `win_locked=True` để khớp baseline tuyệt đối trên `libass`/Aegisub. Chỉ truyền `--compat-word` khi font cần dùng thêm cho Word/Office/GDI để nâng `usWinAscent`/`usWinDescent` bằng mực thật dấu chồng chữ hoa (`Ấ Ầ Ế Ề Ố Ồ Ễ Ỗ`) và tắt `USE_TYPO_METRICS` (bit 7) nếu `sTypoAscender` thấp hơn mực.
+- **Auto-kerning sau râu (`--autokern-horn`):** Đo khoảng hở thực tế theo lát ngang (`shapely` tùy chọn) và sinh lookup `PairPos` cho `kern` sau `ơ ư Ơ Ư` (và các chữ tổ hợp có râu) để khép các cặp hay hở (`ươ`, `ưa`, `ơi`, `ơn`).
+- **Kiểm tra độc lập bất kỳ font Việt hóa nào (`qa`):**
+  ```bash
+  python3 scripts/font_vi_patch.py qa Font_VI.ttf --src Font_Orig.ttf
+  python3 scripts/font_vi_patch.py qa Font_VI.ttf --fix --compat-word --autokern-horn --out-font Font_VI_fixed.ttf
+  ```
+- **Nguyên tắc hình học dấu & Plan B không cần font mẫu:**
+  - `plan` tự chạy `measure_self_median_strokes` (đo trung vị nét đứng `H/I/l/n`, nét ngang mảnh `H/E/e/o`, giọt đầu nét `r/a/c/f/g` bằng `cv2.distanceTransform`, không dùng `skimage`) và `measure_acute_grave_slant` (đo độ lệch đối xứng sắc/huyền gốc).
+  - `refit_contours_extrema_cubic` tối giản contour dấu dựng mới theo cực trị ngang/dọc + góc nhọn trên nền `bezier_fit.py`.
+  - `verify` tự gắn thêm báo cáo `windows_compat` (overflow mực, `USE_TYPO_METRICS`, bit 1258, `CFF` width, `TTF lsb`, trùng `GSUB/GPOS`) và `diacritic_consistency` (độ đồng bộ chiều cao đỉnh dấu theo nhóm chữ).

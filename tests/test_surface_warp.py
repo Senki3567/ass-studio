@@ -1299,5 +1299,160 @@ class TestDenseMeshRibbonAndAutoRibbon(unittest.TestCase):
             self.assertEqual(qa_img.shape[0], expected_tile_h + 38)
 
 
+    def test_diagnose_runs_without_importlib_nameerror(self):
+        """Regression guard: surface_warp_diagnose must import importlib.util before find_spec('cv2')."""
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td) / "frames"
+            fdir.mkdir()
+            recs = []
+            for i in range(6):
+                img = np.full((180, 320, 3), (40, 80, 120), dtype=np.uint8)
+                shift = (i // 2) * 10
+                cv2.rectangle(img, (40 + shift, 60), (240 + shift, 120), (245, 245, 245), -1)
+                cv2.putText(img, "TEST", (80 + shift, 102), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2)
+                fp = fdir / f"frame_{i:06d}.png"
+                cv2.imwrite(str(fp), img)
+                recs.append({"frame_index_0based": i, "pts_ms_rounded": i * 42, "file": str(fp)})
+            manifest = fdir / "frames.json"
+            manifest.write_text(json.dumps({"frames": recs}), encoding="utf-8")
+
+            diag = surface_warp.run_diagnose_surface(
+                frames_dir=fdir,
+                frames_json=manifest,
+                roi=(20, 30, 280, 120),
+            )
+            self.assertEqual(diag["schema"], "ass-studio.surface-diagnose.v1")
+            self.assertIn("tier", diag["routing"])
+            self.assertIn("nonrigid_residual_px", diag["metrics"])
+
+    def test_auto_ribbon_deformation_metrics_and_collapse_gate(self):
+        """Verify bend_ratio/sag_depth metrics and FAIL quality gate on frame collapse."""
+        import cv2
+        import numpy as np
+
+        # 1. Direct quality gate check on collapsed_frame_count
+        gate_fail = surface_warp.evaluate_surface_quality_gate({
+            "collapsed_frame_count": 2,
+            "collapsed_frames": [39, 69],
+            "arc_len_min_ratio": 0.42,
+            "height_min_ratio": 0.48,
+        })
+        self.assertEqual(gate_fail["status"], "FAIL")
+        self.assertTrue(any(i["code"] == "ribbon_frame_collapse" for i in gate_fail["issues"]))
+
+        # 2. Curved U-ribbon produces bend_ratio > 1.15 and sag_depth_max_px > 25
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td) / "frames"
+            fdir.mkdir()
+            w, h = 400, 260
+            recs = []
+            for i in range(3):
+                img = np.full((h, w, 3), (45, 75, 115), dtype=np.uint8)
+                xs = np.linspace(50, 350, 40)
+                amp = 75.0 if i == 1 else 5.0
+                ys = 90.0 + amp * np.sin(np.pi * (xs - 50.0) / 300.0)
+                pts = np.stack([xs, ys], axis=1).astype(np.int32)
+                cv2.polylines(img, [pts], False, (248, 248, 248), 36, cv2.LINE_AA)
+                fp = fdir / f"frame_{i:06d}.png"
+                cv2.imwrite(str(fp), img)
+                recs.append({"frame_index_0based": i, "pts_ms_rounded": i * 42, "file": str(fp)})
+            manifest = fdir / "frames.json"
+            manifest.write_text(json.dumps({"frames": recs}), encoding="utf-8")
+
+            res = surface_warp.run_auto_ribbon(
+                frames_dir=fdir,
+                frames_json=manifest,
+                roi=(0, 0, w, h),
+                mask_mode="bright-cloth",
+                extract_mode="medial",
+                cols=16,
+                force=True,
+            )
+            self.assertGreater(res["metrics"]["bend_ratio_max"], 1.10)
+            self.assertGreater(res["metrics"]["sag_depth_max_px"], 25.0)
+            self.assertEqual(res["metrics"]["collapsed_frame_count"], 0)
+            self.assertEqual(res["quality_gate"]["status"], "PASS")
+
+    def test_expand_cloth_mask_for_paint_decoupled_from_strict_geometry(self):
+        """Soft-shaded fold is added to paint-over mask without mutating strict geometry mask."""
+        import numpy as np
+        import surface_warp_ribbon as swr
+
+        h, w = 160, 260
+        img = np.full((h, w, 3), (80, 120, 160), dtype=np.uint8)
+        # Main bright white cloth (lum=245, sat=0)
+        img[40:120, 80:220] = (245, 245, 245)
+        # Adjacent soft-shaded fold on left (lum=188, sat=2)
+        img[40:120, 50:80] = (188, 188, 190)
+
+        strict_m, _ = swr._extract_bright_cloth_mask(img, (0, 0, w, h), lum_min=205.0, sat_max=12.0)
+        paint_m = swr._expand_cloth_mask_for_paint(img, (0, 0, w, h), strict_m, lum_min=205.0, sat_max=12.0)
+
+        # Strict geometry mask should exclude the shaded fold (x=55..75)
+        self.assertLess(float(strict_m[50:110, 55:75].mean()), 0.15)
+        # Paint-over mask should cover the shaded fold while preserving strict_m unchanged
+        self.assertGreater(float(paint_m[50:110, 55:75].mean()), 0.85)
+        self.assertLess(float(strict_m[50:110, 55:75].mean()), 0.15)
+
+    def test_diagnose_aspect_ratio_guard_prevents_2d_panel_ribbon_misroute(self):
+        """Compact 2D white panel (aspect ratio ~1.25 < 2.0) must NOT auto-route to ribbon_fbf."""
+        import surface_warp_diagnose as swd
+
+        rec_card = swd._recommend_surface_strategy(
+            {
+                "bright_cloth_ratio": 0.50,
+                "bright_cloth_aspect_ratio": 1.25,
+                "nonrigid_residual_px": 18.0,
+                "max_motion_px": 40.0,
+                "flat_cel_ratio": 0.90,
+                "texture_density": 0.015,
+            },
+            surface_hint="auto",
+        )
+        self.assertEqual(rec_card["tier"], "severe_nonrigid")
+
+        rec_ribbon = swd._recommend_surface_strategy(
+            {
+                "bright_cloth_ratio": 0.25,
+                "bright_cloth_aspect_ratio": 2.8,
+                "nonrigid_residual_px": 16.0,
+                "max_motion_px": 35.0,
+                "flat_cel_ratio": 0.85,
+                "texture_density": 0.02,
+            },
+            surface_hint="auto",
+        )
+        self.assertEqual(rec_ribbon["tier"], "ribbon_fbf")
+
+    def test_text_to_ass_shape_multiline_newline_stacking(self):
+        r"""motion_studio.text_to_ass_shape splits on \N and stacks lines vertically."""
+        import motion_studio as ms
+
+        font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if not Path(font_path).is_file():
+            self.skipTest("DejaVuSans-Bold.ttf not installed")
+        one = ms.text_to_ass_shape("Kei", font_path, fontsize=48.0, normalize_origin=True)
+        two = ms.text_to_ass_shape(r"Hội trưởng\NKei", font_path, fontsize=48.0, normalize_origin=True)
+        self.assertGreater(two["bbox_size_px"][1], one["bbox_size_px"][1] * 1.8)
+
+    def test_paint_over_catches_dark_colored_maroon_ink(self):
+        """_make_crease_preserving_paint_over erases dark maroon ink (sat ~54) on off-white card."""
+        import numpy as np
+        import surface_warp_ribbon as swr
+
+        img = np.full((160, 240, 3), (230, 228, 242), dtype=np.uint8)
+        # Maroon stroke block inside card (BGR = 34, 30, 84 -> lum=49, sat=54)
+        img[60:100, 90:150] = (34, 30, 84)
+        mask = np.ones((160, 240), dtype=np.uint8)
+        lines, poly_cnt, _ = swr._make_crease_preserving_paint_over(
+            img, (0, 0, 240, 160), mask, t0=0, t1=42, actor="SURF:test.patch",
+            ink_lum_max=145.0, ink_sat_max=35.0,
+        )
+        self.assertGreaterEqual(poly_cnt, 1)
+        self.assertGreaterEqual(len(lines), 1)
+
 if __name__ == "__main__":
     unittest.main()

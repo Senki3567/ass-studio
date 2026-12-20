@@ -2,6 +2,11 @@
 
 Đọc sau [typesetting-tracking.md](typesetting-tracking.md) khi sign cần nhiều lớp, mask, gradient, blur hoặc biến hình. Dựng một đoạn ngắn trên footage gốc và giữ text/font/shape nguồn chỉnh được. [Phos: Blur and Glow](https://phoscity.github.io/Phos-Fansubbing-Guide/Typesetting/Blur%20and%20Glow/) và [Masking](https://phoscity.github.io/Phos-Fansubbing-Guide/Typesetting/Masking/) mô tả những thành phần cơ bản; số layer/cường độ là lựa chọn theo ảnh, không là preset chung.
 
+> **Ma trận chọn nhanh (Agent-First)**:
+> - **Sign tĩnh / nền phẳng hoặc gradient nhẹ**: Dùng `visual_evidence.py ruler-crop --points "..."` lấy đúng tọa độ + mã màu ASS `&HBBGGRR&` đa điểm rồi viết thẳng 1–4 dòng ASS (`\p1` nền mềm `\blur` + chữ) — **không** gọi engine nặng.
+> - **Sign có nền vân phức tạp / nhiều lớp FX / lặp nhiều frame**: Dùng primitive DepCtrl (`motion_studio.py magic-gradient`, `double-border`, `extrude-3d`, `shape_ops.py`) kết hợp tinh chỉnh thẩm mỹ của Agent.
+> - **Cổng nghiệm thu bắt buộc**: Sau khi sửa ASS, luôn chạy `visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png --force --compact` để soi bằng mắt viền đè nền, độ `\blur` và vùng giữa fade.
+
 | Hình cần đạt | Cấu trúc ứng viên | Kiểm tra dễ bỏ sót |
 |---|---|---|
 | Chữ cùng bề mặt, chỉ tịnh tiến/xoay/scale | Text source + `\pos`/`\move`/`\frz`/`\fscx`/`\fscy` quanh pivot | Chữ Việt, baseline và outline có cùng chuyển động với nền không? |

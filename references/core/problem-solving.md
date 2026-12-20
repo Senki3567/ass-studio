@@ -8,6 +8,13 @@ Từ prompt và file hiện hành, xác định: đối tượng cần tác đ�
 
 Phân loại **câu hỏi chưa biết**, không chỉ phân loại extension file hoặc tên công cụ. Với cùng một ASS, câu hỏi có thể là “ai nói?”, “font nào đang thật sự được nạp?”, “layer nào làm nét đậm?”, “cue nào lấy đúng mẩu VI?” hay “bản sync có xóa chỉnh sửa mới không?”. Mỗi câu hỏi phải có nguồn và cách phân xử tương ứng.
 
+## Cân bằng giữa Agent tư duy và Script tự động hóa
+
+Skill này không biến Agent thành máy chạy CLI đóng kín, cũng không bắt Agent làm tay những việc lặp lại tốn token. Kẻ rõ ranh giới trước khi đụng lệnh:
+
+- **Script đảm nhiệm (Primitive xác định & lặp nhiều frame)**: trích frame PTS/VFR chuẩn, crop phóng đại có lưới tọa độ + lấy mẫu màu ASS (`visual_evidence.py ruler-crop`), burn-in `libass` phóng to, parser/patcher khóa hash (`ass_tools.py`), toán học 3D/Bézier (`quad-to-ass3d`, `bezier_fit`, `--smooth-contour`), rải FBF bội số 10ms, tracking tọa độ dài nhiều frame (`motion_track`, `mesh-track`), và Việt hóa nền Tầng 1 hàng loạt (`font_vi_patch.py`).
+- **Agent đảm nhiệm (Phán đoán, tối giản & thẩm mỹ)**: nhìn cảnh để phân loại độ phức tạp trước khi gọi pipeline nặng; tự viết trực tiếp 5–15 đỉnh vector hoặc 3–5 dòng ASS cho cảnh tĩnh/hình học đơn giản thay vì chạy raster mask răng cưa; xử lý ngoại lệ (nhảy cut, bóng đổ dị biệt, miếng đè nền có vân/gradient + `\blur` hòa vào khung hình); và tự soi ảnh burn-in `libass` phóng đại 2× làm cổng nghiệm thu cuối cùng thay vì tin mù vào `IoU` hay `PASS`.
+
 ## Bản đồ phương pháp
 
 | Họ bài toán | Cách tìm lời giải và phép thử quyết định | Đọc sâu |
