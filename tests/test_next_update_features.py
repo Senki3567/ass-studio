@@ -237,6 +237,8 @@ class TestFontDNAManifestAndLazyDownload(unittest.TestCase):
         self.assertEqual(man["schema"], "ass-studio.model-manifest.v1")
         self.assertEqual(man["filename"], "glyphdna.onnx")
         self.assertTrue(len(man["urls"]) >= 1)
+        self.assertEqual(man["sha256"], "5f1feeb2f48346a08d0d7a0f26dbc4658347f6f5efe28fa21fb2200c361cc174")
+        self.assertTrue(man["verify_sha256"])
 
         import font_db
 
@@ -251,7 +253,7 @@ class TestFontDNAManifestAndLazyDownload(unittest.TestCase):
             m_good.write_text(json.dumps({
                 "schema": "ass-studio.model-manifest.v1",
                 "filename": "glyphdna.onnx",
-                "cache_relpath": "models/fontdna-v2/glyphdna.onnx",
+                "cache_relpath": "models/fontdna-v2/glyphdna_good.onnx",
                 "env_override": "ASS_STUDIO_TEST_FONTDNA_UNUSED",
                 "urls": ["https://example.invalid/glyphdna.onnx"],
                 "sha256": good_sha,
@@ -314,7 +316,9 @@ class TestPackagingAndDocsSync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dst = Path(td) / "lean_core"
             subprocess.run(["bash", str(SCRIPTS_DIR / "sync_skill.sh"), str(dst)], capture_output=True, text=True, check=True)
-            files = [p for p in dst.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+            files = [p for p in dst.rglob("*") if p.is_file()]
+            pyc_files = [p for p in files if p.suffix == ".pyc" or "__pycache__" in p.parts]
+            self.assertEqual(pyc_files, [], f"sync_skill.sh left bytecode artifacts: {pyc_files}")
             total_bytes = sum(p.stat().st_size for p in files)
             self.assertLessEqual(len(files), 85, f"Lean core file count {len(files)} exceeds 85")
             self.assertLess(total_bytes, 5 * 1024 * 1024, f"Lean core size {total_bytes} exceeds 5 MB")

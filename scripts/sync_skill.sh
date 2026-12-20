@@ -379,8 +379,16 @@ fi
 if [[ -d "$PRIMARY_DST/scripts/colab_workers" ]]; then
   COMPILE_LIST+=("$PRIMARY_DST"/scripts/colab_workers/*.py)
 fi
-python3 -m py_compile "${COMPILE_LIST[@]}"
-SYNC_FILES="$(find "$PRIMARY_DST" -type f ! -path '*/__pycache__/*' | wc -l | tr -d '[:space:]')"
+PYTHONDONTWRITEBYTECODE=1 python3 - "${COMPILE_LIST[@]}" <<'PY'
+import pathlib, py_compile, sys, tempfile
+with tempfile.TemporaryDirectory(prefix="ass_sync_compile_") as td:
+    td_p = pathlib.Path(td)
+    for idx, src in enumerate(sys.argv[1:]):
+        py_compile.compile(src, cfile=str(td_p / f"{idx}_{pathlib.Path(src).name}.pyc"), doraise=True)
+PY
+PYTHONDONTWRITEBYTECODE=1 python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB chưa khởi tạo trên máy này"
+PYTHONDONTWRITEBYTECODE=1 python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py chưa sẵn sàng trên máy này"
+SYNC_FILES="$(find "$PRIMARY_DST" -type f | wc -l | tr -d '[:space:]')"
 SYNC_KB="$(du -sk "$PRIMARY_DST" | awk '{print $1}')"
 echo "POST-SYNC OK: $PRIMARY_DST (files=${SYNC_FILES}, size=${SYNC_KB}KB)"
 if [[ "$FULL_SYNC" -eq 0 && "$WITH_COLAB" -eq 0 ]]; then
@@ -388,5 +396,3 @@ if [[ "$FULL_SYNC" -eq 0 && "$WITH_COLAB" -eq 0 ]]; then
     echo "WARN: Lean core sync exceeded budget (files=${SYNC_FILES}/85, size=${SYNC_KB}KB/5120KB)" >&2
   fi
 fi
-python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB chưa khởi tạo trên máy này"
-python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py chưa sẵn sàng trên máy này"

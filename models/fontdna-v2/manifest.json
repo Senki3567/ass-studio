@@ -8,7 +8,7 @@
   "urls": [
     "https://huggingface.co/ClosedBrain/FontDNA-V2/resolve/main/glyphdna.onnx"
   ],
-  "sha256": null,
+  "sha256": "5f1feeb2f48346a08d0d7a0f26dbc4658347f6f5efe28fa21fb2200c361cc174",
   "verify_sha256": true,
   "notes": "Lazy-downloaded on demand into $ASS_STUDIO_CACHE_DIR (or $XDG_CACHE_HOME/ass-studio or ~/.cache/ass-studio). Weights are excluded from git/skill packaging via .gitignore."
 }
