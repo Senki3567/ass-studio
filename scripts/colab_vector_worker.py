@@ -199,15 +199,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if argv is None:
         raw_env = os.environ.get("ASS_WORKER_ARGS", "").strip()
-        resolved_argv: Sequence[str] | None = None
         if raw_env:
             try:
                 parsed_env = json.loads(raw_env)
-                if isinstance(parsed_env, list):
-                    resolved_argv = [str(x) for x in parsed_env]
-            except json.JSONDecodeError:
-                resolved_argv = None
-        if resolved_argv is None:
+            except json.JSONDecodeError as exc:
+                print(f"ERROR: Malformed ASS_WORKER_ARGS JSON: {exc}", file=sys.stderr)
+                return 2
+            if not isinstance(parsed_env, list):
+                print("ERROR: ASS_WORKER_ARGS must be a JSON array of CLI strings", file=sys.stderr)
+                return 2
+            resolved_argv: Sequence[str] = [str(x) for x in parsed_env]
+        else:
             resolved_argv = sys.argv[1:]
     else:
         resolved_argv = argv

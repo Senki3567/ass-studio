@@ -18,6 +18,15 @@ import re
 import sys
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+try:
+    import _common
+except ImportError:
+    _common = None
+
 
 class AssImage(C.Structure):
     pass
@@ -31,6 +40,8 @@ AssImage._fields_ = [
 
 
 def _find_libass_library():
+    if _common is not None:
+        return _common.find_libass_path()
     found = ctypes.util.find_library('ass')
     if found:
         return found
@@ -44,11 +55,12 @@ def _find_libass_library():
 
 
 class LibassScanner:
-    def __init__(self, font_dir=None):
+    def __init__(self, font_dir=None, fallback_font='Arial'):
         lib_path = _find_libass_library()
         if not lib_path:
             raise RuntimeError('libass library not found on system')
         self.a = C.CDLL(lib_path)
+        self.fallback_font = str(fallback_font or 'Arial')
 
         self.a.ass_library_init.restype = C.c_void_p
         self.a.ass_renderer_init.argtypes = [C.c_void_p]
@@ -97,12 +109,13 @@ class LibassScanner:
             self.close()
             raise
 
-    def init_frame(self, play_res_x, play_res_y):
+    def init_frame(self, play_res_x, play_res_y, fallback_font=None):
         self.play_res_x = play_res_x
         self.play_res_y = play_res_y
+        fb = str(fallback_font or self.fallback_font or 'Arial')
         self.a.ass_set_frame_size(self.renderer, play_res_x, play_res_y)
         self.a.ass_set_storage_size(self.renderer, play_res_x, play_res_y)
-        self.a.ass_set_fonts(self.renderer, None, b'Arial', 1, None, 1)
+        self.a.ass_set_fonts(self.renderer, None, fb.encode('utf-8'), 1, None, 1)
 
     def measure_unwrapped_width(self, style_line, text, style_name='Default'):
         """Render a single event with WrapStyle 2 (unwrapped) to measure exact pixel width."""
@@ -152,74 +165,61 @@ Dialogue: 0,0:00:01.00,0:00:05.00,{style_name},,0,0,0,,{text}
         self.close()
 
 
+def _safe_int(val, default=0):
+    try:
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(val, default=0.0):
+    try:
+        return float(str(val).strip())
+    except (ValueError, TypeError):
+        return default
+
+
 def parse_ass(file_path):
-    with open(file_path, 'r', encoding='utf-8-sig') as f:
-        lines = f.readlines()
+    """Parse ASS via canonical ass_tools.Document (with [Fonts]/[Graphics] uuencode shield)."""
+    import ass_tools
+    doc = ass_tools.Document.read(file_path)
+    play_res_x = _safe_int(doc.info.get('PlayResX'), 1920)
+    play_res_y = _safe_int(doc.info.get('PlayResY'), 1080)
 
-    play_res_x = 1920
-    play_res_y = 1080
     styles = {}
+    for name, s_dict in doc.styles.items():
+        raw_line = doc.style_raw.get(name, '')
+        if not raw_line:
+            raw_line = 'Style: ' + ','.join(str(s_dict.get(k, '')) for k in s_dict.keys())
+        styles[name] = {
+            'raw': raw_line,
+            'dict': s_dict,
+            'margin_l': _safe_int(s_dict.get('MarginL'), 0),
+            'margin_r': _safe_int(s_dict.get('MarginR'), 0),
+            'margin_v': _safe_int(s_dict.get('MarginV'), 0),
+            'alignment': _safe_int(s_dict.get('Alignment'), 2),
+            'fontsize': _safe_float(s_dict.get('Fontsize'), 95.0),
+        }
+
     events = []
-
-    current_section = None
-    style_format = []
-    event_format = []
-
-    for idx, raw_line in enumerate(lines):
-        line = raw_line.strip()
-        if line.startswith('[') and line.endswith(']'):
-            current_section = line
+    for line_num, ev in doc.events.items():
+        if ev.kind != 'Dialogue':
             continue
-
-        if current_section == '[Script Info]':
-            if line.startswith('PlayResX:'):
-                try:
-                    play_res_x = int(line.split(':', 1)[1].strip())
-                except ValueError:
-                    pass
-            elif line.startswith('PlayResY:'):
-                try:
-                    play_res_y = int(line.split(':', 1)[1].strip())
-                except ValueError:
-                    pass
-
-        elif current_section in ('[V4+ Styles]', '[V4 Styles]'):
-            if line.startswith('Format:'):
-                style_format = [x.strip() for x in line.split(':', 1)[1].split(',')]
-            elif line.startswith('Style:'):
-                parts = [x.strip() for x in line.split(':', 1)[1].split(',', len(style_format) - 1)]
-                s_dict = dict(zip(style_format, parts))
-                name = s_dict.get('Name', '')
-                styles[name] = {
-                    'raw': line,
-                    'dict': s_dict,
-                    'margin_l': int(s_dict.get('MarginL', 0)),
-                    'margin_r': int(s_dict.get('MarginR', 0)),
-                    'margin_v': int(s_dict.get('MarginV', 0)),
-                    'alignment': int(s_dict.get('Alignment', 2)),
-                    'fontsize': float(s_dict.get('Fontsize', 95))
-                }
-
-        elif current_section == '[Events]':
-            if line.startswith('Format:'):
-                event_format = [x.strip() for x in line.split(':', 1)[1].split(',')]
-            elif line.startswith('Dialogue:'):
-                parts = line.split(':', 1)[1].split(',', len(event_format) - 1)
-                e_dict = dict(zip(event_format, [p.strip() for p in parts]))
-                events.append({
-                    'line_num': idx + 1,
-                    'raw': raw_line,
-                    'dict': e_dict,
-                    'style': e_dict.get('Style', ''),
-                    'actor': e_dict.get('Name', e_dict.get('Actor', '')),
-                    'start': e_dict.get('Start', ''),
-                    'end': e_dict.get('End', ''),
-                    'ml': int(e_dict.get('MarginL', 0)),
-                    'mr': int(e_dict.get('MarginR', 0)),
-                    'mv': int(e_dict.get('MarginV', 0)),
-                    'effect': e_dict.get('Effect', ''),
-                    'text': parts[-1] if parts else ''
-                })
+        e_dict = ev.data()
+        events.append({
+            'line_num': line_num,
+            'raw': ev.render(),
+            'dict': e_dict,
+            'style': e_dict.get('Style', '').strip(),
+            'actor': e_dict.get('Name', e_dict.get('Actor', '')).strip(),
+            'start': e_dict.get('Start', '').strip(),
+            'end': e_dict.get('End', '').strip(),
+            'ml': _safe_int(e_dict.get('MarginL'), 0),
+            'mr': _safe_int(e_dict.get('MarginR'), 0),
+            'mv': _safe_int(e_dict.get('MarginV'), 0),
+            'effect': e_dict.get('Effect', '').strip(),
+            'text': e_dict.get('Text', ''),
+        })
 
     return play_res_x, play_res_y, styles, events
 
@@ -231,12 +231,12 @@ def strip_leading_tags(text):
     return '', text
 
 
-def scan_overflows(file_path, font_dir=None, style_prefix='Dial'):
+def scan_overflows(file_path, font_dir=None, style_prefix='Dial', *, fallback_font='Arial', include_pos=False):
     play_res_x, play_res_y, styles, events = parse_ass(file_path)
 
     overflows = []
-    with LibassScanner(font_dir) as scanner:
-        scanner.init_frame(play_res_x, play_res_y)
+    with LibassScanner(font_dir, fallback_font=fallback_font) as scanner:
+        scanner.init_frame(play_res_x, play_res_y, fallback_font=fallback_font)
 
         for ev in events:
             style_name = ev['style']
@@ -248,8 +248,8 @@ def scan_overflows(file_path, font_dir=None, style_prefix='Dial'):
                 continue
 
             text = ev['text'].rstrip('\r\n')
-            # Skip lines already manually positioned with \pos
-            if r'\pos(' in text:
+            # Skip lines manually positioned with \pos unless --include-pos is set
+            if not include_pos and r'\pos(' in text:
                 continue
 
             eff_l = ev['ml'] if ev['ml'] > 0 else style_info['margin_l']
@@ -293,40 +293,77 @@ def scan_overflows(file_path, font_dir=None, style_prefix='Dial'):
     return overflows, play_res_x, play_res_y
 
 
+def _build_suspect_items(overflows):
+    suspects = []
+    for item in overflows:
+        px = item['overflow_px']
+        sev = 'error' if px >= 80 else 'warn'
+        if _common is not None:
+            suspects.append(_common.make_suspect_item(
+                item_id=f"line:{item['line_num']}",
+                severity=sev,
+                score=float(px),
+                reason='layout_margin_overflow',
+                line=item['line_num'],
+                style=item['style'],
+                overflow_px=px,
+                avail_w=item['avail_w'],
+                measured_w=item['measured_w'],
+                start=item['start'],
+            ))
+        else:
+            suspects.append({
+                'id': f"line:{item['line_num']}",
+                'severity': sev,
+                'score': float(px),
+                'reason': 'layout_margin_overflow',
+                'line': item['line_num'],
+                'overflow_px': px,
+            })
+    if _common is not None:
+        return _common.sort_suspect_items(suspects)
+    return sorted(suspects, key=lambda x: -float(x.get('score', 0)))
+
+
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io
-    except ImportError:
-        class _AgentIOFallback:
-            @staticmethod
-            def add_compact_arg(p):
-                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
+    if _common is not None:
+        agent_io = _common.load_agent_io()
+    else:
+        try:
+            import agent_io
+        except ImportError:
+            class _AgentIOFallback:
+                @staticmethod
+                def add_compact_arg(p):
+                    p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
 
-            @staticmethod
-            def add_schema_arg(p):
-                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
+                @staticmethod
+                def add_schema_arg(p):
+                    p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
 
-            @classmethod
-            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
-                out = stream if stream is not None else sys.stdout
-                print(json.dumps(data, ensure_ascii=False, separators=(',', ':') if compact else None, indent=None if compact else 2), file=out)
+                @staticmethod
+                def add_filter_args(p):
+                    p.add_argument('--only-suspects', action='store_true', default=False, help='Emit only suspect items')
+                    p.add_argument('--max-items', type=int, default=0, help='Cap listed items (0 = default)')
 
-            @classmethod
-            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-                cls.emit_json(schema_dict, compact=compact, stream=stream)
-                return 0
+                @classmethod
+                def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
+                    out = stream if stream is not None else sys.stdout
+                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':') if compact else None, indent=None if compact else 2), file=out)
 
-        agent_io = _AgentIOFallback
+                @classmethod
+                def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                    cls.emit_json(schema_dict, compact=compact, stream=stream)
+                    return 0
+
+            agent_io = _AgentIOFallback
 
     _schema_doc = {
         'schema': 'ass-studio.cli-schema.v1',
         'command': 'scan_layout_overflow.py',
         'required_args': ['ass'],
-        'optional_flags': ['--font-dir', '--style-prefix', '--json', '--compact', '--schema'],
+        'optional_flags': ['--font-dir', '--style-prefix', '--fallback-font', '--include-pos', '--json', '--only-suspects', '--max-items', '--compact', '--schema'],
         'minimal_example': 'python3 scripts/scan_layout_overflow.py ep.ass --font-dir Fonts/ --json - --compact',
     }
     if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
@@ -336,33 +373,53 @@ def main(argv=None):
     parser.add_argument('ass', help='Path to .ass file')
     parser.add_argument('--font-dir', action='append', default=[], help='Optional font directory for libass (repeatable)')
     parser.add_argument('--style-prefix', help='Style prefix to filter (default: Dial, use * for all)', default='Dial')
+    parser.add_argument('--fallback-font', default='Arial', help='Fallback font passed to libass (default: Arial)')
+    parser.add_argument('--include-pos', action='store_true', default=False, help='Also scan events containing \\pos(...)')
     parser.add_argument('--json', nargs='?', const='-', default=None,
                         help='Output results in JSON format (optionally provide file path)')
     agent_io.add_compact_arg(parser)
     agent_io.add_schema_arg(parser)
+    if hasattr(agent_io, 'add_filter_args'):
+        agent_io.add_filter_args(parser)
+    else:
+        parser.add_argument('--only-suspects', action='store_true', default=False)
+        parser.add_argument('--max-items', type=int, default=0)
     args = parser.parse_args(raw_argv)
     if getattr(args, 'schema', False):
         return agent_io.emit_schema(_schema_doc, compact=args.compact)
 
-    overflows, prx, pry = scan_overflows(args.ass, args.font_dir or None, args.style_prefix)
+    overflows, prx, pry = scan_overflows(
+        args.ass,
+        args.font_dir or None,
+        args.style_prefix,
+        fallback_font=args.fallback_font,
+        include_pos=args.include_pos,
+    )
+    suspects = _build_suspect_items(overflows)
+    max_items = int(getattr(args, 'max_items', 0) or 0)
+    shown_items = overflows[:max_items] if max_items > 0 else overflows
+    shown_suspects = suspects[:max_items] if max_items > 0 else suspects
 
-    if args.json is not None or args.compact:
+    if args.json is not None or args.compact or getattr(args, 'only_suspects', False):
         report = {
             'file': args.ass,
             'play_res_x': prx,
             'play_res_y': pry,
             'total_overflows': len(overflows),
-            'items': overflows,
+            'suspect_count': len(suspects),
+            'suspect_items': shown_suspects,
         }
+        if not getattr(args, 'only_suspects', False):
+            report['items'] = shown_items
         if args.json not in (None, '-'):
             out_path = Path(args.json).resolve()
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        agent_io.emit_json(report, compact=args.compact)
+        agent_io.emit_json(report, compact=args.compact, max_items=max_items or 12)
     else:
         print(f"=== ASS Layout Margin Scanner: {args.ass} ===")
         print(f"Canvas: {prx}x{pry} | Total overflow lines: {len(overflows)}\n")
-        for item in overflows:
+        for item in shown_items:
             print(f"Line {item['line_num']:5d} [{item['start']}] Actor: {item['actor']:12s} | Avail: {item['avail_w']:4d}px, Need: {item['measured_w']:4d}px (+{item['overflow_px']:3d}px) | CenterX: {item['center_x']}")
             print(f"   Text: {item['text']}")
             print()

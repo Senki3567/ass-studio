@@ -45,397 +45,59 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-try:
-    import agent_io
-except ImportError:
-    class _AgentIOFallback:
-        ENV_VAR = "ASS_STUDIO_COMPACT"
-
-        @staticmethod
-        def is_compact(flag: bool = False) -> bool:
-            if flag:
-                return True
-            return os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
-
-        @staticmethod
-        def add_compact_arg(p) -> None:
-            p.add_argument("--compact", action="store_true", help="Emit compact 1-line JSON summary")
-
-        @staticmethod
-        def add_schema_arg(p) -> None:
-            p.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
-
-        @classmethod
-        def emit_json(cls, data, *, compact=False, max_items=12, report_path=None, stream=None):
-            out = stream if stream is not None else sys.stdout
-            payload = data
-            if cls.is_compact(compact) and report_path is not None and isinstance(payload, dict):
-                payload = dict(payload)
-                payload["full_report"] = str(Path(report_path).resolve())
-            print(
-                json.dumps(
-                    payload,
-                    ensure_ascii=False,
-                    indent=None if cls.is_compact(compact) else 2,
-                    separators=(",", ":") if cls.is_compact(compact) else None,
-                ),
-                file=out,
-            )
-
-        @classmethod
-        def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-            cls.emit_json(schema_dict, compact=compact, stream=stream)
-            return 0
-
-        @staticmethod
-        def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
-            err: dict[str, Any] = {"code": str(code), "message": str(message)}
-            if field_path is not None:
-                err["field_path"] = field_path
-            if hint is not None:
-                err["hint"] = hint
-            if schema_cmd is not None:
-                err["schema_cmd"] = schema_cmd
-            print(
-                json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")),
-                file=stream or sys.stderr,
-            )
-            return int(exit_code)
-
-    agent_io = _AgentIOFallback
-
-
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
-CAMERA_DIST_DEFAULT = 312.5
-SURFACE_GROUP_KEY = "03_SURFACE"
-_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
-
-
-# ---------------------------------------------------------------------------
-# Lazy dependency helpers & basic utilities
-# ---------------------------------------------------------------------------
-
-def _numpy():
-    try:
-        import numpy as np
-    except ImportError as exc:
-        raise RuntimeError("surface_warp requires numpy in this Python interpreter") from exc
-    return np
-
-
-def _cv2():
-    try:
-        import cv2
-    except ImportError as exc:
-        raise RuntimeError("surface_warp requires opencv-python (cv2) for this operation") from exc
-    return cv2
-
-
-def _pil_image():
-    try:
-        from PIL import Image
-    except ImportError as exc:
-        raise RuntimeError("surface_warp requires Pillow (PIL) for this operation") from exc
-    return Image
-
-
-def _motion_studio():
-    import motion_studio
-    return motion_studio
-
-
-def _sanitize_slug(raw: str) -> str:
-    cleaned = _SLUG_RE.sub("_", str(raw or "").strip()).strip("_")
-    return cleaned or "surface"
-
-
-def _sanitize_actor_value(val: str) -> str:
-    cleaned = str(val or "").replace(",", "_").replace("\r", " ").replace("\n", " ").strip()
-    return cleaned or "SURF:surface"
-
-
-def _resolve_actor(actor: str | None, slug: str, role: str | None = None) -> str:
-    """Resolve canonical SURF:<slug>[.<role>] Actor label via ass_organize if available."""
-    if actor:
-        return _sanitize_actor_value(actor)
-    safe_slug = _sanitize_slug(slug)
-    try:
-        import ass_organize  # type: ignore[import-not-found]
-        return ass_organize.make_actor("SURF", safe_slug, role=role)
-    except (ImportError, AttributeError, ValueError):
-        return f"SURF:{safe_slug}.{role}" if role else f"SURF:{safe_slug}"
-
-
-def _format_ass_time(ms: float) -> str:
-    if ms < 0:
-        ms = 0.0
-    total_cs = int(math.floor(ms / 10.0 + 1e-9))
-    cs = total_cs % 100
-    total_s = total_cs // 100
-    s = total_s % 60
-    total_m = total_s // 60
-    m = total_m % 60
-    h = total_m // 60
-    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
-
-
-def _format_ass_bgr(rgb: Sequence[float]) -> str:
-    r, g, b = [max(0, min(255, int(round(float(v))))) for v in rgb]
-    return f"&H{b:02X}{g:02X}{r:02X}&"
-
-
-def _format_ass_alpha(alpha_byte: float) -> str:
-    a = max(0, min(255, int(round(float(alpha_byte)))))
-    return f"&H{a:02X}&"
-
-
-def _fmt_num(v: float, precision: int = 2) -> str:
-    if not math.isfinite(v):
-        return "0"
-    if precision <= 0:
-        iv = int(round(v))
-        return "0" if iv == 0 else str(iv)
-    r = round(float(v), precision)
-    if r == 0.0:
-        return "0"
-    s = f"{r:.{precision}f}".rstrip("0").rstrip(".")
-    return "0" if s in ("", "-", "-0") else s
-
-
-def _preflight_write(out_path: str | Path, inputs: Sequence[str | Path | None], force: bool = False) -> Path:
-    out = Path(out_path).resolve()
-    protected = {Path(p).resolve() for p in inputs if p is not None}
-    if out in protected:
-        raise ValueError(f"Output would overwrite input: {out}")
-    if out.exists() and not force:
-        raise ValueError(f"Output already exists: {out} (pass --force to overwrite)")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    return out
-
-
-def _wrap_ass_lines_with_fold(
-    lines: list[str],
-    *,
-    fold_title: str | None,
-    group_key: str = SURFACE_GROUP_KEY,
-    collapsed: bool = True,
-    style: str = "Default",
-    fold_id: int = 1,
-    open_extradata_id: int = 1,
-    close_extradata_id: int = 2,
-) -> tuple[list[str], list[str], str]:
-    """Wrap emitted ASS Dialogue lines in a fold group using ass_organize if present."""
-    if not fold_title or not lines:
-        return lines, [], "none"
-    safe_title = str(fold_title).replace("\r", " ").replace("\n", " ").strip()
-    try:
-        import ass_organize  # type: ignore[import-not-found]
-        wrapped, extra = ass_organize.wrap_lines_in_fold(
-            lines,
-            fold_name=safe_title,
-            group_key=group_key,
-            fold_id=fold_id,
-            open_extradata_id=open_extradata_id,
-            close_extradata_id=close_extradata_id,
-            collapsed=collapsed,
-            style=style,
-        )
-        return wrapped, extra, "ass_organize_aegisub"
-    except (ImportError, AttributeError, TypeError):
-        slug = _sanitize_slug(safe_title)
-        open_c = f"Comment: 0,0:00:00.00,0:00:00.00,{style},FOLD:{group_key}/{slug},0,0,0,,[FOLD START] {safe_title}"
-        close_c = f"Comment: 0,0:00:00.00,0:00:00.00,{style},FOLD:{group_key}/{slug},0,0,0,,[FOLD END] {safe_title}"
-        return [open_c, *lines, close_c], [], "comment_only_fallback"
-
-
-def _write_ass_output(
-    out_ass: Path,
-    lines: list[str],
-    *,
-    extradata_lines: list[str] | None = None,
-    template_ass: str | Path | None = None,
-    fold_title: str | None = None,
-    group_key: str = SURFACE_GROUP_KEY,
-    collapsed: bool = True,
-) -> dict[str, Any]:
-    """Write lines to a candidate .ass file safely.
-
-    If `template_ass` is provided, preserves original BOM, newline, `[Script Info]`
-    (including `LayoutResX/Y`, `ScaledBorderAndShadow`), `[V4+ Styles]`, `[Fonts]`,
-    and existing `[Aegisub Extradata]`, inserting the new lines non-destructively.
-    """
-    if template_ass:
-        tpl_p = Path(template_ass).resolve()
-        if not tpl_p.is_file():
-            raise ValueError(f"template_ass does not exist: {tpl_p}")
-        raw_bytes = tpl_p.read_bytes()
-        if fold_title:
-            try:
-                import ass_organize  # type: ignore[import-not-found]
-                import ass_tools
-                doc = ass_tools.Document(raw_bytes)
-                new_bytes = ass_organize.append_folded_block_to_doc(
-                    doc,
-                    lines,
-                    fold_name=fold_title,
-                    group_key=group_key,
-                    collapsed=collapsed,
-                )
-                out_ass.write_bytes(new_bytes)
-                return {"mode": "template_ass_organize_fold", "path": str(out_ass), "bytes": len(new_bytes)}
-            except (ImportError, AttributeError, TypeError):
-                pass
-        bom = b"\xef\xbb\xbf" if raw_bytes.startswith(b"\xef\xbb\xbf") else b""
-        text = raw_bytes[len(bom):].decode("utf-8", errors="surrogateescape")
-        nl = "\r\n" if "\r\n" in text else "\n"
-        wrapped, extra_lines, fold_mode = _wrap_ass_lines_with_fold(
-            lines, fold_title=fold_title, group_key=group_key, collapsed=collapsed
-        )
-        wrapped = [ln.rstrip("\r\n") for ln in wrapped]
-        extra_lines = [ln.rstrip("\r\n") for ln in extra_lines]
-        # Insert before next section after [Events] (e.g. [Aegisub Extradata] or [Fonts])
-        ev_idx = text.find("[Events]")
-        if ev_idx == -1:
-            new_text = text.rstrip("\r\n") + nl + nl + "[Events]" + nl + (
-                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text" + nl
-            ) + nl.join(wrapped) + nl
-        else:
-            after_ev = text.find("\n[", ev_idx + 8)
-            block = nl.join(wrapped) + nl
-            if after_ev == -1:
-                sep = "" if text.endswith(("\n", "\r\n")) else nl
-                new_text = text + sep + block
-            else:
-                insert_pos = after_ev + 1
-                prefix = text[:insert_pos]
-                if not prefix.endswith(("\n\n", "\r\n\r\n")):
-                    block = block + nl
-                new_text = prefix + block + text[insert_pos:]
-        if extra_lines:
-            ed_hdr = "[Aegisub Extradata]"
-            ed_idx = new_text.find(ed_hdr)
-            ed_block = nl.join(extra_lines) + nl
-            if ed_idx != -1:
-                after_ed = new_text.find("\n[", ed_idx + len(ed_hdr))
-                if after_ed == -1:
-                    sep = "" if new_text.endswith(("\n", "\r\n")) else nl
-                    new_text = new_text + sep + ed_block
-                else:
-                    ed_insert = after_ed + 1
-                    ed_prefix = new_text[:ed_insert]
-                    if not ed_prefix.endswith(("\n\n", "\r\n\r\n")):
-                        ed_block = ed_block + nl
-                    new_text = ed_prefix + ed_block + new_text[ed_insert:]
-            else:
-                new_text = new_text.rstrip("\r\n") + nl + nl + ed_hdr + nl + ed_block
-        out_bytes = bom + new_text.encode("utf-8", errors="surrogateescape")
-        out_ass.write_bytes(out_bytes)
-        return {"mode": f"template_append:{fold_mode}", "path": str(out_ass), "bytes": len(out_bytes)}
-
-    wrapped, extra_lines, fold_mode = _wrap_ass_lines_with_fold(
-        lines, fold_title=fold_title, group_key=group_key, collapsed=collapsed
-    )
-    parts = [ln.rstrip("\r\n") for ln in wrapped]
-    extra_clean = [ln.rstrip("\r\n") for ln in (list(extradata_lines or []) + list(extra_lines))]
-    content = "\n".join(parts) + ("\n" if parts else "")
-    if extra_clean:
-        content += "\n[Aegisub Extradata]\n" + "\n".join(extra_clean) + "\n"
-    out_ass.write_text(content, encoding="utf-8")
-    return {"mode": f"lines_only:{fold_mode}", "path": str(out_ass), "line_count": len(parts)}
-
-
-def _parse_roi(val: str | Sequence[float]) -> tuple[float, float, float, float]:
-    if isinstance(val, str):
-        parts = [float(x.strip()) for x in val.split(",")]
-    else:
-        parts = [float(x) for x in val]
-    if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
-        raise ValueError(f"Invalid ROI {val!r}; expected x,y,w,h with positive w,h")
-    if not all(math.isfinite(p) for p in parts):
-        raise ValueError(f"ROI values must be finite: {val!r}")
-    return parts[0], parts[1], parts[2], parts[3]
-
-
-def _parse_grid(val: str | Sequence[int]) -> tuple[int, int]:
-    if isinstance(val, str):
-        parts = [int(x.strip()) for x in val.lower().split("x")]
-    else:
-        parts = [int(x) for x in val]
-    if len(parts) != 2 or parts[0] < 2 or parts[1] < 2:
-        raise ValueError(f"Invalid grid {val!r}; expected NxM with N,M >= 2 (e.g. 6x6)")
-    return parts[0], parts[1]
-
-
-def _load_frame_records(frames_dir: str | Path, fps: float = 24000.0 / 1001.0) -> list[dict[str, Any]]:
-    p = Path(frames_dir).resolve()
-    if p.is_file() and p.suffix.lower() == ".json":
-        data = json.loads(p.read_text(encoding="utf-8"))
-        out = []
-        for idx, rec in enumerate(data.get("frames", [])):
-            fp = Path(rec["file"])
-            if not fp.is_absolute():
-                fp = (p.parent / fp).resolve()
-            pts_exact: float | None = None
-            for _k in ("pts_time_text", "pts_time_s"):
-                if rec.get(_k) is not None:
-                    try:
-                        pts_exact = float(rec[_k]) * 1000.0
-                        break
-                    except (TypeError, ValueError):
-                        pass
-            pts_val = rec.get("pts_ms_rounded")
-            if pts_val is None and pts_exact is not None:
-                pts_val = round(pts_exact)
-            if pts_val is None and rec.get("pts_ms") is not None:
-                pts_exact = float(rec["pts_ms"])
-                pts_val = round(pts_exact)
-            fidx = int(rec.get("frame_index_0based", idx))
-            if pts_val is None:
-                pts_exact = fidx * 1000.0 / fps
-                pts_val = round(pts_exact)
-            if pts_exact is None:
-                pts_exact = float(pts_val)
-            out.append({
-                "frame_index": fidx,
-                "frame_index_0based": fidx,
-                "time_ms": int(pts_val),
-                "pts_ms": round(float(pts_exact), 3),
-                "file": str(fp),
-            })
-        if not out:
-            raise ValueError(f"Frame manifest is empty: {p}")
-        out.sort(key=lambda r: r["frame_index"])
-        return out
-    if not p.is_dir():
-        raise ValueError(f"frames_dir does not exist: {p}")
-    manifest = p / "frames.json"
-    if manifest.is_file():
-        return _load_frame_records(manifest, fps=fps)
-    files = [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
-    if not files:
-        raise ValueError(f"No frame images found in {p}")
-    ordered_files, indices, _rebased = agent_io.normalize_frame_indices_0based(files) if hasattr(agent_io, "normalize_frame_indices_0based") else (sorted(files), list(range(len(files))), False)
-    return [
-        {
-            "frame_index": int(fidx),
-            "frame_index_0based": int(fidx),
-            "time_ms": int(round(fidx * 1000.0 / fps)),
-            "pts_ms": round(float(fidx * 1000.0 / fps), 3),
-            "file": str(f.resolve()),
-        }
-        for fidx, f in zip(indices, ordered_files)
-    ]
-
-
-def _seed_grid_points(roi: tuple[float, float, float, float], nx: int, ny: int) -> list[list[float]]:
-    x, y, w, h = roi
-    pts: list[list[float]] = []
-    for iy in range(ny):
-        py = y + (iy + 0.5) * h / ny
-        for ix in range(nx):
-            px = x + (ix + 0.5) * w / nx
-            pts.append([round(px, 3), round(py, 3)])
-    return pts
+from surface_warp_core import (  # noqa: E402
+    CAMERA_DIST_DEFAULT,
+    IMAGE_EXTS,
+    RIBBON_PRESETS,
+    SURFACE_GROUP_KEY,
+    _SLUG_RE,
+    _build_ribbon_table,
+    _build_spline_table,
+    _catmull_rom_1d,
+    _catmull_rom_blend,
+    _compute_centerline_endpoint_bend_deg,
+    _cv2,
+    _detect_cadence_unique_indices,
+    _eval_bernstein_bezier,
+    _eval_dense_mesh,
+    _eval_natural_cubic_spline,
+    _extract_bright_cloth_mask,
+    _fit_control_points_from_centerline,
+    _fmt_num,
+    _format_ass_alpha,
+    _format_ass_bgr,
+    _format_ass_time,
+    _interp_spline_frame,
+    _load_frame_records,
+    _midpoint_boundary_ms,
+    _motion_studio,
+    _numpy,
+    _parse_grid,
+    _parse_roi,
+    _pil_image,
+    _points_bbox_roi,
+    _preflight_write,
+    _regularize_ribbon_heights,
+    _resample_control_points_k,
+    _resolve_actor,
+    _resolve_frame_schedule,
+    _sample_polyline_catmull,
+    _sanitize_actor_value,
+    _sanitize_slug,
+    _seed_grid_points,
+    _smooth_1d_gaussian,
+    _wrap_ass_lines_with_fold,
+    _write_ass_output,
+    agent_io,
+    resolve_ribbon_preset,
+    select_spline_keyframes,
+)
+from surface_warp_shading import (  # noqa: E402
+    _generate_cel_shadow_frame,
+    _resolve_cel_shadow_params,
+    generate_fold_shading,
+    generate_fold_shading_fbf,
+)
 
 
 def _compute_drawing_bbox(drawing_str: str, p_scale: int = 1) -> tuple[float, float, float, float] | None:
@@ -730,256 +392,7 @@ def _eval_bicubic_4x4(u01: float, v01: float, grid_4x4) -> tuple[float, float]:
     return float(pt[0]), float(pt[1])
 
 
-def _catmull_rom_blend(p0, p1, p2, p3, f: float):
-    f2 = f * f
-    f3 = f2 * f
-    return 0.5 * (
-        (2.0 * p1)
-        + (-p0 + p2) * f
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3
-    )
-
-
-def _catmull_rom_1d(arr, t01: float):
-    """Evaluate uniform Catmull-Rom spline with linear ghost endpoints for `arr` shape (N, ...)."""
-    np = _numpy()
-    n = int(arr.shape[0])
-    if n == 1:
-        return arr[0].copy()
-    t = max(0.0, min(1.0, float(t01)))
-    if n == 2:
-        return (1.0 - t) * arr[0] + t * arr[1]
-    s = t * (n - 1)
-    i = min(int(math.floor(s)), n - 2)
-    f = s - i
-    p1 = arr[i]
-    p2 = arr[i + 1]
-    p0 = (2.0 * arr[0] - arr[1]) if i == 0 else arr[i - 1]
-    p3 = (2.0 * arr[-1] - arr[-2]) if i + 2 >= n else arr[i + 2]
-    return _catmull_rom_blend(p0, p1, p2, p3, f)
-
-
-def _eval_dense_mesh(u01: float, v01: float, grid_mesh, interp: str = "catmull_rom") -> tuple[float, float]:
-    """Evaluate arbitrary (Nv, Nu, 2) row-major `[row=v][col=u]` mesh at (u01, v01).
-
-    Supports smooth C1 `catmull_rom` (O(1) local 4x4 window, exact node interpolation)
-    and piecewise `bilinear` interpolation.
-    """
-    np = _numpy()
-    nv, nu = int(grid_mesh.shape[0]), int(grid_mesh.shape[1])
-    u = max(0.0, min(1.0, float(u01)))
-    v = max(0.0, min(1.0, float(v01)))
-    mode = str(interp or "catmull_rom").lower()
-
-    if mode == "bilinear" or (nv == 2 and nu == 2):
-        su = u * (nu - 1)
-        sv = v * (nv - 1)
-        iu = min(int(math.floor(su)), nu - 2)
-        iv = min(int(math.floor(sv)), nv - 2)
-        fu = su - iu
-        fv = sv - iv
-        top = (1.0 - fu) * grid_mesh[iv, iu] + fu * grid_mesh[iv, iu + 1]
-        bot = (1.0 - fu) * grid_mesh[iv + 1, iu] + fu * grid_mesh[iv + 1, iu + 1]
-        pt = (1.0 - fv) * top + fv * bot
-        return float(pt[0]), float(pt[1])
-
-    if mode != "catmull_rom":
-        raise ValueError(f"Unsupported dense_mesh interp {interp!r} (choose catmull_rom or bilinear)")
-
-    # O(1) separable Catmull-Rom: evaluate along u on the up to 4 active rows, then along v.
-    sv = v * (nv - 1)
-    iv = min(int(math.floor(sv)), nv - 2)
-    fv = sv - iv
-
-    def _row_u(row_arr):
-        return _catmull_rom_1d(row_arr, u)
-
-    r1 = _row_u(grid_mesh[iv])
-    r2 = _row_u(grid_mesh[iv + 1])
-    if nv == 2:
-        pt = (1.0 - fv) * r1 + fv * r2
-        return float(pt[0]), float(pt[1])
-    r0 = (2.0 * r1 - r2) if iv == 0 else _row_u(grid_mesh[iv - 1])
-    r3 = (2.0 * r2 - r1) if iv + 2 >= nv else _row_u(grid_mesh[iv + 2])
-    pt = _catmull_rom_blend(r0, r1, r2, r3, fv)
-    return float(pt[0]), float(pt[1])
-
-
-def _smooth_1d_gaussian(arr, sigma: float):
-    """Pure-NumPy edge-padded 1D Gaussian filter along axis 0."""
-    np = _numpy()
-    a = np.asarray(arr, dtype=float)
-    sig = float(sigma)
-    if sig <= 1e-4 or a.shape[0] < 3:
-        return a.copy()
-    radius = max(1, int(math.ceil(sig * 3.0)))
-    xs = np.arange(-radius, radius + 1, dtype=float)
-    kernel = np.exp(-0.5 * (xs / sig) ** 2)
-    kernel /= np.sum(kernel)
-    if a.ndim == 1:
-        padded = np.pad(a, radius, mode="edge")
-        return np.convolve(padded, kernel, mode="valid")
-    out = np.empty_like(a)
-    for col in range(a.shape[1]):
-        padded = np.pad(a[:, col], radius, mode="edge")
-        out[:, col] = np.convolve(padded, kernel, mode="valid")
-    return out
-
-
-def _regularize_ribbon_heights(
-    h_raw,
-    *,
-    mode: str = "regularized",
-    smooth_frac: float = 0.22,
-    max_height_ratio: float = 1.20,
-    target_height: float | None = None,
-):
-    """Regularize local ribbon heights so cloth folds/sleeves never balloon letters."""
-    np = _numpy()
-    h = np.maximum(1.0, np.asarray(h_raw, dtype=float))
-    h_mode = str(mode or "regularized").lower()
-    if h_mode == "raw":
-        return h
-    h_med = float(target_height) if (target_height is not None and float(target_height) > 0.0) else float(np.median(h))
-    h_med = max(1.0, h_med)
-    if h_mode == "constant":
-        return np.full_like(h, h_med)
-    if h_mode != "regularized":
-        raise ValueError(f"Unsupported height_mode {mode!r} (choose regularized, constant, raw)")
-    # Clip extreme spikes before smoothing so hand/sleeve outliers don't skew the mean.
-    h_clip = np.clip(h, h_med / 2.2, h_med * 2.2)
-    sigma_idx = max(0.0, float(smooth_frac)) * max(1, h.shape[0] - 1)
-    h_sm = _smooth_1d_gaussian(h_clip, sigma_idx)
-    ratio = max(1.0, float(max_height_ratio))
-    half_log = math.sqrt(ratio)
-    return np.clip(h_sm, max(1.0, h_med / half_log), h_med * half_log)
-
-
-def _sample_polyline_catmull(pts, n_samples: int):
-    np = _numpy()
-    p = np.asarray(pts, dtype=float)
-    if p.shape[0] < 2:
-        raise ValueError("Ribbon polyline requires at least 2 points")
-    ts = np.linspace(0.0, 1.0, max(2, int(n_samples)))
-    return np.asarray([_catmull_rom_1d(p, float(t)) for t in ts], dtype=float)
-
-
-def _build_ribbon_table(
-    frame_ribbon: dict[str, Any],
-    *,
-    height_mode: str = "regularized",
-    height_smooth: float = 0.22,
-    max_height_ratio: float = 1.20,
-    target_height: float | None = None,
-    normal_mode: str = "perpendicular",
-    dense_samples: int = 256,
-) -> dict[str, Any]:
-    """Build exact arc-length parameterized ribbon lookup table from `top`+`bottom` or `centerline`+`height`."""
-    np = _numpy()
-    chord_raw = None
-    explicit_normals = None
-
-    if frame_ribbon.get("top") is not None and frame_ribbon.get("bottom") is not None:
-        top = np.asarray(frame_ribbon["top"], dtype=float)
-        bot = np.asarray(frame_ribbon["bottom"], dtype=float)
-        if top.ndim != 2 or top.shape[1] != 2 or bot.shape != top.shape or top.shape[0] < 2:
-            raise ValueError(f"Ribbon top/bottom must have matching shape (N>=2, 2); got {top.shape} and {bot.shape}")
-        center_raw = 0.5 * (top + bot)
-        chord_raw = bot - top
-        h_raw = np.linalg.norm(chord_raw, axis=1)
-    elif frame_ribbon.get("centerline") is not None:
-        center_raw = np.asarray(frame_ribbon["centerline"], dtype=float)
-        if center_raw.ndim != 2 or center_raw.shape[1] != 2 or center_raw.shape[0] < 2:
-            raise ValueError(f"Ribbon centerline must have shape (N>=2, 2); got {center_raw.shape}")
-        h_val = frame_ribbon.get("height", 80.0)
-        if np.ndim(h_val) == 0:
-            h_raw = np.full((center_raw.shape[0],), max(1.0, float(h_val)), dtype=float)
-        else:
-            h_raw = np.asarray(h_val, dtype=float)
-            if h_raw.shape != (center_raw.shape[0],):
-                raise ValueError(f"Ribbon height length {h_raw.shape} must match centerline length {center_raw.shape[0]}")
-        if frame_ribbon.get("normals") is not None:
-            explicit_normals = np.asarray(frame_ribbon["normals"], dtype=float)
-            if explicit_normals.shape != center_raw.shape:
-                raise ValueError(f"Ribbon normals shape {explicit_normals.shape} must match centerline {center_raw.shape}")
-    else:
-        raise ValueError("Ribbon frame requires ('top' and 'bottom') or 'centerline' (+ optional 'height'/'normals')")
-
-    n_dense = max(int(dense_samples), int(center_raw.shape[0]) * 12)
-    c_dense = _sample_polyline_catmull(center_raw, n_dense)
-    t_param = np.linspace(0.0, 1.0, center_raw.shape[0])
-    t_dense = np.linspace(0.0, 1.0, n_dense)
-    h_dense_raw = np.interp(t_dense, t_param, h_raw)
-
-    # Exact cumulative arc-length along the smooth centerline
-    diffs = np.diff(c_dense, axis=0)
-    seg_lens = np.linalg.norm(diffs, axis=1)
-    s_grid = np.concatenate([[0.0], np.cumsum(seg_lens)])
-    total_len = float(s_grid[-1])
-    if total_len < 1e-4:
-        raise ValueError("Ribbon centerline has zero arc length")
-
-    # Unit tangents via central differences
-    tang = np.zeros_like(c_dense)
-    tang[0] = c_dense[1] - c_dense[0]
-    tang[-1] = c_dense[-1] - c_dense[-2]
-    if n_dense > 2:
-        tang[1:-1] = c_dense[2:] - c_dense[:-2]
-    t_norms = np.linalg.norm(tang, axis=1, keepdims=True)
-    tang = tang / np.maximum(1e-9, t_norms)
-
-    # Smooth unit normals (screen y-down: (-ty, tx) points "down" for left->right tangent)
-    n_mode = str(normal_mode or "perpendicular").lower()
-    if explicit_normals is not None:
-        nx = np.interp(t_dense, t_param, explicit_normals[:, 0])
-        ny = np.interp(t_dense, t_param, explicit_normals[:, 1])
-        normals = np.stack([nx, ny], axis=1)
-        normals = normals / np.maximum(1e-9, np.linalg.norm(normals, axis=1, keepdims=True))
-    elif n_mode == "vertical_chord" and chord_raw is not None:
-        cx = np.interp(t_dense, t_param, chord_raw[:, 0])
-        cy = np.interp(t_dense, t_param, chord_raw[:, 1])
-        chord_d = _smooth_1d_gaussian(np.stack([cx, cy], axis=1), max(1.0, n_dense * 0.02))
-        normals = chord_d / np.maximum(1e-9, np.linalg.norm(chord_d, axis=1, keepdims=True))
-    else:
-        if n_mode not in ("perpendicular", "vertical_chord"):
-            raise ValueError(f"Unsupported normal_mode {normal_mode!r} (choose perpendicular or vertical_chord)")
-        normals = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
-        # Lightly smooth tangents/normals so sharp S-waves stay visually organic
-        normals = _smooth_1d_gaussian(normals, max(0.0, n_dense * 0.015))
-        normals = normals / np.maximum(1e-9, np.linalg.norm(normals, axis=1, keepdims=True))
-        if chord_raw is not None:
-            chord_mid = np.stack([
-                np.interp(t_dense, t_param, chord_raw[:, 0]),
-                np.interp(t_dense, t_param, chord_raw[:, 1]),
-            ], axis=1)
-            dot_med = float(np.median(np.sum(normals * chord_mid, axis=1)))
-            if dot_med < 0.0:
-                normals = -normals
-        elif float(np.median(normals[:, 1])) < 0.0:
-            normals = -normals
-
-    # Regularize heights parameterized by uniform arc-length so smoothing is metric-consistent
-    s_uniform = np.linspace(0.0, total_len, n_dense)
-    h_u = np.interp(s_uniform, s_grid, h_dense_raw)
-    h_u_reg = _regularize_ribbon_heights(
-        h_u,
-        mode=height_mode,
-        smooth_frac=height_smooth,
-        max_height_ratio=max_height_ratio,
-        target_height=target_height,
-    )
-    h_reg = np.interp(s_grid, s_uniform, h_u_reg)
-    return {
-        "s_grid": s_grid,
-        "length": total_len,
-        "center": c_dense,
-        "tangent": tang,
-        "normal": normals,
-        "height": h_reg,
-        "height_median": float(np.median(h_reg)),
-        "height_raw_median": float(np.median(h_raw)),
-    }
+# Catmull-Rom, dense mesh, and ribbon lookup table helpers imported from `surface_warp_core`.
 
 
 def _eval_ribbon_point(table: dict[str, Any], s_pt: float, v_off: float, h_scale: float = 1.0) -> tuple[float, float]:
@@ -1039,463 +452,7 @@ def _interp_ribbon_frame(kf_a: dict[str, Any], kf_b: dict[str, Any], u: float) -
     return kf_a if u < 0.5 else kf_b
 
 
-def _eval_natural_cubic_spline(pts, n_samples: int = 256):
-    """Evaluate a C2 natural cubic spline (S''=0 at endpoints) with centripetal parameterization."""
-    np = _numpy()
-    p = np.asarray(pts, dtype=float)
-    if p.ndim != 2 or p.shape[1] != 2 or p.shape[0] < 2:
-        raise ValueError(f"control_points must have shape (K>=2, 2); got {p.shape}")
-    k = int(p.shape[0])
-    n = max(2, int(n_samples))
-    if k == 2:
-        ts = np.linspace(0.0, 1.0, n)[:, None]
-        return p[0][None, :] + ts * (p[1] - p[0])[None, :]
-
-    diffs = np.diff(p, axis=0)
-    seg_d = np.linalg.norm(diffs, axis=1)
-    dt = np.maximum(1e-6, np.sqrt(np.maximum(seg_d, 1e-12)))
-    knots = np.concatenate([[0.0], np.cumsum(dt)])
-    knots = knots / max(1e-9, float(knots[-1]))
-    h = np.diff(knots)
-
-    m_int = k - 2
-    A = np.zeros((m_int, m_int), dtype=float)
-    B = np.zeros((m_int, 2), dtype=float)
-    for i in range(m_int):
-        h0 = float(h[i])
-        h1 = float(h[i + 1])
-        A[i, i] = 2.0 * (h0 + h1)
-        if i > 0:
-            A[i, i - 1] = h0
-        if i + 1 < m_int:
-            A[i, i + 1] = h1
-        B[i] = 6.0 * ((p[i + 2] - p[i + 1]) / max(1e-9, h1) - (p[i + 1] - p[i]) / max(1e-9, h0))
-
-    M = np.zeros((k, 2), dtype=float)
-    M[1:-1] = np.linalg.solve(A, B)
-
-    ts = np.linspace(0.0, 1.0, n)
-    out = np.zeros((n, 2), dtype=float)
-    for idx_t, tau in enumerate(ts):
-        if tau <= 0.0:
-            out[idx_t] = p[0]
-            continue
-        if tau >= 1.0:
-            out[idx_t] = p[-1]
-            continue
-        j = int(np.searchsorted(knots, tau, side="right")) - 1
-        j = max(0, min(k - 2, j))
-        hj = max(1e-9, float(h[j]))
-        a = (knots[j + 1] - tau) / hj
-        b = (tau - knots[j]) / hj
-        out[idx_t] = (
-            a * p[j]
-            + b * p[j + 1]
-            + ((a ** 3 - a) * M[j] + (b ** 3 - b) * M[j + 1]) * (hj ** 2) / 6.0
-        )
-    return out
-
-
-def _eval_bernstein_bezier(pts, n_samples: int = 256):
-    """Evaluate a Bernstein Bezier curve of degree K-1 for K>=2 control points."""
-    np = _numpy()
-    p = np.asarray(pts, dtype=float)
-    if p.ndim != 2 or p.shape[1] != 2 or p.shape[0] < 2:
-        raise ValueError(f"control_points must have shape (K>=2, 2); got {p.shape}")
-    k = int(p.shape[0])
-    n = max(2, int(n_samples))
-    ts = np.linspace(0.0, 1.0, n)
-    deg = k - 1
-    out = np.zeros((n, 2), dtype=float)
-    for i in range(k):
-        coeff = float(math.comb(deg, i))
-        basis = coeff * (ts ** i) * ((1.0 - ts) ** (deg - i))
-        out += basis[:, None] * p[i][None, :]
-    return out
-
-
-def _compute_centerline_endpoint_bend_deg(centerline) -> float:
-    """Pure geometric metric: max turning angle (deg) at left/right endpoints.
-
-    Works on both sparse control polygons (3-6 points) and dense centerlines (>= 7 points).
-    """
-    np = _numpy()
-    c = np.asarray(centerline, dtype=float)
-    if c.ndim != 2 or c.shape[1] != 2 or c.shape[0] < 3:
-        return 0.0
-    diffs = np.diff(c, axis=0)
-    seg = np.linalg.norm(diffs, axis=1)
-    s = np.concatenate([[0.0], np.cumsum(seg)])
-    total = float(s[-1])
-    if total < 1e-4:
-        return 0.0
-
-    def _pt_at(frac: float):
-        sf = max(0.0, min(1.0, float(frac))) * total
-        return np.array([
-            float(np.interp(sf, s, c[:, 0])),
-            float(np.interp(sf, s, c[:, 1])),
-        ], dtype=float)
-
-    def _angle_deg(v1, v2) -> float:
-        n1 = float(np.linalg.norm(v1))
-        n2 = float(np.linalg.norm(v2))
-        if n1 < 1e-6 or n2 < 1e-6:
-            return 0.0
-        cos_v = max(-1.0, min(1.0, float(np.dot(v1, v2) / (n1 * n2))))
-        return float(math.degrees(math.acos(cos_v)))
-
-    # For sparse control-point polygons (3-6 points), compare outer segments directly against adjacent interior segments
-    if c.shape[0] <= 6:
-        angles = [_angle_deg(diffs[0], diffs[1]), _angle_deg(diffs[-2], diffs[-1])]
-        return round(max(angles), 2)
-
-    # For dense centerlines, compare outer 12% and outer 20% endpoint chords against adjacent interior chords
-    left_outer_12 = _pt_at(0.12) - _pt_at(0.0)
-    left_inner_12 = _pt_at(0.35) - _pt_at(0.12)
-    right_inner_12 = _pt_at(0.88) - _pt_at(0.65)
-    right_outer_12 = _pt_at(1.0) - _pt_at(0.88)
-    return round(max(
-        _angle_deg(left_outer_12, left_inner_12),
-        _angle_deg(right_inner_12, right_outer_12),
-    ), 2)
-
-
-def _fit_control_points_from_centerline(centerline, n_points: int = 5) -> list[list[float]]:
-    """Extract K (3..9) smooth, low-DOF spline control points from a dense centerline.
-
-    Applies general geometric endpoint-hook damping when outer tips bend sharply (>30 deg)
-    relative to the adjacent interior tangent, so proposed spline points start clean for agent editing.
-    """
-    np = _numpy()
-    c = np.asarray(centerline, dtype=float)
-    if c.ndim != 2 or c.shape[1] != 2 or c.shape[0] < 2:
-        raise ValueError("centerline requires shape (N>=2, 2)")
-    k = max(2, min(9, int(n_points)))
-    if c.shape[0] == 2:
-        ts = np.linspace(0.0, 1.0, k)[:, None]
-        pts = c[0][None, :] + ts * (c[1] - c[0])[None, :]
-        return [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
-
-    # Resample to uniform arc length first
-    diffs = np.diff(c, axis=0)
-    seg = np.linalg.norm(diffs, axis=1)
-    s = np.concatenate([[0.0], np.cumsum(seg)])
-    total = float(s[-1])
-    if total < 1e-4:
-        return [[round(float(c[0, 0]), 2), round(float(c[0, 1]), 2)] for _ in range(k)]
-
-    n_u = max(48, c.shape[0] * 2)
-    su = np.linspace(0.0, total, n_u)
-    cu = np.stack([np.interp(su, s, c[:, 0]), np.interp(su, s, c[:, 1])], axis=1)
-
-    # Gentle geometric smoothing to suppress single-column medial jitter
-    cu_sm = _smooth_1d_gaussian(cu, max(1.0, n_u * 0.03))
-
-    # Dampen sharp endpoint hooks (>30 deg) by blending tip toward interior tangent continuation
-    i_l1 = max(1, int(round(0.12 * (n_u - 1))))
-    i_l2 = max(i_l1 + 1, int(round(0.32 * (n_u - 1))))
-    v_lo = cu_sm[i_l1] - cu_sm[0]
-    v_li = cu_sm[i_l2] - cu_sm[i_l1]
-    n_lo, n_li = float(np.linalg.norm(v_lo)), float(np.linalg.norm(v_li))
-    if n_lo > 1e-5 and n_li > 1e-5:
-        ang_l = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(v_lo, v_li) / (n_lo * n_li))))))
-        if ang_l > 30.0:
-            cu_sm[0] = cu_sm[i_l1] - (v_li / n_li) * n_lo
-
-    i_r1 = min(n_u - 2, int(round(0.88 * (n_u - 1))))
-    i_r2 = min(i_r1 - 1, int(round(0.68 * (n_u - 1))))
-    v_ro = cu_sm[-1] - cu_sm[i_r1]
-    v_ri = cu_sm[i_r1] - cu_sm[i_r2]
-    n_ro, n_ri = float(np.linalg.norm(v_ro)), float(np.linalg.norm(v_ri))
-    if n_ro > 1e-5 and n_ri > 1e-5:
-        ang_r = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(v_ro, v_ri) / (n_ro * n_ri))))))
-        if ang_r > 30.0:
-            cu_sm[-1] = cu_sm[i_r1] + (v_ri / n_ri) * n_ro
-
-    # Sample K evenly spaced control points along smoothed arc length
-    d2 = np.linalg.norm(np.diff(cu_sm, axis=0), axis=1)
-    s2 = np.concatenate([[0.0], np.cumsum(d2)])
-    t2 = float(s2[-1])
-    if t2 < 1e-4:
-        return [[round(float(cu_sm[0, 0]), 2), round(float(cu_sm[0, 1]), 2)] for _ in range(k)]
-    sk = np.linspace(0.0, t2, k)
-    xk = np.interp(sk, s2, cu_sm[:, 0])
-    yk = np.interp(sk, s2, cu_sm[:, 1])
-    return [[round(float(x), 2), round(float(y), 2)] for x, y in zip(xk, yk)]
-
-
-def _build_spline_table(
-    frame_spline: dict[str, Any],
-    *,
-    default_height: float = 80.0,
-    spline_basis: str = "natural_cubic",
-    flip_normal: bool = False,
-    dense_samples: int = 256,
-) -> dict[str, Any]:
-    """Build exact arc-length lookup table from 3..5 (or K>=2) spline control points + uniform/per-point height."""
-    np = _numpy()
-    raw_pts = frame_spline.get("control_points")
-    if raw_pts is None:
-        raw_pts = frame_spline.get("centerline")
-    if raw_pts is None:
-        raise ValueError("spline_fbf frame requires 'control_points' (list of [x, y] pairs, K>=2)")
-    pts = np.asarray(raw_pts, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 2:
-        raise ValueError(f"spline_fbf control_points must have shape (K>=2, 2); got {pts.shape}")
-
-    basis = str(spline_basis or "natural_cubic").lower()
-    n_dense = max(int(dense_samples), int(pts.shape[0]) * 32)
-    if basis == "natural_cubic":
-        c_dense = _eval_natural_cubic_spline(pts, n_samples=n_dense)
-    elif basis == "bezier":
-        c_dense = _eval_bernstein_bezier(pts, n_samples=n_dense)
-    else:
-        raise ValueError(f"Unsupported spline_basis {spline_basis!r} (choose natural_cubic or bezier)")
-
-    h_val = frame_spline.get("height_px", frame_spline.get("height", default_height))
-    if h_val is None:
-        h_val = default_height
-    if np.ndim(h_val) == 0:
-        h_scalar = max(1.0, float(h_val))
-        h_dense = np.full((n_dense,), h_scalar, dtype=float)
-    else:
-        h_arr = np.maximum(1.0, np.asarray(h_val, dtype=float))
-        if h_arr.shape[0] == 1:
-            h_dense = np.full((n_dense,), float(h_arr[0]), dtype=float)
-        else:
-            t_h = np.linspace(0.0, 1.0, h_arr.shape[0])
-            t_d = np.linspace(0.0, 1.0, n_dense)
-            h_dense = np.interp(t_d, t_h, h_arr)
-
-    diffs = np.diff(c_dense, axis=0)
-    seg_lens = np.linalg.norm(diffs, axis=1)
-    s_grid = np.concatenate([[0.0], np.cumsum(seg_lens)])
-    total_len = float(s_grid[-1])
-    if total_len < 1e-4:
-        raise ValueError("spline_fbf control_points have zero arc length")
-
-    tang = np.zeros_like(c_dense)
-    tang[0] = c_dense[1] - c_dense[0]
-    tang[-1] = c_dense[-1] - c_dense[-2]
-    if n_dense > 2:
-        tang[1:-1] = c_dense[2:] - c_dense[:-2]
-    tang = tang / np.maximum(1e-9, np.linalg.norm(tang, axis=1, keepdims=True))
-
-    normals = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
-    if float(np.median(normals[:, 1])) < 0.0:
-        normals = -normals
-    if flip_normal:
-        normals = -normals
-
-    return {
-        "s_grid": s_grid,
-        "length": total_len,
-        "center": c_dense,
-        "tangent": tang,
-        "normal": normals,
-        "height": h_dense,
-        "height_median": float(np.median(h_dense)),
-        "height_raw_median": float(np.median(h_dense)),
-        "endpoint_bend_deg": _compute_centerline_endpoint_bend_deg(c_dense),
-    }
-
-
-def _interp_spline_frame(kf_a: dict[str, Any], kf_b: dict[str, Any], u: float, *, default_height: float = 80.0, spline_basis: str = "natural_cubic") -> dict[str, Any]:
-    """Interpolate two spline_fbf keyframes (resampling cleanly if control point counts differ)."""
-    np = _numpy()
-    if u <= 0.0:
-        return kf_a
-    if u >= 1.0:
-        return kf_b
-    pa = np.asarray(kf_a.get("control_points", kf_a.get("centerline")), dtype=float)
-    pb = np.asarray(kf_b.get("control_points", kf_b.get("centerline")), dtype=float)
-    if pa.shape != pb.shape:
-        k_tgt = max(int(pa.shape[0]), int(pb.shape[0]))
-        ta = _build_spline_table(kf_a, default_height=default_height, spline_basis=spline_basis, dense_samples=64)
-        tb = _build_spline_table(kf_b, default_height=default_height, spline_basis=spline_basis, dense_samples=64)
-        sa = np.linspace(0.0, ta["length"], k_tgt)
-        sb = np.linspace(0.0, tb["length"], k_tgt)
-        pa = np.stack([np.interp(sa, ta["s_grid"], ta["center"][:, 0]), np.interp(sa, ta["s_grid"], ta["center"][:, 1])], axis=1)
-        pb = np.stack([np.interp(sb, tb["s_grid"], tb["center"][:, 0]), np.interp(sb, tb["s_grid"], tb["center"][:, 1])], axis=1)
-    ha = kf_a.get("height_px", kf_a.get("height", default_height))
-    hb = kf_b.get("height_px", kf_b.get("height", default_height))
-    ha_f = float(np.median(ha)) if np.ndim(ha) > 0 else float(ha if ha is not None else default_height)
-    hb_f = float(np.median(hb)) if np.ndim(hb) > 0 else float(hb if hb is not None else default_height)
-    return {
-        "control_points": (pa + u * (pb - pa)).tolist(),
-        "height_px": ha_f + u * (hb_f - ha_f),
-    }
-
-
-def _resample_control_points_k(pts_raw, k: int) -> list[list[float]]:
-    """Resample a polyline or control-point list to exactly k evenly spaced [x, y] points."""
-    np = _numpy()
-    pts = np.asarray(pts_raw, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 2:
-        raise ValueError(f"control_points requires shape (K>=2, 2); got {pts.shape}")
-    k_int = max(2, min(9, int(k)))
-    if pts.shape[0] == k_int:
-        return [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
-    diffs = np.diff(pts, axis=0)
-    seg = np.linalg.norm(diffs, axis=1)
-    s = np.concatenate([[0.0], np.cumsum(seg)])
-    total = float(s[-1])
-    if total < 1e-6:
-        return [[round(float(pts[0, 0]), 2), round(float(pts[0, 1]), 2)] for _ in range(k_int)]
-    sk = np.linspace(0.0, total, k_int)
-    xk = np.interp(sk, s, pts[:, 0])
-    yk = np.interp(sk, s, pts[:, 1])
-    return [[round(float(x), 2), round(float(y), 2)] for x, y in zip(xk, yk)]
-
-
-def select_spline_keyframes(
-    source: dict[str, Any] | Sequence[dict[str, Any]],
-    *,
-    min_keyframes: int = 5,
-    max_keyframes: int = 8,
-    error_tol_px: float = 4.0,
-    control_points_count: int = 5,
-    spline_basis: str = "natural_cubic",
-) -> dict[str, Any]:
-    """Select compact extremum keyframes (default 5-8) from a dense ribbon/spline sequence.
-
-    Uses pure geometric greedy max-interpolation-error selection in control-point space
-    (generalized Ramer-Douglas-Peucker with `_interp_spline_frame`), producing an editable
-    keyframe-first `ass-studio.spline-fbf.v1` document that keeps full frame timing in `frames`
-    and stores coordinates ONLY on the selected `spline_keyframes`.
-    """
-    np = _numpy()
-    meta = source if isinstance(source, dict) else {}
-    raw_frames = (
-        meta.get("spline_keyframes")
-        if isinstance(meta, dict) and meta.get("spline_keyframes") and not (
-            meta.get("frames") and any(
-                isinstance(f, dict) and (f.get("control_points") is not None or f.get("centerline") is not None or f.get("top") is not None)
-                for f in meta.get("frames", [])
-            )
-        )
-        else (meta.get("frames") if isinstance(meta, dict) else list(source))
-    ) or []
-
-    cp_k = max(3, min(9, int(control_points_count)))
-    basis = str(spline_basis or meta.get("spline_basis") or "natural_cubic").lower()
-    schedule: list[dict[str, Any]] = []
-    valid_recs: list[dict[str, Any]] = []
-    h_vals: list[float] = []
-
-    for idx, fr in enumerate(raw_frames):
-        if not isinstance(fr, dict) or fr.get("empty", False):
-            continue
-        fi = fr.get("frame_index")
-        if fi is None:
-            fi = fr.get("frame_index_0based", idx)
-        t0 = int(fr.get("time_ms", idx * 42))
-        t1 = int(fr.get("end_ms", t0 + 42))
-        sched_entry = {"frame_index": int(fi), "time_ms": t0, "end_ms": t1}
-        schedule.append(sched_entry)
-
-        cp = fr.get("control_points")
-        if cp is None and fr.get("centerline") is not None:
-            cp = _fit_control_points_from_centerline(fr["centerline"], n_points=cp_k)
-        elif cp is None and fr.get("top") is not None and fr.get("bottom") is not None:
-            t_arr = np.asarray(fr["top"], dtype=float)
-            b_arr = np.asarray(fr["bottom"], dtype=float)
-            cp = _fit_control_points_from_centerline(0.5 * (t_arr + b_arr), n_points=cp_k)
-        if cp is None:
-            continue
-        cp_norm = _resample_control_points_k(cp, cp_k)
-        h_raw = fr.get("height_px", fr.get("height_median", fr.get("height")))
-        if h_raw is not None:
-            h_f = float(np.median(h_raw)) if np.ndim(h_raw) > 0 else float(h_raw)
-        else:
-            h_f = float(meta.get("height_px") or 80.0)
-        h_vals.append(h_f)
-        valid_recs.append({
-            "frame_index": int(fi),
-            "time_ms": t0,
-            "end_ms": t1,
-            "control_points": cp_norm,
-            "height_px": round(h_f, 2),
-        })
-
-    if not valid_recs:
-        raise ValueError("keyframe-select found no frames with control_points, centerline, or top/bottom geometry")
-
-    med_h = float(np.median(h_vals)) if h_vals else 80.0
-    n = len(valid_recs)
-    k_min = max(2, int(min_keyframes))
-    k_max = max(k_min, int(max_keyframes))
-    tol = max(0.0, float(error_tol_px))
-
-    def _interp_err(sel_sorted: list[int]) -> tuple[list[float], int, float]:
-        errs = [0.0] * n
-        best_i = -1
-        best_e = -1.0
-        for s_idx in range(len(sel_sorted) - 1):
-            a = sel_sorted[s_idx]
-            b = sel_sorted[s_idx + 1]
-            ra, rb = valid_recs[a], valid_recs[b]
-            ta, tb = float(ra["time_ms"]), float(rb["time_ms"])
-            for i in range(a + 1, b):
-                ti = float(valid_recs[i]["time_ms"])
-                u = (ti - ta) / (tb - ta) if (tb - ta) > 1e-6 else (i - a) / float(b - a)
-                pred = _interp_spline_frame(ra, rb, u, default_height=med_h, spline_basis=basis)
-                pa = np.asarray(valid_recs[i]["control_points"], dtype=float)
-                pp = np.asarray(pred["control_points"], dtype=float)
-                err = float(np.max(np.linalg.norm(pa - pp, axis=1)))
-                errs[i] = err
-                if err > best_e:
-                    best_e = err
-                    best_i = i
-        return errs, best_i, max(0.0, best_e)
-
-    if n <= 2:
-        selected = list(range(n))
-    else:
-        selected = [0, n - 1]
-        while len(selected) < min(k_max, n):
-            _, best_i, best_e = _interp_err(selected)
-            if best_i < 0:
-                break
-            if len(selected) >= k_min and best_e <= tol:
-                break
-            selected.append(best_i)
-            selected.sort()
-
-    final_errs, _, max_err = _interp_err(selected)
-    mean_err = float(np.mean(final_errs)) if final_errs else 0.0
-    selected_kfs = [valid_recs[i] for i in selected]
-
-    out_doc: dict[str, Any] = {
-        "schema": "ass-studio.spline-fbf.v1",
-        "surface": "spline_fbf",
-        "keyframe_mode": "selected_extrema",
-        "slug": meta.get("slug", "spline"),
-        "anchor": meta.get("anchor", "center"),
-        "scale_mode": meta.get("scale_mode", "uniform_height"),
-        "spline_basis": basis,
-        "height_px": round(med_h, 2),
-        "control_points_count": cp_k,
-        "frames": schedule,
-        "spline_keyframes": selected_kfs,
-        "selection_summary": {
-            "source_frame_count": n,
-            "selected_keyframe_count": len(selected_kfs),
-            "selected_frame_indices": [kf["frame_index"] for kf in selected_kfs],
-            "compression_ratio": round(len(selected_kfs) / float(n), 4),
-            "max_interp_error_px": round(max_err, 3),
-            "mean_interp_error_px": round(mean_err, 3),
-        },
-    }
-    if meta.get("image_size") is not None:
-        out_doc["image_size"] = meta["image_size"]
-    if meta.get("roi") is not None:
-        out_doc["roi"] = meta["roi"]
-    for passthrough in ("render_mode", "drawing", "text", "font", "fontsize", "lock_shot_height", "prefix_tags", "layer", "style", "actor"):
-        if meta.get(passthrough) is not None:
-            out_doc[passthrough] = meta[passthrough]
-    return out_doc
+# Spline evaluation, control-point fitting, and keyframe selection imported from `surface_warp_core`.
 
 
 def _normalize_override_entries(overrides_doc: Any) -> list[dict[str, Any]]:
@@ -1815,83 +772,7 @@ def _shade_oklab_rgb(base_rgb: Sequence[float], gain: float) -> list[float]:
     return ms._oklab_to_srgb8((max(0.0, min(1.0, L * gain)), a, b))
 
 
-def _midpoint_boundary_ms(prev_pts_ms: float | None, cur_pts_ms: float, *, is_first_clip_frame: bool = False) -> int:
-    """Snap a frame transition boundary to the nearest 10ms ASS centisecond midpoint.
-
-    Avoids the 23.976fps `floor(pts_ms / 10)` bug where e.g. `f111` (`4629.625ms`,
-    rounded `4630`) landed at `0:00:04.63` (10ms late so libass rendered `f108`).
-    Midpoint `round(0.5 * (prev + cur) / 10) * 10` yields `4610ms` (`0:00:04.61`).
-    """
-    if is_first_clip_frame or prev_pts_ms is None:
-        return max(0, int(round(float(cur_pts_ms) / 10.0) * 10))
-    mid = 0.5 * (float(prev_pts_ms) + float(cur_pts_ms))
-    return max(0, int(round(mid / 10.0) * 10))
-
-
-def _resolve_frame_schedule(spec: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build frame schedule [{frame_index, time_ms, end_ms}, ...] from spec."""
-    cadence = max(1, int(spec.get("cadence", 1)))
-    timing_mode = str(spec.get("timing_mode", "raw")).lower()
-    if spec.get("frames"):
-        raw = list(spec["frames"])
-    elif spec.get("frames_manifest"):
-        recs = _load_frame_records(spec["frames_manifest"], fps=float(spec.get("fps", 24000.0 / 1001.0)))
-        fps_f = float(spec.get("fps", 24000.0 / 1001.0))
-        step_default = max(1, int(round(1000.0 / max(1e-6, fps_f))))
-        raw = []
-        for i, r in enumerate(recs):
-            if timing_mode == "midpoint":
-                t0 = 0 if (i == 0 and int(r["frame_index"]) == 0) else _midpoint_boundary_ms(
-                    recs[i - 1]["time_ms"] if i > 0 else float(r["time_ms"]) - step_default,
-                    r["time_ms"],
-                )
-                end_ms = (
-                    _midpoint_boundary_ms(r["time_ms"], recs[i + 1]["time_ms"])
-                    if i + 1 < len(recs)
-                    else int(round((float(r["time_ms"]) + step_default) / 10.0) * 10)
-                )
-            else:
-                t0 = r["time_ms"]
-                end_ms = recs[i + 1]["time_ms"] if i + 1 < len(recs) else r["time_ms"] + step_default
-            raw.append({"frame_index": r["frame_index"], "time_ms": t0, "end_ms": end_ms, "file": r["file"]})
-    else:
-        fps = float(spec.get("fps", 24000.0 / 1001.0))
-        start_ms = float(spec.get("start_ms", 0))
-        end_ms = float(spec.get("end_ms", 1000))
-        if end_ms <= start_ms:
-            raise ValueError("end_ms must be greater than start_ms")
-        step_ms = 1000.0 / fps
-        raw = []
-        idx = 0
-        t = start_ms
-        while t < end_ms - 1e-6:
-            t_next = min(end_ms, t + step_ms)
-            raw.append({"frame_index": idx, "time_ms": int(round(t)), "end_ms": int(round(t_next))})
-            t += step_ms
-            idx += 1
-
-    if not raw:
-        raise ValueError("No frames resolved for surface sequence")
-    default_step = max(1, int(round(1000.0 / max(1e-6, float(spec.get("fps", 24000.0 / 1001.0))))))
-    raw_last_end = raw[-1].get("end_ms")
-    seq_end_ms = int(raw_last_end) if raw_last_end is not None else int(raw[-1]["time_ms"]) + default_step
-    selected = list(raw[::cadence])
-    out: list[dict[str, Any]] = []
-    for idx, fr in enumerate(selected):
-        t0 = int(fr["time_ms"])
-        if idx + 1 < len(selected):
-            t1 = int(selected[idx + 1]["time_ms"])
-        else:
-            fr_end = int(fr["end_ms"]) if fr.get("end_ms") is not None else t0 + default_step * cadence
-            t1 = max(fr_end, seq_end_ms)
-        if t1 <= t0:
-            t1 = t0 + default_step
-        item = dict(fr)
-        item["time_ms"] = t0
-        item["end_ms"] = t1
-        item.setdefault("frame_index", idx * cadence)
-        out.append(item)
-    return out
+# `_midpoint_boundary_ms` and `_resolve_frame_schedule` imported from `surface_warp_core`.
 
 
 def _resolve_base_drawing(spec: dict[str, Any], p_scale: int, precision: int) -> tuple[str, float, float]:
@@ -2996,295 +1877,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
 # 3. FBF Fold Shading Generator (Multi-Frame OKLab Strip / Shadow Layer)
 # ---------------------------------------------------------------------------
 
-def _generate_cel_shadow_frame(
-    frame_png: str | Path,
-    *,
-    roi: Sequence[float] | None,
-    start_ms: int,
-    end_ms: int,
-    actor: str,
-    style: str = "Default",
-    layer: int = 1,
-    cel_levels: int = 2,
-    base_color_rgb: Sequence[float] | None = None,
-    shadow_alpha: float = 110.0,
-    blur: float = 0.4,
-    min_area_px: int = 24,
-    approx_eps: float = 2.0,
-    warped_drawing: str | None = None,
-    prefix_tags: str = "",
-) -> dict[str, Any]:
-    """Extract discrete 2- or 3-level anime cel-shadow bands inside ROI (hard-edge OKLab tones).
-
-    Unlike smooth Lambertian gradients or 1D strips, anime shading uses flat hard-edged
-    shadow regions. This clusters ROI luminance into `cel_levels` (2 or 3) deterministic
-    bins via 1D k-means, extracts clean polygon contours for each darker shadow band,
-    optionally clips/intersects them against `warped_drawing` via `shape_ops`, and emits
-    crisp cel-shaded ASS `\p1` overlays.
-    """
-    cv2 = _cv2()
-    np = _numpy()
-    img = cv2.imread(str(frame_png))
-    if img is None:
-        raise ValueError(f"Failed to read frame for cel-shadow: {frame_png}")
-    ih, iw = img.shape[:2]
-    if roi is not None:
-        rx_f, ry_f, rw_f, rh_f = _parse_roi(roi)
-        rx = max(0, min(iw - 2, int(round(rx_f))))
-        ry = max(0, min(ih - 2, int(round(ry_f))))
-        rw = max(2, min(iw - rx, int(round(rw_f))))
-        rh = max(2, min(ih - ry, int(round(rh_f))))
-    else:
-        rx, ry, rw, rh = 0, 0, iw, ih
-
-    sub_bgr = img[ry:ry + rh, rx:rx + rw]
-    # Perceptual luminance Y (Rec.709) in [0, 1]
-    y_lum = (
-        0.0722 * sub_bgr[:, :, 0].astype(np.float32)
-        + 0.7152 * sub_bgr[:, :, 1].astype(np.float32)
-        + 0.2126 * sub_bgr[:, :, 2].astype(np.float32)
-    ) / 255.0
-    # Slight bilateral/median smooth to suppress JPEG/compression speckles while keeping crisp cel edges
-    y_clean = cv2.medianBlur((y_lum * 255.0).astype(np.uint8), 3).astype(np.float32) / 255.0
-    k = max(2, min(3, int(cel_levels)))
-
-    flat = y_clean.reshape(-1)
-    # Deterministic quantile initialization for 1D k-means
-    qs = np.linspace(0.15, 0.85, k)
-    centers = np.quantile(flat, qs).astype(np.float64)
-    for _ in range(12):
-        dists = np.abs(flat[:, None] - centers[None, :])
-        labels_1d = np.argmin(dists, axis=1)
-        new_c = centers.copy()
-        for ci in range(k):
-            pts_c = flat[labels_1d == ci]
-            if pts_c.size > 0:
-                new_c[ci] = float(np.mean(pts_c))
-        if np.max(np.abs(new_c - centers)) < 1e-4:
-            centers = new_c
-            break
-        centers = new_c
-
-    order = np.argsort(centers)  # 0 = darkest shadow, k-1 = lit highlight
-    sorted_centers = centers[order]
-    # Skip if ROI is completely flat (contrast < 0.04)
-    if float(sorted_centers[-1] - sorted_centers[0]) < 0.04:
-        return {"lines": [], "levels": [round(float(v), 4) for v in sorted_centers], "band_count": 0}
-
-    label_map = np.argmin(np.abs(y_clean[:, :, None] - sorted_centers[None, None, :]), axis=-1)
-    lit_l = max(0.05, float(sorted_centers[-1]))
-    lines_out: list[str] = []
-
-    shape_ops_mod = None
-    if warped_drawing:
-        try:
-            import shape_ops as _so  # type: ignore
-            shape_ops_mod = _so
-        except ImportError:
-            shape_ops_mod = None
-
-    # Emit shadow bands from lightest (k-2) on layer+0 to darkest core (0) on layer+(k-2)
-    # so core shadow stacks cleanly ON TOP of outer mid-shadow with zero anti-aliasing seam cracks.
-    for stack_idx, band_idx in enumerate(range(k - 2, -1, -1)):
-        band_mask = (label_map <= band_idx).astype(np.uint8) * 255
-        band_mask = cv2.morphologyEx(band_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        band_mask = cv2.morphologyEx(band_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-        cnts, _ = cv2.findContours(band_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        parts: list[str] = []
-        for cnt in cnts:
-            if cv2.contourArea(cnt) < float(min_area_px):
-                continue
-            approx = cv2.approxPolyDP(cnt, float(approx_eps), True)
-            if len(approx) < 3:
-                continue
-            pts = approx.reshape(-1, 2)
-            p0 = pts[0]
-            seg = [f"m {int(p0[0] + rx)} {int(p0[1] + ry)} l"]
-            for p in pts[1:]:
-                seg.append(f"{int(p[0] + rx)} {int(p[1] + ry)}")
-            parts.append(" ".join(seg))
-        if not parts:
-            continue
-        shadow_draw = " ".join(parts)
-
-        # Intersect shadow band cleanly with warped glyph drawing if available
-        final_draw = shadow_draw
-        clip_tag = ""
-        if warped_drawing:
-            if shape_ops_mod is not None and hasattr(shape_ops_mod, "boolean_op"):
-                try:
-                    inter = shape_ops_mod.boolean_op(
-                        warped_drawing, shadow_draw, op="intersection", fallback_raster=True
-                    )
-                    if inter and inter.get("empty"):
-                        continue
-                    if inter and inter.get("drawing"):
-                        final_draw = str(inter["drawing"])
-                except Exception:
-                    clip_tag = f"\\clip({shadow_draw})"
-                    final_draw = warped_drawing
-            else:
-                clip_tag = f"\\clip({shadow_draw})"
-                final_draw = warped_drawing
-
-        gain = max(0.35, min(0.95, float(sorted_centers[band_idx]) / lit_l))
-        if base_color_rgb is not None:
-            col_tag = f"\\1c{_format_ass_bgr(_shade_oklab_rgb(base_color_rgb, gain))}"
-            alpha_tag = ""
-        else:
-            # ASS alpha: 0=opaque, 255=transparent. Core shadow (band 0) is darker/more opaque;
-            # outer mid-shadow (band > 0) is lighter/more transparent.
-            base_a = max(25.0, min(240.0, float(shadow_alpha)))
-            alpha_val = base_a if band_idx == 0 else min(245.0, base_a + 0.35 * (255.0 - base_a))
-            col_tag = "\\1c&H141010&"
-            alpha_tag = f"\\alpha{_format_ass_alpha(alpha_val)}"
-        blur_tag = f"\\blur{_fmt_num(blur, 2)}" if float(blur) > 0.0 else ""
-        tags = f"\\an7\\pos(0,0)\\bord0\\shad0{col_tag}{alpha_tag}{blur_tag}{clip_tag}{prefix_tags}\\p1"
-        line = (
-            f"Dialogue: {layer + stack_idx},{_format_ass_time(start_ms)},{_format_ass_time(end_ms)},"
-            f"{style},{actor},0,0,0,,{{{tags}}}{final_draw}{{\\p0}}"
-        )
-        lines_out.append(line)
-
-    return {
-        "lines": lines_out,
-        "levels": [round(float(v), 4) for v in sorted_centers],
-        "band_count": len(lines_out),
-    }
-
-
-def _resolve_cel_shadow_params(spec: dict[str, Any]) -> dict[str, Any]:
-    """Normalize canonical `cel_*` schema keys and legacy aliases for `shade-fbf --mode cel-shadow`."""
-    cel_levels = max(2, min(3, int(spec.get("cel_levels", 2))))
-    if spec.get("cel_shadow_opacity") is not None:
-        opacity = max(0.0, min(1.0, float(spec["cel_shadow_opacity"])))
-        shadow_alpha = (1.0 - opacity) * 255.0
-    elif spec.get("shadow_alpha") is not None:
-        shadow_alpha = max(0.0, min(255.0, float(spec["shadow_alpha"])))
-    else:
-        # Default matches COMMAND_SCHEMAS["shade-fbf"]: cel_shadow_opacity=0.38 -> ASS alpha ~158
-        shadow_alpha = (1.0 - 0.38) * 255.0
-    blur = float(spec.get("cel_blur", spec.get("blur", 0.6)))
-    min_area_px = int(spec.get("cel_min_area", spec.get("min_area_px", 24)))
-    approx_eps = float(spec.get("cel_contour_epsilon", spec.get("approx_eps", 1.5)))
-    return {
-        "cel_levels": cel_levels,
-        "shadow_alpha": round(shadow_alpha, 3),
-        "blur": blur,
-        "min_area_px": min_area_px,
-        "approx_eps": approx_eps,
-    }
-
-
-def generate_fold_shading_fbf(spec: dict[str, Any]) -> dict[str, Any]:
-    """Generate multi-frame FBF fold luminance strip, shadow-layer, or quantized cel-shadow ASS lines."""
-    ms = _motion_studio()
-    frames = _resolve_frame_schedule(spec)
-    if not any("file" in fr for fr in frames):
-        if not spec.get("frames_manifest"):
-            raise ValueError("shade-fbf requires 'frames_manifest' or per-frame 'file' entries")
-    roi_default = spec.get("roi")
-    mesh_by_frame: dict[int, dict[str, Any]] = {}
-    if spec.get("mesh_track_json"):
-        mt = json.loads(Path(spec["mesh_track_json"]).read_text(encoding="utf-8"))
-        if roi_default is None and mt.get("roi"):
-            roi_default = mt["roi"]
-        for mf in mt.get("frames", []):
-            mesh_by_frame[int(mf.get("frame_index", len(mesh_by_frame)))] = mf
-
-    mode = str(spec.get("mode", "strip")).lower()
-    if mode not in ("strip", "shadow-layer", "cel-shadow"):
-        raise ValueError(f"Unsupported shade-fbf mode {mode!r} (choose strip, shadow-layer, or cel-shadow)")
-    slug = _sanitize_slug(spec.get("slug") or spec.get("id") or "fold")
-    actor_shade = _resolve_actor(spec.get("actor"), slug, role="shadow" if mode in ("shadow-layer", "cel-shadow") else "shade")
-
-    all_lines: list[str] = []
-    frame_reports: list[dict[str, Any]] = []
-    warped_by_time: dict[int, str] = {}
-    if isinstance(spec.get("warped_drawings_by_time"), dict):
-        for k, v in spec["warped_drawings_by_time"].items():
-            warped_by_time[int(k)] = str(v)
-
-    for fr in frames:
-        fp = fr.get("file")
-        if not fp:
-            continue
-        fidx = int(fr["frame_index"])
-        roi_cur = roi_default
-        if fidx in mesh_by_frame and mesh_by_frame[fidx].get("dst_points"):
-            vis = mesh_by_frame[fidx].get("visibility")
-            pts = mesh_by_frame[fidx]["dst_points"]
-            if vis and len(vis) == len(pts):
-                kept = [p for p, v in zip(pts, vis) if v >= 0.5]
-                if len(kept) >= 4:
-                    pts = kept
-            roi_cur = _points_bbox_roi(pts)
-
-        if mode == "cel-shadow":
-            cel_cfg = _resolve_cel_shadow_params(spec)
-            cel_rep = _generate_cel_shadow_frame(
-                fp,
-                roi=roi_cur,
-                start_ms=int(fr["time_ms"]),
-                end_ms=int(fr["end_ms"]),
-                actor=actor_shade,
-                style=str(spec.get("style", "Default")),
-                layer=int(spec.get("layer", 1)),
-                cel_levels=cel_cfg["cel_levels"],
-                base_color_rgb=spec.get("base_color_rgb"),
-                shadow_alpha=cel_cfg["shadow_alpha"],
-                blur=cel_cfg["blur"],
-                min_area_px=cel_cfg["min_area_px"],
-                approx_eps=cel_cfg["approx_eps"],
-                warped_drawing=warped_by_time.get(int(fr["time_ms"])),
-                prefix_tags=str(spec.get("prefix_tags", "")),
-            )
-            all_lines.extend(cel_rep["lines"])
-            frame_reports.append({
-                "frame_index": fidx,
-                "time_ms": fr["time_ms"],
-                "end_ms": fr["end_ms"],
-                "line_count": len(cel_rep["lines"]),
-                "cel_levels": cel_rep["levels"],
-                "band_count": cel_rep["band_count"],
-                "inpaint_method": "cel_kmeans",
-            })
-            continue
-
-        sub_spec = dict(spec)
-        sub_spec["frame_png"] = fp
-        sub_spec["start_ms"] = fr["time_ms"]
-        sub_spec["end_ms"] = fr["end_ms"]
-        if roi_cur is not None:
-            sub_spec["roi"] = roi_cur
-        if fr["time_ms"] in warped_by_time:
-            sub_spec["warped_drawing"] = warped_by_time[fr["time_ms"]]
-
-        rep = ms.generate_fold_shading(sub_spec)
-        # Rewrite default Actor ('fold-strip'/'fold-shadow') to canonical SURF Actor
-        rewritten = []
-        for ln in rep.get("lines", []):
-            ln_fixed = ln.replace(",fold-strip,", f",{actor_shade},", 1).replace(",fold-shadow,", f",{actor_shade},", 1)
-            rewritten.append(ln_fixed)
-        all_lines.extend(rewritten)
-        frame_reports.append({
-            "frame_index": fidx,
-            "time_ms": fr["time_ms"],
-            "end_ms": fr["end_ms"],
-            "line_count": len(rewritten),
-            "inpaint_method": rep.get("inpaint_method", "none"),
-        })
-
-    return {
-        "schema": "ass-studio.fold-shading-fbf.v1",
-        "mode": mode,
-        "actor": actor_shade,
-        "group_key": SURFACE_GROUP_KEY,
-        "frame_count": len(frame_reports),
-        "event_count": len(all_lines),
-        "frames": frame_reports,
-        "lines": all_lines,
-    }
+# `_generate_cel_shadow_frame`, `_resolve_cel_shadow_params`, and `generate_fold_shading_fbf`
+# are unified in `surface_warp_shading.py` and re-exported at module top level.
 
 
 # ---------------------------------------------------------------------------
@@ -4440,10 +3034,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--spatial-smooth", type=float, default=1.2, help="Gaussian sigma (in columns) for per-frame top/bottom smoothing")
     p_ar.add_argument("--temporal-smooth", type=int, default=1, help="Motion-adaptive temporal smoothing window (default: 1 = off)")
     p_ar.add_argument("--max-temporal-disp", type=float, default=14.0, help="Max centerline shift (px) eligible for temporal blending")
-    p_ar.add_argument("--cloth-lum-min", type=float, default=205.0)
-    p_ar.add_argument("--cloth-sat-max", type=float, default=12.0)
-    p_ar.add_argument("--ink-lum-max", type=float, default=135.0)
-    p_ar.add_argument("--ink-sat-max", type=float, default=35.0)
+    p_ar.add_argument("--preset", choices=tuple(sorted(RIBBON_PRESETS.keys())), default=None, help="Named threshold preset (anime_bright_cloth|dark_fabric|general_sign)")
+    p_ar.add_argument("--cloth-lum-min", type=float, default=None)
+    p_ar.add_argument("--cloth-sat-max", type=float, default=None)
+    p_ar.add_argument("--ink-lum-max", type=float, default=None)
+    p_ar.add_argument("--ink-sat-max", type=float, default=None)
     p_ar.add_argument("--paint-over", action="store_true", help="Auto-detect cloth ink strokes and emit crease-preserving ring-median paint-over lines")
     p_ar.add_argument("--paint-over-ass", default=None, help="Output ASS file for paint-over patch events")
     p_ar.add_argument("--paint-dilate", type=int, default=4)
@@ -4457,6 +3052,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--qa-sheet", default=None, help="Output PNG contact sheet showing ALL unique frames with ribbon overlays")
     p_ar.add_argument("--distortion-heatmap", action="store_true", help="Color QA sheet ribbon segments green->yellow->red by local height distortion + UV ticks")
     p_ar.add_argument("--fps", type=float, default=24000.0 / 1001.0)
+    p_ar.add_argument("--only-suspects", action="store_true", default=False, help="Emit only suspect_frames / suspect_items summary to stdout")
+    p_ar.add_argument("--max-items", type=int, default=20, help="Max suspect items printed to stdout (default: 20)")
     p_ar.add_argument("--output", default=None, help="Output auto_ribbon.json path")
     p_ar.add_argument("--force", action="store_true")
 
@@ -4600,6 +3197,7 @@ def main(argv: list[str] | None = None) -> int:
                 cloth_sat_max=args.cloth_sat_max,
                 ink_lum_max=args.ink_lum_max,
                 ink_sat_max=args.ink_sat_max,
+                preset=args.preset,
                 paint_over=args.paint_over,
                 paint_dilate=args.paint_dilate,
                 paint_blur=args.paint_blur,
@@ -4616,7 +3214,24 @@ def main(argv: list[str] | None = None) -> int:
                 fps=args.fps,
                 force=args.force,
             )
-            if args.output or agent_io.is_compact(args.compact):
+            max_n = max(1, int(getattr(args, "max_items", 20)))
+            suspect_frames = res.get("suspect_frames", [])
+            if getattr(args, "only_suspects", False):
+                agent_io.emit_json(
+                    {
+                        "schema": res["schema"],
+                        "slug": res["slug"],
+                        "quality_gate": res.get("quality_gate"),
+                        "suspect_frames": suspect_frames[:max_n],
+                        "suspect_items": suspect_frames[:max_n],
+                        "zoom_audit_cmd": res.get("zoom_audit_cmd"),
+                        "output": res.get("output"),
+                    },
+                    compact=args.compact,
+                    max_items=max_n,
+                    report_path=args.output,
+                )
+            elif args.output or agent_io.is_compact(args.compact):
                 summary = {
                     "schema": res["schema"],
                     "slug": res["slug"],
@@ -4630,7 +3245,8 @@ def main(argv: list[str] | None = None) -> int:
                     "height_mode": res["height_mode"],
                     "metrics": res["metrics"],
                     "quality_gate": res.get("quality_gate"),
-                    "suspect_frames": res.get("suspect_frames", []),
+                    "suspect_frames": suspect_frames[:max_n],
+                    "suspect_items": suspect_frames[:max_n],
                     "zoom_audit_cmd": res.get("zoom_audit_cmd"),
                     "outlier_fallback_frames": res["outlier_fallback_frames"],
                     "output": res.get("output"),
@@ -4641,7 +3257,7 @@ def main(argv: list[str] | None = None) -> int:
                     summary["paint_over"] = res["paint_over"]
                 if "qa_sheet" in res:
                     summary["qa_sheet"] = res["qa_sheet"]
-                agent_io.emit_json(summary, compact=args.compact, report_path=args.output)
+                agent_io.emit_json(summary, compact=args.compact, max_items=max_n, report_path=args.output)
             else:
                 agent_io.emit_json(res, compact=args.compact, report_path=args.output)
             return 0

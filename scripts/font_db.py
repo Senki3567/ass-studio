@@ -2501,118 +2501,43 @@ def _render_libass_line(
     font_size: int = 44,
     subfamily: str = "",
 ) -> tuple[Image.Image | None, dict[str, Any]]:
-    """Render exact ASS line through libass.so.9 isolated to the target font file."""
-    lib_path = C.util.find_library("ass")
-    if not lib_path:
-        return None, {"error": "libass unavailable"}
-    a = C.CDLL(lib_path)
+    """Render exact ASS line through libass isolated to the target font file."""
+    import _common
+    import font_render
 
-    class AssImage(C.Structure):
-        pass
+    is_bold = _common.is_bold_subfamily(subfamily)
+    is_italic = _common.is_italic_subfamily(subfamily)
+    bold_flag = -1 if is_bold else 0
+    italic_flag = -1 if is_italic else 0
 
-    AssImage._fields_ = [
-        ("w", C.c_int), ("h", C.c_int), ("stride", C.c_int),
-        ("bitmap", C.POINTER(C.c_ubyte)), ("color", C.c_uint32),
-        ("x", C.c_int), ("y", C.c_int), ("next", C.POINTER(AssImage)),
-    ]
+    img, meta = font_render.render_libass_specimen(
+        path_str,
+        family_name,
+        text,
+        width=1100,
+        height=max(90, int(font_size * 2.1)),
+        font_size=font_size,
+        bold=is_bold,
+        italic=is_italic,
+        primary_color="&H00141414",
+        outline_color="&H00FFFFFF",
+        outline=1.5,
+        bg_rgb=(248.0, 248.0, 248.0),
+        capture_messages=True,
+    )
+    if img is None:
+        return None, {"error": meta.get("error", "libass unavailable")}
 
-    a.ass_library_init.restype = C.c_void_p
-    a.ass_renderer_init.argtypes = [C.c_void_p]
-    a.ass_renderer_init.restype = C.c_void_p
-    a.ass_set_frame_size.argtypes = [C.c_void_p, C.c_int, C.c_int]
-    a.ass_set_storage_size.argtypes = [C.c_void_p, C.c_int, C.c_int]
-    a.ass_set_fonts.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, C.c_int, C.c_char_p, C.c_int]
-    a.ass_add_font.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, C.c_int]
-    a.ass_read_memory.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t, C.c_char_p]
-    a.ass_read_memory.restype = C.c_void_p
-    a.ass_render_frame.argtypes = [C.c_void_p, C.c_void_p, C.c_longlong, C.POINTER(C.c_int)]
-    a.ass_render_frame.restype = C.POINTER(AssImage)
-    a.ass_free_track.argtypes = [C.c_void_p]
-    a.ass_renderer_done.argtypes = [C.c_void_p]
-    a.ass_library_done.argtypes = [C.c_void_p]
-
-    MSG_CB = C.CFUNCTYPE(None, C.c_int, C.c_char_p, C.c_void_p, C.c_void_p)
-    a.ass_set_message_cb.argtypes = [C.c_void_p, MSG_CB, C.c_void_p]
-
-    libass_msgs: list[str] = []
-
-    @MSG_CB
-    def _on_msg(level, fmt, va_args, data_ptr):
-        # Capture non-debug messages; note fmt may have printf placeholders
-        if level <= 4 and fmt:
-            libass_msgs.append(fmt.decode("utf-8", errors="replace"))
-
-    w, h = 1100, max(90, int(font_size * 2.1))
-    lib = a.ass_library_init()
-    a.ass_set_message_cb(lib, _on_msg, None)
-    data = Path(path_str).read_bytes()
-    a.ass_add_font(lib, Path(path_str).name.encode("utf-8"), data, len(data))
-    ren = a.ass_renderer_init(lib)
-    a.ass_set_frame_size(ren, w, h)
-    a.ass_set_storage_size(ren, w, h)
-    # dfp=0 (ASS_FONTPROVIDER_NONE) isolates rendering strictly to the attached font memory!
-    a.ass_set_fonts(ren, None, None, 0, None, 0)
-
-    sub_low = (subfamily or "").lower()
-    bold_flag = -1 if any(k in sub_low for k in ("bold", "heavy", "black", "demi", "semibold")) else 0
-    italic_flag = -1 if any(k in sub_low for k in ("italic", "oblique", "slant")) else 0
-
-    ass_txt = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {w}
-PlayResY: {h}
-WrapStyle: 2
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Test,{family_name},{font_size},&H00141414,&H000000FF,&H00FFFFFF,&H00000000,{bold_flag},{italic_flag},0,0,100,100,0,0,1,1.5,0,4,16,16,8,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:05.00,Test,,0,0,0,,{text}
-""".encode("utf-8")
-
-    track = a.ass_read_memory(lib, ass_txt, len(ass_txt), None)
-    changed = C.c_int()
-    head = a.ass_render_frame(ren, track, 1000, C.byref(changed))
-
-    canvas = np.ones((h, w, 3), dtype=np.float32) * 248.0
-    min_x, max_x, min_y, max_y = w, 0, h, 0
-    cnt = 0
-    cur = head
-    while cur:
-        z = cur.contents
-        left, top = max(z.x, 0), max(z.y, 0)
-        right, bottom = min(z.x + z.w, w), min(z.y + z.h, h)
-        if z.w > 0 and z.h > 0 and (z.color & 255) != 255:
-            cnt += 1
-            min_x = min(min_x, z.x)
-            max_x = max(max_x, z.x + z.w)
-            min_y = min(min_y, z.y)
-            max_y = max(max_y, z.y + z.h)
-            if left < right and top < bottom:
-                bm = np.ctypeslib.as_array(z.bitmap, shape=(z.h * z.stride,)).reshape(z.h, z.stride)
-                alpha = bm[top - z.y:bottom - z.y, left - z.x:right - z.x].astype(np.float32) / 255.0
-                alpha *= (255 - (z.color & 255)) / 255.0
-                rgb = np.array([(z.color >> 24) & 255, (z.color >> 16) & 255, (z.color >> 8) & 255], dtype=np.float32)
-                reg = canvas[top:bottom, left:right]
-                canvas[top:bottom, left:right] = rgb * alpha[:, :, None] + reg * (1.0 - alpha[:, :, None])
-        cur = z.next
-
-    a.ass_free_track(track)
-    a.ass_renderer_done(ren)
-    a.ass_library_done(lib)
-
+    cnt = int(meta.get("rendered_layers", 0))
+    bbox = meta.get("bbox")
     missing_chars = _check_text_in_tt(path_str, face_idx, text)
-    img = Image.fromarray(np.rint(np.clip(canvas, 0, 255)).astype(np.uint8))
-    bbox = [min_x, min_y, max_x, max_y] if cnt > 0 else None
     return img, {
         "bitmap_count": cnt,
         "bbox": bbox,
-        "rendered_width": (max_x - min_x) if cnt > 0 else 0,
-        "rendered_height": (max_y - min_y) if cnt > 0 else 0,
-        "clipped_top": bool(cnt > 0 and min_y < 0),
-        "clipped_bottom": bool(cnt > 0 and max_y > h),
+        "rendered_width": (bbox[2] - bbox[0]) if bbox else 0,
+        "rendered_height": (bbox[3] - bbox[1]) if bbox else 0,
+        "clipped_top": bool(meta.get("clipped_top", False)),
+        "clipped_bottom": bool(meta.get("clipped_bottom", False)),
         "missing_text_chars": missing_chars,
         "ass_style_flags": {"Bold": bold_flag, "Italic": italic_flag},
     }
@@ -3676,53 +3601,8 @@ def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument("--schema", action="store_true", default=False)
-                p.add_argument("--compact", action="store_true", default=False)
-                if recursive:
-                    for act in p._actions:
-                        if isinstance(act, argparse._SubParsersAction):
-                            for sp in act.choices.values():
-                                sp.add_argument("--schema", action="store_true", default=False)
-                                sp.add_argument("--compact", action="store_true", default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if "--schema" not in toks:
-                    return None
-                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
-                subcmd = None
-                rest = list(toks)
-                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
-                    subcmd = rest.pop(0)
-                unknown = [t for t in rest if t not in ("--schema", "--compact")]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
-                payload = {
-                    "schema": "ass-studio.cli-schema.v1",
-                    "command": cmd_label,
-                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
-                }
-                if sub_act and not subcmd:
-                    payload["subcommands"] = list(sub_act.choices.keys())
-                sep = (",", ":") if "--compact" in rest else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def run_with_compact_stdout(fn, *, compact=False, **_kw):
-                return fn()
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def main(argv=None) -> int:
@@ -3801,7 +3681,7 @@ def main(argv=None) -> int:
     p_mi.add_argument("--db")
 
     p_enr = sub.add_parser("enrich-cc", help="Enrich local DB with visual descriptions/tags from fonts.typesetting.cc")
-    p_enr.add_argument("--password", help="Site password (defaults to saved config or SansSerifSloth)")
+    p_enr.add_argument("--password", help="Site password (or set ASS_STUDIO_FONTS_PASSWORD / saved config)")
     p_enr.add_argument("--workers", type=int, default=12)
     p_enr.add_argument("--max-name-queries", type=int, default=250)
     p_enr.add_argument("--skip-name-lookup", action="store_true")

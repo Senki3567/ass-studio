@@ -1,5 +1,7 @@
 # Quản trị Dự án Phụ đề Full-Scale (Nhiều Tập) & Cổng Kiểm Toán Tự Động
 
+> **Quick-Start**: Chốt `series_bible.json` trước khi chia tập · chạy cổng đa tập bằng `studio_pipeline.py series-qc ep*.ass --out-dir series_qc/ --compact` và tổ chức fold chuẩn với `ass_organize.py organize --compact` trước khi đóng gói.
+
 Đọc khi triển khai phụ đề cho một bộ phim truyền hình/anime dài tập (12–26 tập), một series phim chiếu rạp nhiều phần hoặc khi nhận bàn giao một dự án phụ đề lớn có nhiều người cùng tham gia.
 
 Tài liệu này chuẩn hóa **cấu trúc 5 tầng của file ASS**, hồ sơ dự án (`series_bible.json`) và **4 cổng kiểm toán tự động** bằng `scripts/ass_tools.py` để đảm bảo chất lượng kỹ thuật đồng đều và ngăn ngừa lỗi lan truyền qua các tập.

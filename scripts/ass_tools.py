@@ -14,6 +14,7 @@ import subprocess
 import sys
 import unicodedata
 
+DEFAULT_EVENT_FIELDS = ('Layer', 'Start', 'End', 'Style', 'Name', 'MarginL', 'MarginR', 'MarginV', 'Effect', 'Text')
 STANDARD = ('Layer Start End Style Name MarginL MarginR MarginV Effect Text '
             'Fontname Fontsize PrimaryColour SecondaryColour OutlineColour BackColour '
             'Bold Italic Underline StrikeOut ScaleX ScaleY Spacing Angle BorderStyle '
@@ -142,7 +143,9 @@ class Document:
         self.lines = physical_lines(text)
         self.events = {}
         self.styles = {}
+        self.style_raw = {}
         self.sections = []
+        self.section_ranges = []
         self.info = {}
         self.warnings = []
         self.extradata_ids = []
@@ -162,6 +165,14 @@ class Document:
                         self.embedded_fonts.append(current_font)
                         current_font = None
                     section = candidate_sec
+                    if self.section_ranges:
+                        self.section_ranges[-1]['end'] = number - 1
+                    self.section_ranges.append({
+                        'name': section,
+                        'header': stripped,
+                        'start': number - 1,
+                        'end': len(self.lines),
+                    })
                     self.sections.append({'name': stripped, 'line': number})
                     event_format, style_format = None, None
                     continue
@@ -181,6 +192,7 @@ class Document:
                 fmt = tuple(canonical(f) for f in stripped.split(':', 1)[1].split(','))
                 if section == 'events':
                     event_format = fmt
+                    self.event_format = list(fmt)
                 elif section in ('v4+ styles', 'v4 styles'):
                     style_format = fmt
             match = re.match(r'^([ \t]*)(Dialogue|Comment):([ \t]*)(.*)$', body)
@@ -212,12 +224,33 @@ class Document:
                 if name in self.styles:
                     self.warnings.append({'line': number, 'issue': 'duplicate_style_name', 'name': name})
                 self.styles[name] = style
+                self.style_raw[name] = stripped
             elif section == 'aegisub extradata' and stripped.startswith('Data:'):
                 ident = stripped.split(':', 1)[1].split(',', 1)[0].strip()
                 if ident.isdigit():
                     self.extradata_ids.append(int(ident))
         if current_font is not None:
             self.embedded_fonts.append(current_font)
+
+    @staticmethod
+    def locate_sections(lines):
+        """Locate ASS section start/end 0-based indices with [Fonts]/[Graphics] uuencode protection."""
+        known = {'script info', 'v4+ styles', 'v4 styles', 'events', 'fonts', 'graphics',
+                 'aegisub project garbage', 'aegisub extradata'}
+        sections = []
+        cur_name = ''
+        for idx, full in enumerate(lines):
+            eol = ending(full)
+            body = full[:-len(eol)] if eol else full
+            stripped = body.strip()
+            if stripped.startswith('[') and stripped.endswith(']'):
+                cand = stripped[1:-1].strip().casefold()
+                if cur_name not in ('fonts', 'graphics') or cand in known or len(stripped) < 40:
+                    if sections:
+                        sections[-1]['end'] = idx
+                    sections.append({'name': cand, 'header': stripped, 'start': idx, 'end': len(lines)})
+                    cur_name = cand
+        return sections
 
     @classmethod
     def read(cls, path, encoding=None):
@@ -1039,7 +1072,7 @@ def audit_timing(doc, styles=None, cuts_ms=None, max_cps=22.0, min_duration_ms=3
 # NEW CAPABILITY 3: Font, Vietnamese Diacritic Coverage & [Fonts] Audit
 # ---------------------------------------------------------------------------
 
-def audit_fonts(doc, font_dirs=None):
+def audit_fonts(doc, font_dirs=None, check_vietnamese=True):
     try:
         from fontTools.ttLib import TTFont, TTCollection
         has_fonttools = True
@@ -1178,6 +1211,7 @@ def audit_fonts(doc, font_dirs=None):
         return fpath
 
     font_checks = []
+    suspect_items = []
     for fn, used_chars in sorted(chars_by_font.items()):
         if not used_chars:
             font_checks.append({
@@ -1217,23 +1251,45 @@ def audit_fonts(doc, font_dirs=None):
                 'status': 'unverified_or_missing_in_font_dir',
                 'missing_glyphs': []
             })
+            suspect_items.append({
+                'id': fn,
+                'severity': 'warn',
+                'code': 'font_unverified_or_missing',
+                'score': 0.7,
+                'evidence': {'used_char_count': len(used_chars)},
+                'suggested_action': f'Pass --font-dir containing {fn} or run font_db.py match-font',
+            })
         else:
             union_cp = set().union(*(m['codepoints'] for m in matches))
-            missing = sorted(ch for ch in used_chars if ord(ch) not in union_cp)
+            missing_all = sorted(ch for ch in used_chars if ord(ch) not in union_cp)
+            missing = missing_all if check_vietnamese else [ch for ch in missing_all if ord(ch) < 0x0100]
+            missing_vi = [ch for ch in missing_all if ord(ch) >= 0x00C0]
             font_checks.append({
                 'requested_family': fn,
                 'matched_sources': [m['source'] for m in matches],
                 'used_char_count': len(used_chars),
                 'status': 'ok' if not missing else 'missing_glyphs',
-                'missing_glyphs': missing
+                'missing_glyphs': missing,
+                **({'missing_vietnamese_count': len(missing_vi)} if check_vietnamese else {}),
             })
+            if missing:
+                suspect_items.append({
+                    'id': fn,
+                    'severity': 'error',
+                    'code': 'missing_glyphs',
+                    'score': min(1.0, 0.5 + 0.05 * len(missing)),
+                    'evidence': {'missing_count': len(missing), 'sample': ''.join(missing[:16])},
+                    'suggested_action': f'Substitute or patch Vietnamese glyphs for {fn} via font_vi_patch.py',
+                })
 
     return {
         'schema': 'ass-studio.font-audit.v1',
         'sha256': doc.sha256,
         'fonttools_available': has_fonttools,
+        'check_vietnamese': bool(check_vietnamese),
         'embedded_fonts': embedded_report,
-        'font_checks': font_checks
+        'font_checks': font_checks,
+        'suspect_items': suspect_items,
     }
 
 
@@ -1241,12 +1297,13 @@ def audit_fonts(doc, font_dirs=None):
 # NEW CAPABILITY 4: Series-Wide Cross-Episode Consistency Audit (series-audit)
 # ---------------------------------------------------------------------------
 
-def audit_series(paths, encoding=None):
+def audit_series(paths, encoding=None, *, only_suspects=False):
     episodes = []
     playres_Counter = Counter()
     matrix_Counter = Counter()
     style_signatures = defaultdict(lambda: defaultdict(list))
     all_actors = Counter()
+    suspect_items = []
 
     for p in paths:
         doc = Document.read(p, encoding)
@@ -1265,6 +1322,16 @@ def audit_series(paths, encoding=None):
             if act:
                 all_actors[act] += cnt
 
+        if inv['undefined_styles']:
+            suspect_items.append({
+                'id': ep_name,
+                'severity': 'warn',
+                'code': 'undefined_styles',
+                'score': 0.8,
+                'evidence': {'undefined_styles': inv['undefined_styles']},
+                'suggested_action': f'Define missing styles in {ep_name}',
+            })
+
         episodes.append({
             'file': ep_name,
             'sha256': doc.sha256,
@@ -1282,16 +1349,46 @@ def audit_series(paths, encoding=None):
                 {'episodes': eps, 'definition': json.loads(sig)}
                 for sig, eps in sig_map.items()
             ]
+            suspect_items.append({
+                'id': f'style:{sname}',
+                'severity': 'error',
+                'code': 'style_divergence',
+                'score': 1.0,
+                'evidence': {'variant_count': len(sig_map), 'episode_groups': list(sig_map.values())},
+                'suggested_action': f'Unify Style {sname!r} across all episodes',
+            })
 
-    return {
+    if len(playres_Counter) > 1:
+        suspect_items.append({
+            'id': 'header:PlayRes',
+            'severity': 'error',
+            'code': 'play_res_mismatch',
+            'score': 0.95,
+            'evidence': dict(playres_Counter),
+            'suggested_action': 'Standardize PlayResX/PlayResY across episodes',
+        })
+    if len(matrix_Counter) > 1:
+        suspect_items.append({
+            'id': 'header:YCbCr Matrix',
+            'severity': 'warn',
+            'code': 'ycbcr_matrix_mismatch',
+            'score': 0.85,
+            'evidence': dict(matrix_Counter),
+            'suggested_action': 'Standardize YCbCr Matrix across episodes',
+        })
+
+    out = {
         'schema': 'ass-studio.series-audit.v1',
         'episode_count': len(episodes),
         'play_res_distribution': dict(playres_Counter),
         'ycbcr_matrix_distribution': dict(matrix_Counter),
         'style_divergences_across_episodes': style_divergences,
-        'actor_inventory': dict(all_actors),
-        'episodes': episodes
+        'suspect_items': suspect_items,
     }
+    if not only_suspects:
+        out['actor_inventory'] = dict(all_actors)
+        out['episodes'] = episodes
+    return out
 
 
 
@@ -1310,13 +1407,33 @@ def frame_to_ass_cs_midframe(frame_idx, fps=24000/1001):
     return int(round(mid_ms / 10.0))
 
 
-def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, output_path=None, rounding='floor'):
+def sync_fbf_document(
+    doc,
+    offset_frames,
+    fps=24000/1001,
+    target_style=None,
+    output_path=None,
+    rounding='floor',
+    *,
+    force=True,
+    source_path=None,
+):
     """
     Sync frame-by-frame (FBF) lines with exact integer millisecond floor division
     (default) or Aegisub/muxtools mid-frame centisecond rounding (--rounding midframe).
+    Respects custom [Events] Format: field ordering and enforces overwrite safety when force=False.
     """
     if rounding not in ('floor', 'midframe'):
         raise ValueError("rounding must be 'floor' or 'midframe'")
+    if output_path:
+        out_p = Path(output_path).resolve()
+        if source_path is not None and out_p == Path(source_path).resolve():
+            raise ValueError('Output path must not overwrite the input ASS file')
+        if out_p.exists() and not force:
+            raise ValueError(f'Output already exists: {out_p} (pass --force to overwrite)')
+
+    default_fmt = list(getattr(doc, 'event_format', None) or DEFAULT_EVENT_FIELDS)
+
     synced_lines = []
     synced_count = 0
 
@@ -1330,22 +1447,35 @@ def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, out
         s = rem_s % 60
         return f"{h}:{m:02d}:{s:02d}.{rem_cs:02d}"
 
-    for full in doc.lines:
+    for line_no, full in enumerate(doc.lines, 1):
         line_ending = ending(full)
         body = full[:-len(line_ending)] if line_ending else full
         if not (body.startswith("Dialogue:") or body.startswith("Comment:")):
             synced_lines.append(full)
             continue
-        parts = body.split(",", 9)
-        style = parts[3].strip()
+        ev_obj = doc.events.get(line_no)
+        fmt = list(ev_obj.fields) if ev_obj is not None else default_fmt
+        maxsplit = max(1, len(fmt) - 1)
+        idx_start = fmt.index('Start') if 'Start' in fmt else 1
+        idx_end = fmt.index('End') if 'End' in fmt else 2
+        idx_style = fmt.index('Style') if 'Style' in fmt else 3
+        prefix_end = body.index(":") + 1
+        prefix = body[:prefix_end]
+        rest = body[prefix_end:]
+        leading_ws = rest[:len(rest) - len(rest.lstrip(" \t"))]
+        parts = rest.lstrip(" \t").split(",", maxsplit)
+        if len(parts) <= max(idx_start, idx_end, idx_style):
+            synced_lines.append(full)
+            continue
+        style = parts[idx_style].strip()
         if target_style and style != target_style:
             synced_lines.append(full)
             continue
 
         try:
-            h1, m1, s1 = parts[1].split(":")
+            h1, m1, s1 = parts[idx_start].strip().split(":")
             st_sec = int(h1)*3600 + int(m1)*60 + float(s1)
-            h2, m2, s2 = parts[2].split(":")
+            h2, m2, s2 = parts[idx_end].strip().split(":")
             et_sec = int(h2)*3600 + int(m2)*60 + float(s2)
         except (ValueError, IndexError):
             synced_lines.append(full)
@@ -1368,14 +1498,15 @@ def sync_fbf_document(doc, offset_frames, fps=24000/1001, target_style=None, out
             st_cs = pts_ms // 10
             et_cs = st_cs + dur_cs
 
-        parts[1] = fmt_cs(st_cs)
-        parts[2] = fmt_cs(et_cs)
-        new_body = ",".join(parts)
+        parts[idx_start] = fmt_cs(st_cs)
+        parts[idx_end] = fmt_cs(et_cs)
+        new_body = prefix + leading_ws + ",".join(parts)
         synced_lines.append(new_body + line_ending)
         synced_count += 1
 
     if output_path:
         out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
         out_text = "".join(synced_lines)
         out_p.write_bytes(doc.bom + out_text.encode(doc.encoding))
 
@@ -1418,7 +1549,12 @@ def main(argv=None):
 
     fa_p = sub.add_parser('font-audit', help='Verify font family names, Vietnamese glyph coverage, and [Fonts] uuencoding')
     fa_p.add_argument('ass'); fa_p.add_argument('--font-dir', action='append', default=[])
-    fa_p.add_argument('--check-vietnamese', action='store_true', help='Verify Vietnamese glyph coverage (enabled by default)')
+    fa_p.add_argument(
+        '--check-vietnamese',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Verify Vietnamese glyph coverage (default: enabled; pass --no-check-vietnamese to restrict to basic Latin)',
+    )
     fa_p.add_argument('--encoding')
 
     sa_p = sub.add_parser('series-audit', help='Compare multiple episode ASS files for Style, PlayRes, YCbCr Matrix, and Actor consistency')
@@ -1454,52 +1590,36 @@ def main(argv=None):
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
+    _common_mod = None
     try:
-        import agent_io
+        import _common as _common_mod
+        agent_io = _common_mod.load_agent_io()
     except ImportError:
-        class _AgentIOFallback:
-            @staticmethod
-            def add_compact_arg(p):
-                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
-            @staticmethod
-            def add_schema_arg(p):
-                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
-
-            @staticmethod
-            def is_compact(flag=False):
-                import os as _os
-                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
-            @classmethod
-            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
-                out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
-            @classmethod
-            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-                cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
-                return 0
-
-            @staticmethod
-            def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
-                err = {'code': str(code), 'message': str(message)}
-                if field_path is not None:
-                    err['field_path'] = field_path
-                if hint is not None:
-                    err['hint'] = hint
-                if schema_cmd is not None:
-                    err['schema_cmd'] = schema_cmd
-                print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
-                return int(exit_code)
-
-        agent_io = _AgentIOFallback
+        try:
+            import agent_io
+        except ImportError:
+            class _MinimalAgentIO:
+                @staticmethod
+                def add_compact_arg(p): p.add_argument('--compact', action='store_true', default=False)
+                @staticmethod
+                def add_schema_arg(p): p.add_argument('--schema', action='store_true', default=False)
+                @staticmethod
+                def is_compact(flag=False): return bool(flag)
+                @classmethod
+                def emit_json(cls, data, *, compact=False, **_kw):
+                    print(json.dumps(data, ensure_ascii=False, indent=None if compact else 2, separators=(',', ':') if compact else None))
+                @classmethod
+                def emit_schema(cls, sd, *, compact=False, **_kw): cls.emit_json(sd, compact=compact); return 0
+                @staticmethod
+                def emit_error(code, message, *, exit_code=2, **_kw):
+                    print(json.dumps({'ok': False, 'error': {'code': code, 'message': message}}, ensure_ascii=False, separators=(',', ':')), file=sys.stderr)
+                    return int(exit_code)
+            agent_io = _MinimalAgentIO
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
         agent_io.add_schema_arg(_sp)
+        if hasattr(agent_io, 'add_filter_args'):
+            agent_io.add_filter_args(_sp)
 
     _at_schemas = {
         'inspect': {
@@ -1598,10 +1718,18 @@ def main(argv=None):
                 )
             result = patch(args.ass, args.plan, args.output, args.encoding, args.force)
         elif args.command == 'compare':
+            allowed_norm = None
+            if args.allowed_fields:
+                allowed_norm = [
+                    tok.strip()
+                    for raw in args.allowed_fields
+                    for tok in str(raw).split(',')
+                    if tok.strip()
+                ]
             result = compare(
                 Document.read(args.before, args.encoding),
                 Document.read(args.after, args.encoding),
-                args.allowed_fields,
+                allowed_norm,
                 style_fingerprint=args.style_fingerprint,
             )
         elif args.command == 'lint-tags':
@@ -1609,11 +1737,23 @@ def main(argv=None):
                 Document.read(args.ass, args.encoding),
                 max_vel_ratio=args.max_vel_ratio,
             )
+            if getattr(args, 'only_suspects', False):
+                result = {
+                    'schema': result.get('schema'),
+                    'sha256': result.get('sha256'),
+                    'events_with_issues_count': result.get('events_with_issues_count', 0),
+                    'document_issues_count': result.get('document_issues_count', 0),
+                    'document_issues': result.get('document_issues', []),
+                    'findings': result.get('findings', []),
+                }
         elif args.command == 'timing-qc':
-            cuts = list(args.cuts_ms or [])
-            if getattr(args, 'bleed_scene_cuts', None):
-                sc_data = json.loads(Path(args.bleed_scene_cuts).read_text(encoding='utf-8'))
-                cuts.extend(sc_data if isinstance(sc_data, list) else sc_data.get('cuts_ms', []))
+            if _common_mod is not None:
+                cuts = _common_mod.load_cuts_ms(getattr(args, 'bleed_scene_cuts', None), args.cuts_ms)
+            else:
+                cuts = list(args.cuts_ms or [])
+                if getattr(args, 'bleed_scene_cuts', None):
+                    sc_data = json.loads(Path(args.bleed_scene_cuts).read_text(encoding='utf-8'))
+                    cuts.extend(sc_data if isinstance(sc_data, list) else sc_data.get('cuts_ms', []))
             result = audit_timing(
                 Document.read(args.ass, args.encoding), styles=args.styles, cuts_ms=cuts,
                 max_cps=args.max_cps, min_duration_ms=args.min_duration_ms,
@@ -1621,9 +1761,23 @@ def main(argv=None):
                 include_non_dialogue=args.include_non_dialogue,
             )
         elif args.command == 'font-audit':
-            result = audit_fonts(Document.read(args.ass, args.encoding), font_dirs=args.font_dir)
+            result = audit_fonts(
+                Document.read(args.ass, args.encoding),
+                font_dirs=args.font_dir,
+                check_vietnamese=bool(getattr(args, 'check_vietnamese', True)),
+            )
+            if getattr(args, 'only_suspects', False):
+                result = {
+                    'schema': result.get('schema'),
+                    'sha256': result.get('sha256'),
+                    'suspect_items': result.get('suspect_items', []),
+                }
         elif args.command == 'series-audit':
-            result = audit_series(args.ass_files, encoding=args.encoding)
+            result = audit_series(
+                args.ass_files,
+                encoding=args.encoding,
+                only_suspects=bool(getattr(args, 'only_suspects', False)),
+            )
         elif args.command == 'sync-fbf':
             result = sync_fbf_document(
                 Document.read(args.ass, args.encoding),
@@ -1632,6 +1786,8 @@ def main(argv=None):
                 target_style=args.style,
                 output_path=args.output,
                 rounding=args.rounding,
+                force=bool(args.force),
+                source_path=args.ass,
             )
         elif args.command == 'font-subset':
             import font_pack
@@ -1641,11 +1797,18 @@ def main(argv=None):
             )
         elif args.command == 'ass2ttf':
             import font_pack
+            out_ttf_p = Path(args.output).resolve()
+            if out_ttf_p.exists() and not args.force:
+                raise ValueError(f'Output font already exists: {out_ttf_p} (pass --force to overwrite)')
             raw_shapes = json.loads(Path(args.shapes_json).read_text(encoding='utf-8'))
             result = font_pack.compile_ass_shapes_to_ttf(
                 raw_shapes, out_ttf=args.output, family_name=args.family, upem=args.upem,
             )
-        agent_io.emit_json(result, compact=args.compact)
+        max_it = getattr(args, 'max_items', None)
+        emit_kw = {'compact': args.compact}
+        if max_it is not None:
+            emit_kw['max_items'] = max_it
+        agent_io.emit_json(result, **emit_kw)
         if result.get('scope_pass') is False:
             return 2
         if args.command == 'lint-tags' and args.strict and (

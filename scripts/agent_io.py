@@ -41,6 +41,8 @@ _COMPACT_LIST_KEYS = frozenset({
     "overflows",
     "episodes",
     "changed_events",
+    "suspect_items",
+    "outliers",
 })
 
 
@@ -72,6 +74,25 @@ def add_schema_arg(parser) -> None:
     )
 
 
+def add_filter_args(parser) -> None:
+    """Attach --only-suspects and --max-items flags to an argparse parser."""
+    existing = {opt for act in parser._actions for opt in act.option_strings}
+    if "--only-suspects" not in existing:
+        parser.add_argument(
+            "--only-suspects",
+            action="store_true",
+            default=False,
+            help="Return only flagged suspect_items / warnings (token-saving Hybrid 85/15 mode)",
+        )
+    if "--max-items" not in existing:
+        parser.add_argument(
+            "--max-items",
+            type=int,
+            default=None,
+            help="Maximum number of items to include in compact or filtered output",
+        )
+
+
 def compact_payload(
     data: Any,
     max_items: int = 12,
@@ -80,35 +101,45 @@ def compact_payload(
     """Return a token-lean copy of a JSON-serializable payload without breaking list types."""
     drops = _COMPACT_DROP_KEYS if drop_keys is None else frozenset(drop_keys)
     limit = max(1, int(max_items))
+    nested_truncations: list[dict[str, Any]] = []
 
-    def _shrink(obj: Any, depth: int) -> Any:
+    def _shrink(obj: Any, depth: int, path: str) -> Any:
         if isinstance(obj, dict):
             out: dict[str, Any] = {}
             for k, v in obj.items():
                 if k in drops:
                     continue
+                child_path = f"{path}.{k}"
                 if isinstance(v, list) and (k in _COMPACT_LIST_KEYS or len(v) > limit):
                     if len(v) > limit:
-                        out[k] = [_shrink(item, depth + 1) for item in v[:limit]]
+                        out[k] = [_shrink(item, depth + 1, f"{child_path}[{idx}]") for idx, item in enumerate(v[:limit])]
                         out[f"{k}_total"] = len(v)
                         out[f"{k}_truncated"] = len(v) - limit
                     else:
-                        out[k] = [_shrink(item, depth + 1) for item in v]
+                        out[k] = [_shrink(item, depth + 1, f"{child_path}[{idx}]") for idx, item in enumerate(v)]
                 elif isinstance(v, dict) and k in _COMPACT_LIST_KEYS and len(v) > limit:
                     keys = list(v.keys())[:limit]
-                    out[k] = {sk: _shrink(v[sk], depth + 1) for sk in keys}
+                    out[k] = {sk: _shrink(v[sk], depth + 1, f"{child_path}.{sk}") for sk in keys}
                     out[f"{k}_total"] = len(v)
                     out[f"{k}_truncated"] = len(v) - limit
                 else:
-                    out[k] = _shrink(v, depth + 1)
+                    out[k] = _shrink(v, depth + 1, child_path)
             return out
         if isinstance(obj, list):
             if len(obj) > limit and depth > 0:
-                return [_shrink(item, depth + 1) for item in obj[:limit]]
-            return [_shrink(item, depth + 1) for item in obj]
+                nested_truncations.append({
+                    "path": path,
+                    "total": len(obj),
+                    "truncated": len(obj) - limit,
+                })
+                return [_shrink(item, depth + 1, f"{path}[{idx}]") for idx, item in enumerate(obj[:limit])]
+            return [_shrink(item, depth + 1, f"{path}[{idx}]") for idx, item in enumerate(obj)]
         return obj
 
-    return _shrink(data, 0)
+    result = _shrink(data, 0, "$")
+    if nested_truncations and isinstance(result, dict):
+        result["_nested_truncations"] = nested_truncations
+    return result
 
 
 def dump_json(

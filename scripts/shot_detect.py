@@ -24,6 +24,7 @@ from typing import Any, Sequence
 
 _SCDET_TIME_RE = re.compile(r"lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _SCDET_SCORE_RE = re.compile(r"lavfi\.scd\.score:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_ONNX_SESSION_CACHE: dict[tuple[str, int], Any] = {}
 
 
 def parse_ffmpeg_scdet_output(stderr_text: str) -> list[dict[str, Any]]:
@@ -154,7 +155,11 @@ def detect_shots_transnetv2_onnx(
         }
     frames = np.frombuffer(raw[:n_frames * frame_bytes], dtype=np.uint8).reshape(n_frames, 27, 48, 3)
 
-    sess = ort.InferenceSession(str(mpath), providers=["CPUExecutionProvider"])
+    cache_key = (str(mpath), mpath.stat().st_mtime_ns)
+    sess = _ONNX_SESSION_CACHE.get(cache_key)
+    if sess is None:
+        sess = ort.InferenceSession(str(mpath), providers=["CPUExecutionProvider"])
+        _ONNX_SESSION_CACHE[cache_key] = sess
     inp_spec = sess.get_inputs()[0]
     inp_dtype = np.float32 if "float" in str(inp_spec.type).lower() else np.uint8
 
@@ -271,26 +276,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        import agent_io
+        import _common
+        agent_io = _common.load_agent_io()
     except ImportError:
         class _AgentIOFallback:
             @staticmethod
             def add_compact_arg(p):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
+            @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
             @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
             @classmethod
             def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
                 out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
+                sep = (',', ':') if cls.is_compact(compact) else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep), file=out)
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)

@@ -1,5 +1,7 @@
 # Dựng font từ sign và thiết kế dấu Việt
 
+> **Quick-Start**: Việt hóa font gốc theo 2 tầng: Tầng 1 dựng hàng loạt (`font_vi_patch.py plan` → `patch` → `verify`) rồi Tầng 2 tinh chỉnh từng dấu (`font_vi_patch.py tweak --set ... --rebuild --compact`), luôn soi cả sheet thường lẫn sheet `\bord4`.
+
 Đọc khi người dùng cần bộ chữ riêng từ footage, chữ editable bằng font, hoặc glyph/dấu chưa đồng bộ. Dựng giống hình gốc và tìm font tương tự là hai nhiệm vụ khác nhau; yêu cầu dựng từ hình không được thay bằng chọn font gần giống.
 
 ## Kiến trúc 2 Tầng: Việt hóa thô tự động (`M7.1`) → Tinh chỉnh tương tác ([vi-font-refinement.md](vi-font-refinement.md))

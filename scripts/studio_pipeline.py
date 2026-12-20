@@ -21,49 +21,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-try:
-    import agent_io
-except ImportError:
-    class _AgentIOFallback:
-        @staticmethod
-        def add_compact_arg(p):
-            p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
-        @staticmethod
-        def add_schema_arg(p):
-            p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
-
-        @staticmethod
-        def is_compact(flag=False):
-            import os as _os
-            return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
-        @classmethod
-        def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
-            out = stream if stream is not None else sys.stdout
-            if cls.is_compact(compact):
-                print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-            else:
-                print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
-        @classmethod
-        def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-            cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
-            return 0
-
-        @staticmethod
-        def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
-            err = {'code': str(code), 'message': str(message)}
-            if field_path is not None:
-                err['field_path'] = field_path
-            if hint is not None:
-                err['hint'] = hint
-            if schema_cmd is not None:
-                err['schema_cmd'] = schema_cmd
-            print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
-            return int(exit_code)
-
-    agent_io = _AgentIOFallback
+import _common
+agent_io = _common.load_agent_io()
 import re
 import ass_tools
 
@@ -135,23 +94,8 @@ def _check_3d_layoutres_guard(doc: Any, *, strict: bool = False) -> dict[str, An
 
 
 def _load_cuts_ms(cuts_json: str | None, cuts_ms: list[int] | None) -> list[int] | None:
-    merged: list[int] = []
-    if cuts_ms:
-        merged.extend(int(c) for c in cuts_ms)
-    if cuts_json:
-        raw = json.loads(Path(cuts_json).read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            merged.extend(int(round(float(x))) for x in raw)
-        elif isinstance(raw, dict):
-            if isinstance(raw.get("cuts_ms"), list):
-                merged.extend(int(round(float(x))) for x in raw["cuts_ms"])
-            elif isinstance(raw.get("cuts"), list):
-                for item in raw["cuts"]:
-                    if isinstance(item, dict) and "time_ms" in item:
-                        merged.append(int(round(float(item["time_ms"]))))
-                    elif isinstance(item, (int, float)):
-                        merged.append(int(round(float(item))))
-    return sorted(set(merged)) if merged else None
+    merged = _common.load_cuts_ms(cuts_json, cuts_ms)
+    return merged if merged else None
 
 
 def _classify_lint_issues(lint_res: dict[str, Any]) -> tuple[int, int]:
@@ -839,16 +783,37 @@ def run_organize(
 
 
 def _parse_size(val: str) -> tuple[int, int]:
-    parts = val.lower().split("x")
-    if len(parts) != 2:
-        raise argparse.ArgumentTypeError("Use WIDTHxHEIGHT")
     try:
-        w, h = int(parts[0]), int(parts[1])
+        return _common.parse_play_res(val)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("Use integer WIDTHxHEIGHT") from exc
-    if w < 1 or h < 1:
-        raise argparse.ArgumentTypeError("Dimensions must be positive")
-    return w, h
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _collect_qc_suspects(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    suspects: list[dict[str, Any]] = []
+    for name, chk in (summary.get("checks") or {}).items():
+        st = str(chk.get("status", "UNKNOWN")).upper()
+        if st in ("FAIL", "WARN", "UNKNOWN"):
+            sev = "error" if st == "FAIL" else ("warn" if st == "WARN" else "info")
+            score = 1.0 if st == "FAIL" else (0.7 if st == "WARN" else 0.4)
+            suspects.append(_common.make_suspect_item(
+                name,
+                severity=sev,
+                code=f"qc_{name}_{st.lower()}",
+                score=score,
+                evidence=chk,
+                suggested_action=f"Inspect {name} in full_report or rerun targeted CLI",
+            ))
+    return _common.sort_suspect_items(suspects)
+
+
+def _normalize_allowed_fields(raw_vals: list[str] | str | None) -> list[str] | None:
+    if not raw_vals:
+        return None
+    if isinstance(raw_vals, str):
+        raw_vals = [raw_vals]
+    out = [tok.strip() for item in raw_vals for tok in str(item).split(",") if tok.strip()]
+    return out or None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -863,13 +828,14 @@ def main(argv: list[str] | None = None) -> int:
     p_qc.add_argument("--styles", help="Comma-separated style names for timing-qc")
     p_qc.add_argument("--max-vel-ratio", type=float, default=2.0)
     p_qc.add_argument("--compare-baseline", help="Optional baseline .ass for field diff check")
-    p_qc.add_argument("--allowed-fields", help="Comma-separated allowed changed fields for baseline compare")
+    p_qc.add_argument("--allowed-fields", nargs="+", help="Allowed changed fields for baseline compare (comma or space separated)")
     p_qc.add_argument("--skip-overflow", action="store_true", help="Skip libass layout overflow scan")
     p_qc.add_argument("--style-prefix", default="Dial", help="Style prefix for layout overflow scan")
     p_qc.add_argument("--out-dir", help="Directory to write full JSON report")
     p_qc.add_argument("--strict", action="store_true", help="Exit 3 on FAIL verdict")
     agent_io.add_compact_arg(p_qc)
     agent_io.add_schema_arg(p_qc)
+    _common.add_suspect_flags(p_qc)
 
     p_vqa = sub.add_parser("visual-qa", help="One-shot frame extract + libass render + visual sheet + readability")
     p_vqa.add_argument("ass", nargs="?", help="Path to .ass file")
@@ -887,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     p_vqa.add_argument("--force", action="store_true", help="Force re-extraction even if frames cache exists")
     agent_io.add_compact_arg(p_vqa)
     agent_io.add_schema_arg(p_vqa)
+    _common.add_suspect_flags(p_vqa)
 
     p_ser = sub.add_parser("series-qc", help="One-shot multi-episode series-audit + per-episode QC")
     p_ser.add_argument("ass_files", nargs="*", help="Episode .ass files")
@@ -897,6 +864,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ser.add_argument("--fail-on-style-conflict", action="store_true", help="Exit 3 when conflicts or FAIL detected")
     agent_io.add_compact_arg(p_ser)
     agent_io.add_schema_arg(p_ser)
+    _common.add_suspect_flags(p_ser)
 
     p_org = sub.add_parser("organize", help="Organize ASS events into canonical Actor labels and Aegisub folds")
     p_org.add_argument("ass", nargs="?", help="Input .ass file")
@@ -934,6 +902,9 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "schema", False) and args.command in _PIPELINE_SCHEMAS:
             return agent_io.emit_schema(_PIPELINE_SCHEMAS[args.command], compact=args.compact)
 
+        max_it = getattr(args, "max_items", None)
+        only_susp = bool(getattr(args, "only_suspects", False))
+
         if args.command == "qc":
             if not args.ass:
                 return agent_io.emit_error(
@@ -944,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
                     schema_cmd="python3 scripts/studio_pipeline.py qc --schema",
                 )
             styles = [s.strip() for s in args.styles.split(",") if s.strip()] if args.styles else None
-            allowed = [s.strip() for s in args.allowed_fields.split(",") if s.strip()] if args.allowed_fields else None
+            allowed = _normalize_allowed_fields(args.allowed_fields)
             summary, full = run_qc(
                 args.ass,
                 font_dirs=args.font_dir,
@@ -958,8 +929,22 @@ def main(argv: list[str] | None = None) -> int:
                 style_prefix=args.style_prefix,
                 out_dir=args.out_dir,
             )
-            payload = summary if agent_io.is_compact(args.compact) else full
-            agent_io.emit_json(payload, compact=args.compact)
+            suspect_items = _collect_qc_suspects(summary)
+            summary["suspect_items"] = suspect_items
+            full["suspect_items"] = suspect_items
+            if only_susp:
+                payload = {
+                    "schema": summary.get("schema"),
+                    "verdict": summary.get("verdict"),
+                    "suspect_items": suspect_items[:max_it] if max_it else suspect_items,
+                    **({"full_report": summary["full_report"]} if "full_report" in summary else {}),
+                }
+            else:
+                payload = summary if agent_io.is_compact(args.compact) else full
+            emit_kw = {"compact": args.compact}
+            if max_it is not None:
+                emit_kw["max_items"] = max_it
+            agent_io.emit_json(payload, **emit_kw)
             if args.strict and summary["verdict"] == "FAIL":
                 return 3
             return 0
@@ -988,8 +973,31 @@ def main(argv: list[str] | None = None) -> int:
                 strict_3d_headers=args.strict_3d_headers,
                 force=args.force,
             )
-            payload = summary if agent_io.is_compact(args.compact) else full
-            agent_io.emit_json(payload, compact=args.compact)
+            vqa_suspects: list[dict[str, Any]] = []
+            if summary.get("layoutres_3d_warning"):
+                vqa_suspects.append(_common.make_suspect_item(
+                    "layoutres_3d_guard",
+                    severity="error" if args.strict_3d_headers else "warn",
+                    code="missing_3d_headers",
+                    score=1.0,
+                    evidence=summary["layoutres_3d_warning"],
+                    suggested_action="Copy full [Script Info] including LayoutResX/Y and ScaledBorderAndShadow",
+                ))
+            summary["suspect_items"] = vqa_suspects
+            full["suspect_items"] = vqa_suspects
+            if only_susp:
+                payload = {
+                    "schema": summary.get("schema"),
+                    "verdict": summary.get("verdict"),
+                    "suspect_items": vqa_suspects[:max_it] if max_it else vqa_suspects,
+                    **({"full_report": summary["full_report"]} if "full_report" in summary else {}),
+                }
+            else:
+                payload = summary if agent_io.is_compact(args.compact) else full
+            emit_kw = {"compact": args.compact}
+            if max_it is not None:
+                emit_kw["max_items"] = max_it
+            agent_io.emit_json(payload, **emit_kw)
             return 3 if summary["verdict"] == "FAIL" else 0
 
         if args.command == "series-qc":
@@ -1009,8 +1017,32 @@ def main(argv: list[str] | None = None) -> int:
                 skip_overflow=not args.with_overflow,
                 out_dir=args.out_dir,
             )
-            payload = summary if agent_io.is_compact(args.compact) else full
-            agent_io.emit_json(payload, compact=args.compact)
+            ser_suspects: list[dict[str, Any]] = []
+            for st_name in summary.get("conflicting_styles") or []:
+                ser_suspects.append(_common.make_suspect_item(
+                    f"style:{st_name}", severity="error", code="style_conflict", score=1.0,
+                    suggested_action=f"Harmonize Style {st_name!r} across episodes",
+                ))
+            for hm in summary.get("header_mismatches") or []:
+                ser_suspects.append(_common.make_suspect_item(
+                    f"header:{hm}", severity="warn", code=str(hm), score=0.85,
+                    suggested_action="Standardize [Script Info] header across episodes",
+                ))
+            summary["suspect_items"] = ser_suspects
+            full["suspect_items"] = ser_suspects
+            if only_susp:
+                payload = {
+                    "schema": summary.get("schema"),
+                    "verdict": summary.get("verdict"),
+                    "suspect_items": ser_suspects[:max_it] if max_it else ser_suspects,
+                    **({"full_report": summary["full_report"]} if "full_report" in summary else {}),
+                }
+            else:
+                payload = summary if agent_io.is_compact(args.compact) else full
+            emit_kw = {"compact": args.compact}
+            if max_it is not None:
+                emit_kw["max_items"] = max_it
+            agent_io.emit_json(payload, **emit_kw)
             if args.fail_on_style_conflict and summary["verdict"] == "FAIL":
                 return 3
             return 0

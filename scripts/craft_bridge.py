@@ -836,25 +836,38 @@ def render_compare_subcommand(args):
 
     rgba_dir = out_dir / "ass_rgba"
     render_rep = out_dir / "libass_render.json"
-    libass_cmd = [
-        sys.executable, str(scripts_dir / "libass_render.py"),
-        str(Path(args.ass).resolve()),
-        "--size", args.size,
-        "--times-ms", str(time_ms),
-        "--png-dir", str(rgba_dir),
-        "--report", str(render_rep),
-        "--force"
-    ]
-    for fd in (args.font_dir or []):
-        libass_cmd.extend(["--font-dir", fd])
-
-    proc_ass = subprocess.run(libass_cmd, capture_output=True, text=True)
-    if proc_ass.returncode != 0:
-        print(f"Error rendering ASS via libass_render.py: {proc_ass.stderr}", file=sys.stderr)
-        return proc_ass.returncode
-
     ass_png = rgba_dir / f"render_0000_{time_ms}.png"
-    sys.path.insert(0, str(scripts_dir))
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import libass_render
+
+    renderer = None
+    try:
+        size = libass_render.dimensions(args.size)
+        doc = libass_render.Document.read(Path(args.ass).resolve())
+        content = "".join(doc.lines).encode("utf-8")
+        renderer = libass_render.Renderer(size, size, list(args.font_dir or []), None, 0)
+        renderer.load(content)
+        rgba_dir.mkdir(parents=True, exist_ok=True)
+        head, sample = renderer.render(time_ms)
+        renderer.png(head, ass_png)
+        sample["png"] = str(ass_png.resolve())
+        rep_payload = {
+            "ass": str(Path(args.ass).resolve()),
+            "ass_sha256": doc.sha256,
+            "size": list(size),
+            "fonts": renderer.fonts,
+            "diagnostics": renderer.diagnostics(),
+            "samples": [sample],
+        }
+        render_rep.write_text(json.dumps(rep_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except (ValueError, OSError, AttributeError) as exc:
+        print(f"Error rendering ASS via libass_render: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if renderer is not None:
+            renderer.close()
+
     import visual_evidence
     roi_ltrb = None
     if args.roi:
@@ -872,7 +885,8 @@ def render_compare_subcommand(args):
     diff_report = visual_evidence.compare_images(
         ec_png, ass_png, out_dir, roi=roi_ltrb, force=True
     )
-    print(json.dumps(diff_report, indent=2, ensure_ascii=False))
+    aio = _load_agent_io()
+    aio.emit_json(diff_report, compact=bool(getattr(args, "compact", False)))
     return 0
 
 
@@ -880,53 +894,8 @@ def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument("--schema", action="store_true", default=False)
-                p.add_argument("--compact", action="store_true", default=False)
-                if recursive:
-                    for act in p._actions:
-                        if isinstance(act, argparse._SubParsersAction):
-                            for sp in act.choices.values():
-                                sp.add_argument("--schema", action="store_true", default=False)
-                                sp.add_argument("--compact", action="store_true", default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if "--schema" not in toks:
-                    return None
-                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
-                subcmd = None
-                rest = list(toks)
-                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
-                    subcmd = rest.pop(0)
-                unknown = [t for t in rest if t not in ("--schema", "--compact")]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
-                payload = {
-                    "schema": "ass-studio.cli-schema.v1",
-                    "command": cmd_label,
-                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
-                }
-                if sub_act and not subcmd:
-                    payload["subcommands"] = list(sub_act.choices.keys())
-                sep = (",", ":") if "--compact" in rest else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def run_with_compact_stdout(fn, *, compact=False, **_kw):
-                return fn()
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def main(argv=None):

@@ -712,6 +712,69 @@ class TestStudioPipelineAndSync(unittest.TestCase):
             self.assertIn("unknown_checks", ser)
             self.assertIn("layout_overflow", ser["unknown_checks"])
 
+    def test_no_large_onnx_binaries_in_repo(self):
+        oversized = []
+        for p in ROOT.rglob("*.onnx"):
+            if p.is_file() and p.stat().st_size > 1024 * 1024:
+                oversized.append((str(p.relative_to(ROOT)), p.stat().st_size))
+        self.assertEqual(oversized, [], f"Large .onnx binaries must not be committed to the repo: {oversized}")
+
+    def test_no_hardcoded_service_passwords(self):
+        forbidden = (
+            "Sloth" + "StationAlpha",
+            "Sans" + "SerifSloth",
+        )
+        hits = []
+        for sub in ("scripts", "tests", "references"):
+            base = ROOT / sub
+            if not base.is_dir():
+                continue
+            for p in base.rglob("*"):
+                if not p.is_file() or "__pycache__" in p.parts:
+                    continue
+                if p.suffix.lower() not in (".py", ".md", ".sh", ".json", ".yaml", ".yml"):
+                    continue
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                for secret in forbidden:
+                    if secret in txt:
+                        hits.append((str(p.relative_to(ROOT)), secret))
+        self.assertEqual(hits, [], f"Hardcoded service credentials found in repo: {hits}")
+
+    def test_colab_worker_registry_sibling_deps_cover_local_imports(self):
+        import ast
+        import colab_bridge
+
+        local_modules = {p.stem: p.name for p in SCRIPTS_DIR.glob("*.py")}
+        for worker_name, meta in colab_bridge.WORKER_REGISTRY.items():
+            worker_file = (SCRIPTS_DIR / meta["rel_path"]).resolve()
+            self.assertTrue(worker_file.is_file(), f"Missing worker file for {worker_name}: {worker_file}")
+            sibling_deps = set(meta.get("sibling_deps", []))
+            for dep in sibling_deps:
+                self.assertTrue((SCRIPTS_DIR / dep).is_file(), f"Missing sibling_dep {dep} for worker {worker_name}")
+            tree = ast.parse(worker_file.read_text(encoding="utf-8"), filename=str(worker_file))
+            imported_local = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in local_modules:
+                            imported_local.add(local_modules[top])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top in local_modules:
+                        imported_local.add(local_modules[top])
+            # agent_io.py is optionally imported with a standalone fallback in workers
+            required_local = imported_local - {"agent_io.py"}
+            missing = required_local - sibling_deps
+            # Workers that share mesh_track_roto_worker.py only import object_clip_perception in the roto path
+            if worker_name == "mesh-track":
+                missing -= {"object_clip_perception.py", "object_clip_temporal.py", "depctrl_craft.py"}
+            self.assertEqual(
+                missing,
+                set(),
+                f"Colab worker {worker_name!r} imports local scripts not listed in sibling_deps: {sorted(missing)}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

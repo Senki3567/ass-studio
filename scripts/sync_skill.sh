@@ -103,7 +103,7 @@ if (( SKILL_BYTES > 10240 )); then
   echo "ERROR: SKILL.md vượt ngân sách 10240 bytes (hiện tại: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
-python3 -m py_compile "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
+python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
 echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=10240B), core+Track1-3+MCP+Colab scripts compiled"
 
 validate_target_name() {
@@ -364,6 +364,7 @@ fi
 
 PRIMARY_DST="${DEST_PATHS[0]}"
 COMPILE_LIST=(
+  "$PRIMARY_DST/scripts/_common.py"
   "$PRIMARY_DST/scripts/studio_pipeline.py"
   "$PRIMARY_DST/scripts/agent_io.py"
   "$PRIMARY_DST/scripts/ass_studio_mcp.py"
@@ -371,6 +372,8 @@ COMPILE_LIST=(
   "$PRIMARY_DST"/scripts/surface_warp*.py
   "$PRIMARY_DST"/scripts/object_clip*.py
   "$PRIMARY_DST/scripts/ass_organize.py"
+  "$PRIMARY_DST/scripts/font_render.py"
+  "$PRIMARY_DST/scripts/font_outline_utils.py"
   "$PRIMARY_DST"/scripts/font_vi_*.py
 )
 if [[ -f "$PRIMARY_DST/scripts/colab_bridge.py" ]]; then
@@ -392,7 +395,7 @@ SYNC_FILES="$(find "$PRIMARY_DST" -type f | wc -l | tr -d '[:space:]')"
 SYNC_KB="$(du -sk "$PRIMARY_DST" | awk '{print $1}')"
 echo "POST-SYNC OK: $PRIMARY_DST (files=${SYNC_FILES}, size=${SYNC_KB}KB)"
 if [[ "$FULL_SYNC" -eq 0 && "$WITH_COLAB" -eq 0 ]]; then
-  if (( SYNC_FILES > 85 || SYNC_KB >= 5120 )); then
-    echo "WARN: Lean core sync exceeded budget (files=${SYNC_FILES}/85, size=${SYNC_KB}KB/5120KB)" >&2
+  if (( SYNC_FILES > 100 || SYNC_KB >= 5120 )); then
+    echo "WARN: Lean core sync exceeded budget (files=${SYNC_FILES}/100, size=${SYNC_KB}KB/5120KB)" >&2
   fi
 fi

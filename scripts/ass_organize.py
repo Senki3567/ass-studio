@@ -34,62 +34,52 @@ if _SCRIPTS_DIR not in sys.path:
 import ass_tools  # noqa: E402
 
 try:
-    import agent_io  # noqa: E402
+    import _common  # noqa: E402
+    agent_io = _common.load_agent_io()
 except ImportError:
-    class _AgentIOFallback:
-        ENV_VAR = "ASS_STUDIO_COMPACT"
+    try:
+        import agent_io  # noqa: E402
+    except ImportError:
+        class _AgentIOFallback:
+            ENV_VAR = "ASS_STUDIO_COMPACT"
 
-        @staticmethod
-        def is_compact(flag: bool = False) -> bool:
-            raw = os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower()
-            return bool(flag) or raw in ("1", "true", "yes", "on")
+            @staticmethod
+            def is_compact(flag: bool = False) -> bool:
+                return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
 
-        @staticmethod
-        def add_compact_arg(parser) -> None:
-            parser.add_argument(
-                "--compact",
-                action="store_true",
-                default=False,
-                help="Emit compact 1-line JSON summary (or set ASS_STUDIO_COMPACT=1)",
-            )
+            @staticmethod
+            def add_compact_arg(parser) -> None:
+                parser.add_argument("--compact", action="store_true", default=False, help="Emit compact 1-line JSON summary")
 
-        @staticmethod
-        def add_schema_arg(parser) -> None:
-            parser.add_argument(
-                "--schema",
-                action="store_true",
-                default=False,
-                help="Print JSON Schema + minimal example and exit 0",
-            )
+            @staticmethod
+            def add_schema_arg(parser) -> None:
+                parser.add_argument("--schema", action="store_true", default=False, help="Print JSON Schema + minimal example and exit 0")
 
-        @classmethod
-        def emit_json(cls, data, *, compact=False, max_items=12, report_path=None, stream=None):
-            out = stream or sys.stdout
-            if cls.is_compact(compact):
-                text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-            else:
-                text = json.dumps(data, ensure_ascii=False, indent=2)
-            print(text, file=out)
-            return text
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=12, report_path=None, stream=None):
+                out = stream or sys.stdout
+                text = json.dumps(data, ensure_ascii=False, separators=(",", ":") if cls.is_compact(compact) else None, indent=None if cls.is_compact(compact) else 2)
+                print(text, file=out)
+                return text
 
-        @classmethod
-        def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-            cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
-            return 0
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+                return 0
 
-        @staticmethod
-        def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
-            err = {"code": str(code), "message": str(message)}
-            if field_path is not None:
-                err["field_path"] = field_path
-            if hint is not None:
-                err["hint"] = hint
-            if schema_cmd is not None:
-                err["schema_cmd"] = schema_cmd
-            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
-            return int(exit_code)
+            @staticmethod
+            def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
+                err = {"code": str(code), "message": str(message)}
+                if field_path is not None:
+                    err["field_path"] = field_path
+                if hint is not None:
+                    err["hint"] = hint
+                if schema_cmd is not None:
+                    err["schema_cmd"] = schema_cmd
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
+                return int(exit_code)
 
-    agent_io = _AgentIOFallback
+        agent_io = _AgentIOFallback
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +87,11 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 FOLDS_KEY = "_aegi_folddata"
+_DEFAULT_FBF_CLIP_MAX_MS = 60
+_DEFAULT_FOLD_SHADING_ACTORS: dict[str, str] = {
+    "fold-strip": "shade",
+    "fold-shadow": "shadow",
+}
 KNOWN_SECTIONS = frozenset({
     "script info",
     "v4+ styles",
@@ -489,7 +484,13 @@ def _safe_slug(raw: str, fallback: str = "item") -> str:
 # Event Classifier
 # ---------------------------------------------------------------------------
 
-def classify_event(ev: ass_tools.Event, style_hints: dict[str, str] | None = None) -> dict[str, Any]:
+def classify_event(
+    ev: ass_tools.Event,
+    style_hints: dict[str, str] | None = None,
+    *,
+    fbf_clip_max_ms: int = _DEFAULT_FBF_CLIP_MAX_MS,
+    fold_shading_actors: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Classify an ASS Event into the canonical group hierarchy.
 
     Priority:
@@ -594,13 +595,10 @@ def classify_event(ev: ass_tools.Event, style_hints: dict[str, str] | None = Non
         }
 
     # FBF Surface / Non-rigid warp
-    if (eff_tokens & _SURF_TOKENS) or (act_tokens & {"surface", "warp", "tps"}) or actor.casefold() in ("fold-strip", "fold-shadow"):
-        role = None
-        slug_src = actor or style or "warp"
-        if actor.casefold() == "fold-strip":
-            slug_src, role = style or "warp", "shade"
-        elif actor.casefold() == "fold-shadow":
-            slug_src, role = style or "warp", "shadow"
+    fold_actors = fold_shading_actors if fold_shading_actors is not None else _DEFAULT_FOLD_SHADING_ACTORS
+    if (eff_tokens & _SURF_TOKENS) or (act_tokens & {"surface", "warp", "tps"}) or actor.casefold() in fold_actors:
+        role = fold_actors.get(actor.casefold())
+        slug_src = (style or "warp") if role else (actor or style or "warp")
         slug = _safe_slug(slug_src, "warp")
         return {
             "group_key": "03_SURFACE",
@@ -615,7 +613,7 @@ def classify_event(ev: ass_tools.Event, style_hints: dict[str, str] | None = Non
 
     # FBF Object Clip / Mask
     if (eff_tokens & _CLIP_TOKENS) or (act_tokens & _CLIP_TOKENS) or (
-        _VEC_CLIP_RE.search(clean_text) and dur_ms is not None and 0 < dur_ms <= 60
+        _VEC_CLIP_RE.search(clean_text) and dur_ms is not None and 0 < dur_ms <= int(fbf_clip_max_ms)
     ):
         slug = _safe_slug(actor or style or "mask", "mask")
         return {
@@ -714,20 +712,8 @@ def classify_event(ev: ass_tools.Event, style_hints: dict[str, str] | None = Non
 # ---------------------------------------------------------------------------
 
 def _locate_sections(lines: Sequence[str]) -> list[dict[str, Any]]:
-    """Locate ASS sections using the same uuencode-safe guard as ass_tools.Document."""
-    sections: list[dict[str, Any]] = []
-    cur_name = ""
-    for idx, full in enumerate(lines):
-        body = full[:-len(ass_tools.ending(full))] if ass_tools.ending(full) else full
-        stripped = body.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            cand = stripped[1:-1].strip().casefold()
-            if cur_name not in ("fonts", "graphics") or cand in KNOWN_SECTIONS or len(stripped) < 40:
-                if sections:
-                    sections[-1]["end"] = idx
-                sections.append({"name": cand, "header": stripped, "start": idx, "end": len(lines)})
-                cur_name = cand
-    return sections
+    """Locate ASS sections using canonical ass_tools.Document.locate_sections."""
+    return ass_tools.Document.locate_sections(lines)
 
 
 def _parse_extradata_entries(lines: Sequence[str], extradata_sec: dict[str, Any] | None) -> list[dict[str, Any]]:

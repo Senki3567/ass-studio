@@ -2234,175 +2234,11 @@ def generate_per_char_warp(spec):
 
 def generate_fold_shading(spec):
     """Estimate underlying cloth/skin fold illumination and emit ASS strip or shadow-layer lines."""
-    np = _numpy()
-    Image = _imaging()
-    frame_path = Path(spec["frame_png"]).resolve()
-    if not frame_path.is_file():
-        raise ValueError(f"frame_png does not exist: {frame_path}")
-
-    with Image.open(frame_path) as im:
-        rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
-    h_img, w_img = rgb.shape[:2]
-    roi = spec.get("roi") or [0, 0, w_img, h_img]
-    rx, ry, rw, rh = [int(round(float(v))) for v in roi]
-    rx0 = max(0, min(w_img - 1, rx))
-    ry0 = max(0, min(h_img - 1, ry))
-    rx1 = max(rx0 + 1, min(w_img, rx + rw))
-    ry1 = max(ry0 + 1, min(h_img, ry + rh))
-
-    patch = rgb[ry0:ry1, rx0:rx1].copy()
-    inpaint_method = "none"
-    if spec.get("text_mask_png"):
-        mp = Path(spec["text_mask_png"]).resolve()
-        with Image.open(mp) as mim:
-            mask_full = np.asarray(mim.convert("L"))
-        mask_roi = (mask_full[ry0:ry1, rx0:rx1] > 127).astype("uint8") * 255
-        if mask_roi.any():
-            try:
-                import cv2  # type: ignore
-                patch = cv2.inpaint(patch.astype("uint8"), mask_roi, 3, cv2.INPAINT_TELEA).astype(np.float32)
-                inpaint_method = "cv2_telea"
-            except ImportError:
-                inpaint_method = "raw_no_cv2"
-
-    # Rec.709 relative luma field
-    luma = 0.2126 * patch[:, :, 0] + 0.7152 * patch[:, :, 1] + 0.0722 * patch[:, :, 2]
-    ref_luma = float(spec.get("ref_luma") or max(1.0, float(np.percentile(luma, 75))))
-    min_gain = float(spec.get("min_gain", 0.55))
-    max_gain = float(spec.get("max_gain", 1.15))
-    rel = np.clip(luma / max(1.0, ref_luma), min_gain, max_gain)
-
-    mode = str(spec.get("mode", "strip")).lower()
-    style = spec.get("style", "Default")
-    layer = int(spec.get("layer", 0))
-    t0 = int(spec.get("start_ms", 0))
-    t1 = int(spec.get("end_ms", 1000))
-    blur = float(spec.get("blur", 1.2))
-    text = spec.get("text", "")
-    prefix_tags = spec.get("prefix_tags", "")
-
-    if mode == "strip":
-        axis = str(spec.get("axis", "x")).lower()
-        bands = max(1, int(spec.get("bands", 8)))
-        base_rgb = [float(c) for c in spec.get("base_color_rgb", [240, 240, 240])]
-        base_lab = _srgb8_to_oklab(base_rgb)
-        coalesce_de = float(spec.get("coalesce_delta_e", 0.015))
-
-        raw_strips = []
-        span = (rx1 - rx0) if axis == "x" else (ry1 - ry0)
-        for b_idx in range(bands):
-            s0 = int(round(b_idx * span / bands))
-            s1 = int(round((b_idx + 1) * span / bands))
-            if s1 <= s0:
-                continue
-            sub = rel[:, s0:s1] if axis == "x" else rel[s0:s1, :]
-            gain = float(np.mean(sub))
-            mod_lab = (max(0.0, min(1.0, base_lab[0] * gain)), base_lab[1], base_lab[2])
-            mod_rgb = _oklab_to_srgb8(mod_lab)
-            box = [rx0 + s0, ry0, rx0 + s1, ry1] if axis == "x" else [rx0, ry0 + s0, rx1, ry0 + s1]
-            raw_strips.append({"box": box, "gain": gain, "lab": mod_lab, "rgb": mod_rgb})
-
-        merged = []
-        for st in raw_strips:
-            if merged and coalesce_de > 0:
-                prev = merged[-1]
-                de = math.sqrt(sum((a - b) ** 2 for a, b in zip(prev["lab"], st["lab"])))
-                if de < coalesce_de:
-                    if axis == "x":
-                        prev["box"][2] = st["box"][2]
-                    else:
-                        prev["box"][3] = st["box"][3]
-                    continue
-            merged.append(st)
-
-        lines = []
-        strips_out = []
-        for st in merged:
-            bx0, by0, bx1, by1 = st["box"]
-            bgr = format_ass_bgr(st["rgb"])
-            line = (
-                f"Dialogue: {layer},{format_ass_time(t0)},{format_ass_time(t1)},{style},fold-strip,0,0,0,,"
-                f"{{\\1c{bgr}\\blur{blur:.2f}\\clip({bx0},{by0},{bx1},{by1}){prefix_tags}}}{text}"
-            )
-            lines.append(line)
-            strips_out.append({"box": st["box"], "gain": round(st["gain"], 4), "bgr": bgr})
-        return {
-            "schema": "ass-studio.fold-shading.v1",
-            "mode": "strip",
-            "inpaint_method": inpaint_method,
-            "strip_count": len(lines),
-            "strips": strips_out,
-            "lines": lines,
-        }
-
-    if mode == "shadow-layer":
-        thresh = float(spec.get("shadow_threshold", 0.88))
-        shadow_mask = (rel < thresh).astype("uint8") * 255
-        shadow_drawings = []
-        if shadow_mask.any():
-            try:
-                import cv2  # type: ignore
-                contours, _ = cv2.findContours(shadow_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for cnt in contours:
-                    if cv2.contourArea(cnt) < 4.0:
-                        continue
-                    eps_dp = 1.5
-                    approx = cv2.approxPolyDP(cnt, eps_dp, True)
-                    pts = approx.reshape(-1, 2)
-                    if len(pts) < 3:
-                        continue
-                    cmds_str = f"m {int(pts[0][0] + rx0)} {int(pts[0][1] + ry0)} l " + " ".join(
-                        f"{int(p[0] + rx0)} {int(p[1] + ry0)}" for p in pts[1:]
-                    ) + " c"
-                    shadow_drawings.append(cmds_str)
-            except ImportError:
-                ys, xs = np.where(shadow_mask > 0)
-                sx0, sy0, sx1, sy1 = int(xs.min()) + rx0, int(ys.min()) + ry0, int(xs.max()) + rx0 + 1, int(ys.max()) + ry0 + 1
-                shadow_drawings.append(f"m {sx0} {sy0} l {sx1} {sy0} {sx1} {sy1} {sx0} {sy1} c")
-
-        combined_shadow = " ".join(shadow_drawings)
-        clipped_drawing = combined_shadow
-        boolean_used = False
-        bool_warnings = []
-        if combined_shadow and spec.get("warped_drawing"):
-            try:
-                import shape_ops
-                res_bool = shape_ops.boolean_op(
-                    spec["warped_drawing"],
-                    combined_shadow,
-                    "intersection",
-                    fallback_raster=True,
-                )
-                if res_bool.get("drawing"):
-                    clipped_drawing = res_bool["drawing"]
-                    boolean_used = True
-                else:
-                    bool_warnings.append("boolean_intersection_empty_output")
-            except (ImportError, ValueError, RuntimeError) as exc:
-                bool_warnings.append(f"boolean_intersection_failed: {exc}")
-
-        shadow_alpha = int(spec.get("shadow_alpha", 128))
-        shadow_rgb = spec.get("shadow_rgb", [0, 0, 0])
-        shadow_bgr = format_ass_bgr(shadow_rgb)
-        alpha_tag = format_ass_alpha(shadow_alpha)
-        lines = []
-        if clipped_drawing:
-            lines.append(
-                f"Dialogue: {layer},{format_ass_time(t0)},{format_ass_time(t1)},{style},fold-shadow,0,0,0,,"
-                f"{{\\an7\\pos(0,0)\\1c{shadow_bgr}\\1a{alpha_tag}\\bord0\\shad0\\blur{blur:.2f}\\p1{prefix_tags}}}{clipped_drawing}{{\\p0}}"
-            )
-        return {
-            "schema": "ass-studio.fold-shading.v1",
-            "mode": "shadow-layer",
-            "inpaint_method": inpaint_method,
-            "shadow_contours": len(shadow_drawings),
-            "boolean_intersected": boolean_used,
-            "warnings": bool_warnings,
-            "drawing": clipped_drawing,
-            "lines": lines,
-        }
-
-    raise ValueError(f"Unsupported fold-shading mode: {mode!r} (expected 'strip' or 'shadow-layer')")
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import surface_warp_shading
+    return surface_warp_shading.generate_fold_shading(spec)
 
 
 def main(argv=None):
@@ -2532,35 +2368,29 @@ def main(argv=None):
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        import agent_io
+        import _common
+        agent_io = _common.load_agent_io()
     except ImportError:
         class _AgentIOFallback:
             @staticmethod
             def add_compact_arg(p):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
             @staticmethod
             def add_schema_arg(p):
                 p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
-
             @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
             @classmethod
             def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
                 out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
+                sep = (',', ':') if cls.is_compact(compact) else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep), file=out)
             @classmethod
             def emit_schema(cls, schema_dict, *, compact=False, stream=None):
                 cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
                 return 0
-
             @staticmethod
             def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
                 err = {'code': str(code), 'message': str(message)}
@@ -2572,7 +2402,6 @@ def main(argv=None):
                     err['schema_cmd'] = schema_cmd
                 print(json.dumps({'ok': False, 'error': err}, ensure_ascii=False, separators=(',', ':')), file=stream or sys.stderr)
                 return int(exit_code)
-
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)

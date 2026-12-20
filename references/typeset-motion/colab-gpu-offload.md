@@ -9,7 +9,7 @@ Máy local không có NVIDIA GPU chỉ chạy `libass`, `ffmpeg`, `ass_tools.py`
 3. **Mặc định `--gpu T4` + FP16 / ONNX nhẹ**, kèm `--gpu none` (CPU runtime) khi GPU bị giới hạn nặng:
    - `SAM 2.1`: mặc định `tiny`/`small` thay vì `large`.
    - `Qwen3-ForcedAligner-0.6B` & `CoTracker3`: chạy FP16 trên T4; riêng `mesh-track` và `ocr-sr` có fallback CPU chạy được ngay tại máy local.
-4. **Cache weights lên Google Drive (`/content/drive/MyDrive/ass_studio_cache/models`):** tránh tải lại nhiều GB model mỗi lần mở VM.
+4. **Cache weights lên Google Drive (`$ASS_STUDIO_COLAB_CACHE`, mặc định `/content/drive/MyDrive/ass_studio_cache/models`):** tránh tải lại nhiều GB model mỗi lần mở VM.
 
 ---
 
@@ -23,6 +23,7 @@ Máy local không có NVIDIA GPU chỉ chạy `libass`, `ffmpeg`, `ass_tools.py`
 | `depth-surface` | `colab_workers/surface_depth_worker.py` | `Depth Anything V2` (Colab GPU) hoặc PNG depth 8/16-bit local (Blender/AE/Marigold/Metric3D) → point cloud + surface normals + lưới `(Nv, Nu)` | `surface_depth.json` (`ass-studio.surface-depth.v1`) → ăn thẳng vào `surface_warp.py project` (`surface: "depth_mesh"`) |
 | `ocr-sr` | `colab_workers/ocr_sr_sign_scan_worker.py` | `AnimeJaNai` / `Real-CUGAN` ONNX-GPU chỉ trên dải crop `--crop-roi` trước OCR | Ảnh crop nét → `ocr_worker.py` |
 | `sign-scan` | `colab_workers/ocr_sr_sign_scan_worker.py` | Quét frame cắt cảnh (`comic-text-detector` / `PP-OCRv5`) | `sign_candidates.json` |
+| `curved-text` | `colab_workers/ocr_sr_sign_scan_worker.py` | Tách đa giác chữ uốn cong (`DeepSolo` / `Hi-SAM` / `PaddleOCR poly`) thành ribbon | `curved_text_ribbons.json` (`ass-studio.auto-ribbon.v1`) |
 | `param-opt` | `colab_workers/param_opt_worker.py` | Nelder-Mead tối ưu `\pos`, `\fscx/y`, `\frz`, `\blur` bằng `libass` | Tag tối ưu + sai số `dx/dy`, `IoU`, `deltaE` |
 | `embed` / `vector` | `colab_embed_worker.py` / `colab_vector_worker.py` | FontDNA-V2 + DINOv2 / StarVector-1B | `.npz` / `.svg` |
 

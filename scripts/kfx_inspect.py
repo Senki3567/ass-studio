@@ -140,6 +140,40 @@ def inspect_document(document):
     risks.append({'code': 'lua_not_executed',
                   'detail': 'Dynamic expressions, include files, output count and rendered appearance require the actual Automation runtime.'})
 
+    suspect_items = []
+    for rec in clocks:
+        if rec.get('warning'):
+            suspect_items.append({
+                'id': f"clock:line:{rec['line']}",
+                'severity': 'error',
+                'score': float(max(1, rec.get('k_minus_cue_ms', 0))),
+                'reason': rec['warning'],
+                'line': rec['line'],
+                'style': rec['style'],
+                'k_minus_cue_ms': rec.get('k_minus_cue_ms'),
+            })
+        elif rec.get('time_error'):
+            suspect_items.append({
+                'id': f"time:line:{rec['line']}",
+                'severity': 'error',
+                'score': 500.0,
+                'reason': 'invalid_timestamp',
+                'line': rec['line'],
+                'detail': rec['time_error'],
+            })
+    for r in risks:
+        if r['code'] == 'lua_not_executed':
+            continue
+        sev = 'error' if r['code'] in ('karaoke_clock_overrun', 'components_without_source_candidate') else 'warn'
+        suspect_items.append({
+            'id': f"risk:{r['code']}",
+            'severity': sev,
+            'score': 100.0 if sev == 'error' else 40.0,
+            'reason': r['code'],
+            'detail': r['detail'],
+        })
+    suspect_items.sort(key=lambda x: (0 if x['severity'] == 'error' else 1, -float(x['score']), x['id']))
+
     return {
         'sha256': document.sha256,
         'bytes': len(document.raw),
@@ -156,6 +190,8 @@ def inspect_document(document):
         },
         'karaoke_clocks': clocks,
         'risks': risks,
+        'suspect_count': len(suspect_items),
+        'suspect_items': suspect_items,
         'limitations': [
             'Does not execute templates, code, mixins, includes or export filters.',
             'Does not predict generated line count or validate visual composition.',
@@ -173,46 +209,8 @@ def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument('--schema', action='store_true', default=False)
-                p.add_argument('--compact', action='store_true', default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if '--schema' not in toks:
-                    return None
-                unknown = [t for t in toks if t not in ('--schema', '--compact')]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                payload = {
-                    'schema': 'ass-studio.cli-schema.v1',
-                    'command': script_name,
-                    'required_args': ['ass'],
-                    'optional_flags': ['--encoding', '--pretty', '--schema', '--compact'],
-                    'minimal_example': (examples or {}).get(None, f'python3 scripts/{script_name} ep.ass --compact'),
-                }
-                sep = (',', ':') if '--compact' in toks else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def is_compact(flag=False):
-                return bool(flag)
-
-            @staticmethod
-            def emit_json(data, *, compact=False, **_kw):
-                sep = (',', ':') if compact else None
-                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def main(argv=None):
@@ -221,6 +219,12 @@ def main(argv=None):
     parser.add_argument('ass', help='ASS file to inspect; it is never modified')
     parser.add_argument('--encoding', help='Input encoding when BOM/UTF-8 detection is insufficient')
     parser.add_argument('--pretty', action='store_true', help='Indent JSON output')
+    parser.add_argument('--only-warnings', action='store_true', default=False,
+                        help='Keep only karaoke_clocks with warnings/time_error and suspect_items')
+    parser.add_argument('--only-suspects', action='store_true', default=False,
+                        help='Emit only suspect_items and summary counts')
+    parser.add_argument('--limit', '--max-items', dest='limit', type=int, default=0,
+                        help='Cap listed karaoke_clocks / suspect_items (0 = unlimited)')
     aio.add_agent_flags(parser)
 
     schema_rc = aio.maybe_emit_schema(
@@ -238,8 +242,23 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
+
+    limit = int(getattr(args, 'limit', 0) or 0)
+    if args.only_warnings:
+        result['karaoke_clocks'] = [c for c in result['karaoke_clocks'] if c.get('warning') or c.get('time_error')]
+    if limit > 0:
+        result['karaoke_clocks'] = result['karaoke_clocks'][:limit]
+        result['suspect_items'] = result['suspect_items'][:limit]
+    if args.only_suspects:
+        result = {
+            'sha256': result['sha256'],
+            'counts': result['counts'],
+            'suspect_count': result['suspect_count'],
+            'suspect_items': result['suspect_items'],
+        }
+
     if aio.is_compact(args.compact):
-        aio.emit_json(result, compact=True)
+        aio.emit_json(result, compact=True, max_items=limit or 12)
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2 if args.pretty else None,
                          sort_keys=True))

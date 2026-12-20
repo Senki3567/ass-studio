@@ -260,7 +260,13 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_schema_arg(parser)
 
     if argv is None and os.environ.get("ASS_WORKER_ARGS"):
-        argv = json.loads(os.environ["ASS_WORKER_ARGS"])
+        try:
+            parsed_env = json.loads(os.environ["ASS_WORKER_ARGS"])
+        except json.JSONDecodeError as exc:
+            return agent_io.emit_error("invalid_worker_args", f"Malformed ASS_WORKER_ARGS JSON: {exc}")
+        if not isinstance(parsed_env, list):
+            return agent_io.emit_error("invalid_worker_args", "ASS_WORKER_ARGS must be a JSON array of CLI strings")
+        argv = [str(x) for x in parsed_env]
     args = parser.parse_args(argv)
     if args.schema:
         return agent_io.emit_schema(PARAM_OPT_SCHEMA, compact=args.compact)

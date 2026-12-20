@@ -1204,12 +1204,16 @@ def verify_rgba_renders(before_bytes, after_bytes, times_ms, ref_res, font_dirs,
 
 def _parse_res(value):
     try:
-        w, h = map(int, value.lower().split('x'))
-    except ValueError as exc:
-        raise ValueError(f'Invalid --ref-res {value!r}; expected WIDTHxHEIGHT') from exc
-    if w < 1 or h < 1:
-        raise ValueError('--ref-res dimensions must be positive')
-    return (w, h)
+        import _common
+        return _common.parse_play_res(value)
+    except ImportError:
+        try:
+            w, h = map(int, value.lower().split('x'))
+        except ValueError as exc:
+            raise ValueError(f'Invalid --ref-res {value!r}; expected WIDTHxHEIGHT') from exc
+        if w < 1 or h < 1:
+            raise ValueError('--ref-res dimensions must be positive')
+        return (w, h)
 
 
 def _parse_layer_csv(value):
@@ -1246,36 +1250,29 @@ def main(argv=None):
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        import agent_io
+        import _common
+        agent_io = _common.load_agent_io()
     except ImportError:
-        class _AgentIOFallback:
-            @staticmethod
-            def add_compact_arg(p):
-                p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
-            @staticmethod
-            def add_schema_arg(p):
-                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
-
-            @staticmethod
-            def is_compact(flag=False):
-                import os as _os
-                return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
-            @classmethod
-            def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
-                out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
-            @classmethod
-            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-                cls.emit_json(schema_dict, compact=compact, stream=stream)
-                return 0
-
-        agent_io = _AgentIOFallback
+        try:
+            import agent_io
+        except ImportError:
+            class _MinimalAgentIO:
+                @staticmethod
+                def add_compact_arg(p): p.add_argument('--compact', action='store_true', default=False)
+                @staticmethod
+                def add_schema_arg(p): p.add_argument('--schema', action='store_true', default=False)
+                @staticmethod
+                def is_compact(flag=False): return bool(flag)
+                @classmethod
+                def emit_json(cls, data, *, compact=False, **_kw):
+                    print(json.dumps(data, ensure_ascii=False, indent=None if compact else 2, separators=(',', ':') if compact else None))
+                @classmethod
+                def emit_schema(cls, sd, *, compact=False, **_kw): cls.emit_json(sd, compact=compact); return 0
+                @staticmethod
+                def emit_error(code, message, *, exit_code=2, **_kw):
+                    print(json.dumps({'ok': False, 'error': {'code': code, 'message': message}}, ensure_ascii=False, separators=(',', ':')), file=sys.stderr)
+                    return int(exit_code)
+            agent_io = _MinimalAgentIO
 
     _schema_doc = {
         'schema': 'ass-studio.cli-schema.v1',
@@ -1285,7 +1282,7 @@ def main(argv=None):
             '--max-px-err', '--keep-fbf-actor', '--keep-fbf-layer', '--max-gap-ms',
             '--verify-rgba', '--ref-res', '--max-mae', '--font-dir', '--verify-samples',
             '--prune-invisible', '--prune-mode', '--coalesce-gradients', '--report',
-            '--force', '--compact', '--schema',
+            '--only-suspects', '--max-items', '--force', '--compact', '--schema',
         ],
         'minimal_example': 'python3 scripts/ass_optimize.py --input ep_fbf.ass --output ep_opt.ass --verify-rgba --force --compact',
     }
@@ -1298,6 +1295,8 @@ def main(argv=None):
     parser.add_argument('--force', action='store_true', help='Overwrite existing output/report')
     agent_io.add_compact_arg(parser)
     agent_io.add_schema_arg(parser)
+    if hasattr(agent_io, 'add_filter_args'):
+        agent_io.add_filter_args(parser)
     args = parser.parse_args(raw_argv)
     if getattr(args, 'schema', False):
         return agent_io.emit_schema(_schema_doc, compact=args.compact)
@@ -1364,16 +1363,36 @@ def main(argv=None):
             report['verification'] = vrep
             verify_passed = vrep['passed']
 
+        suspect_items = []
+        vrep = report.get('verification')
+        if isinstance(vrep, dict) and not vrep.get('passed', True):
+            suspect_items.append({
+                'id': 'verification',
+                'severity': 'error',
+                'code': 'rgba_mae_exceeded',
+                'score': float(vrep.get('max_mae', 1.0)),
+                'evidence': {'max_mae': vrep.get('max_mae'), 'threshold': args.max_mae},
+                'suggested_action': 'Tighten --max-px-err or exclude actor via --keep-fbf-actor',
+            })
+        report['suspect_items'] = suspect_items
+
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(new_bytes)
         if rep_path is not None:
             rep_path.parent.mkdir(parents=True, exist_ok=True)
             rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        agent_io.emit_json(report, compact=args.compact, report_path=rep_path)
+        out_payload = (
+            {'schema': report.get('schema'), 'input': str(src), 'output': str(dst), 'suspect_items': suspect_items}
+            if getattr(args, 'only_suspects', False)
+            else report
+        )
+        emit_kw = {'compact': args.compact, 'report_path': rep_path}
+        if getattr(args, 'max_items', None) is not None:
+            emit_kw['max_items'] = args.max_items
+        agent_io.emit_json(out_payload, **emit_kw)
         return 0 if verify_passed else 3
     except (ValueError, OSError, KeyError, re.error) as exc:
-        print(f'ERROR: {exc}', file=sys.stderr)
-        return 2
+        return agent_io.emit_error('optimize_error', str(exc), exit_code=2)
 
 
 if __name__ == '__main__':

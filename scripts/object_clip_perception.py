@@ -16,6 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _common  # noqa: E402
 from depctrl_craft import format_ass_time  # noqa: E402
 from object_clip_temporal import _IMAGE_EXTS, _compute_dis_flow, _cv2_np  # noqa: E402
 
@@ -23,11 +24,31 @@ from object_clip_temporal import _IMAGE_EXTS, _compute_dis_flow, _cv2_np  # noqa
 SUPPORTED_ARCHS = ("auto", "birefnet", "isnetis")
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
+_ONNX_SESSION_CACHE: dict[tuple[str, int, tuple[str, ...]], Any] = {}
+
+
+def get_onnx_session(model_path: str | Path, *, providers: Sequence[str] = ("CPUExecutionProvider",)) -> Any:
+    """Return a cached onnxruntime.InferenceSession keyed by (resolved_path, mtime_ns, providers)."""
+    try:
+        import onnxruntime as ort  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "onnxruntime is required for ONNX inference. Install with: pip install onnxruntime"
+        ) from exc
+    mpath = Path(model_path).resolve()
+    if not mpath.is_file():
+        raise FileNotFoundError(f"ONNX model not found: {mpath}")
+    prov_tuple = tuple(str(p) for p in providers)
+    key = (str(mpath), mpath.stat().st_mtime_ns, prov_tuple)
+    sess = _ONNX_SESSION_CACHE.get(key)
+    if sess is None:
+        sess = ort.InferenceSession(str(mpath), providers=list(prov_tuple))
+        _ONNX_SESSION_CACHE[key] = sess
+    return sess
 
 
 def _clamp_roi(roi: Sequence[int] | None, w: int, h: int) -> tuple[int, int, int, int]:
-    from object_clip import _clamp_roi as _impl
-    return _impl(roi, w, h)
+    return _common.clamp_roi(roi, w, h)
 
 
 def _parse_roi_tokens(raw: Sequence[str] | str | None) -> tuple[int, int, int, int] | None:
@@ -297,7 +318,7 @@ def segment_frames_onnx(
     from motion_track import discover_frames
 
     records = discover_frames(frames_dir, fallback_fps=fps)
-    sess = ort.InferenceSession(str(mpath), providers=["CPUExecutionProvider"])
+    sess = get_onnx_session(mpath)
     resolved_arch = detect_model_arch(mpath, arch=arch, session=sess)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1)) if dilate_px > 0 else None
     thresh_u8 = int(round(max(0.0, min(1.0, float(threshold))) * 255.0))
@@ -460,7 +481,7 @@ def detect_anime_parts_onnx(
     import numpy as np
 
     h, w = bgr_image.shape[:2]
-    sess = ort.InferenceSession(str(mpath), providers=["CPUExecutionProvider"])
+    sess = get_onnx_session(mpath)
     inp_meta = sess.get_inputs()[0]
     shape = getattr(inp_meta, "shape", None)
     net_h = int(input_size)
@@ -832,8 +853,7 @@ def run_discover(
     # 2. Optional BiRefNet-ToonOut / ISNetIS ONNX foreground mask proposals
     if model_path and Path(model_path).is_file():
         try:
-            import onnxruntime as ort  # type: ignore[import-not-found]
-            sess = ort.InferenceSession(str(Path(model_path).resolve()), providers=["CPUExecutionProvider"])
+            sess = get_onnx_session(model_path)
             resolved_arch = detect_model_arch(model_path, arch=arch, session=sess)
             fg_m = segment_frame_onnx(ref_bgr, sess, arch=resolved_arch, threshold=0.5, model_path=model_path)
             sources_used.append(f"onnx_seg:{resolved_arch}")
@@ -1262,6 +1282,56 @@ def evaluate_subject_quality_gate(
         warnings.append(f"vertex_budget_exceeded: {len(vertex_over_budget)} frames > {max_vertices} vertices")
         agent_hints.append("Use --vector-backend bezier with --sign-roi adaptive simplification or increase --epsilon.")
 
+    suspect_items: list[dict[str, Any]] = []
+    for fi in oob_frames:
+        suspect_items.append({
+            "kind": "oob_frame",
+            "severity": "error",
+            "score": 1.0,
+            "frame": fi,
+            "message": f"frame {fi}: mask bbox outside PlayRes {prx}x{pry}",
+        })
+    for fi in empty_spikes:
+        suspect_items.append({
+            "kind": "empty_spike",
+            "severity": "warning",
+            "score": 0.85,
+            "frame": fi,
+            "message": f"frame {fi}: 1-frame mask dropout between active frames",
+        })
+    for fi in low_iou_frames:
+        suspect_items.append({
+            "kind": "low_iou",
+            "severity": "warning",
+            "score": 0.80,
+            "frame": fi,
+            "message": f"frame {fi}: mid-span IoU below 0.30",
+        })
+    for fi in roi_flood_frames:
+        suspect_items.append({
+            "kind": "roi_flood",
+            "severity": "warning",
+            "score": 0.75,
+            "frame": fi,
+            "message": f"frame {fi}: mask fills >=90% of sign_roi",
+        })
+    for fi in vertex_over_budget:
+        suspect_items.append({
+            "kind": "vertex_budget_exceeded",
+            "severity": "warning",
+            "score": 0.65,
+            "frame": fi,
+            "message": f"frame {fi}: vertex count exceeded {max_vertices}",
+        })
+    suspect_items.sort(key=lambda x: (-float(x.get("score", 0.0)), int(x.get("frame", 0))))
+    suspect_frames = sorted({int(item["frame"]) for item in suspect_items})
+    zoom_audit_cmd = (
+        "python3 scripts/visual_evidence.py burn-ass <video> <candidate.ass> "
+        f"--audit-frames {' '.join(str(f) for f in suspect_frames[:8])} --zoom 2 --out-dir audit/ --compact"
+        if suspect_frames
+        else None
+    )
+
     status = "FAIL" if hard_fail else ("WARN" if warnings else "PASS")
     return {
         "status": status,
@@ -1273,6 +1343,9 @@ def evaluate_subject_quality_gate(
         "roi_flood_frames": roi_flood_frames,
         "vertex_over_budget_frames": vertex_over_budget,
         "gated_background_frames": gated_bg_frames,
+        "suspect_frames": suspect_frames,
+        "suspect_items": suspect_items,
+        "zoom_audit_cmd": zoom_audit_cmd,
         "iou_prev_min": round(ious_sorted[0], 4) if ious_sorted else None,
         "iou_prev_p05": round(p05_iou, 4) if p05_iou is not None else None,
         "area_jitter_p95": round(p95_jitter, 4),

@@ -1,5 +1,7 @@
 # Render và hiệu suất softsub
 
+> **Quick-Start**: Ưu tiên giảm tổng diện tích bitmap `libass`, tránh `\t(\blur)` đổi từng frame (dùng cross-fade `\alpha` 2 lớp tĩnh) · tối ưu FBF với `ass_optimize.py --verify-rgba --compact` · chẩn đoán giật bằng `bisect-to-isolate` và `libass_render.py --summary-stats`.
+
 ## Mô hình chi phí cần dùng
 
 libass xuất các bitmap alpha và màu để player blend lên video. Tổng diện tích bitmap là chỉ số quan trọng; số event/byte ASS không đủ kết luận. **Phân lớp chi phí thuộc tính `libass`**: *rẻ* (`\pos`, `\frz`, `\alpha`, rect `\clip`) · *đắt* (`\blur`/`\be` biến thiên theo frame, `\bord` lớn động, `\p` nhiều đỉnh, vector `\clip` đổi từng frame) · *bậc hai* (chồng nhiều lớp blur). Khi cần animate độ mờ, ưu tiên **Static-Layer Alpha Cross-Fade** (cross-fade `\alpha` giữa 1 lớp nét tĩnh và 1 lớp pre-blurred tĩnh thay vì chạy `\t(\blur)` mỗi frame phá bitmap cache). Khi chẩn đoán lag, dùng **`bisect-to-isolate`** (tắt nửa số layer/style/khoảng event) và soi `0.25×` slow-mo / 6 frame đầu-cuối tween. Nguồn giải thích: [arch1t3cht — renderer internals](https://gist.github.com/arch1t3cht/8cb1793beb72d30e334c7c46ff8c1080).

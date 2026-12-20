@@ -59,6 +59,8 @@ except ImportError:
     agent_io = _AgentIOFallback
 
 
+DEFAULT_CACHE_DIR = os.environ.get("ASS_STUDIO_COLAB_CACHE", "/content/drive/MyDrive/ass_studio_cache/models")
+
 AUDIO_WORKER_SCHEMA: dict[str, Any] = {
     "schema": "ass-studio.cli-schema.v1",
     "command": "colab_workers/audio_align_worker.py",
@@ -109,7 +111,7 @@ def run_audio_alignment(
     skip_bgm_sep: bool = False,
     bgm_model: str = "model_vocals_mel_band_roformer_sdr_8.42.ckpt",
     diarize: bool = False,
-    cache_dir: str = "/content/drive/MyDrive/ass_studio_cache/models",
+    cache_dir: str = DEFAULT_CACHE_DIR,
     device: str = "auto",
     fp16: bool = True,
 ) -> dict[str, Any]:
@@ -255,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-bgm-sep", action="store_true", help="Skip MelBandRoformer vocal separation (saves quota on clean audio)")
     parser.add_argument("--bgm-model", default="model_vocals_mel_band_roformer_sdr_8.42.ckpt", help="audio-separator model checkpoint name")
     parser.add_argument("--diarize", action="store_true", help="Run advisory pyannote speaker clustering")
-    parser.add_argument("--cache-dir", default="/content/drive/MyDrive/ass_studio_cache/models")
+    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--fp16", action="store_true", default=True)
     parser.add_argument("--output", help="Output audio_evidence.json path")
@@ -264,7 +266,13 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_schema_arg(parser)
 
     if argv is None and os.environ.get("ASS_WORKER_ARGS"):
-        argv = json.loads(os.environ["ASS_WORKER_ARGS"])
+        try:
+            parsed_env = json.loads(os.environ["ASS_WORKER_ARGS"])
+        except json.JSONDecodeError as exc:
+            return agent_io.emit_error("invalid_worker_args", f"Malformed ASS_WORKER_ARGS JSON: {exc}")
+        if not isinstance(parsed_env, list):
+            return agent_io.emit_error("invalid_worker_args", "ASS_WORKER_ARGS must be a JSON array of CLI strings")
+        argv = [str(x) for x in parsed_env]
     args = parser.parse_args(argv)
     if args.schema:
         return agent_io.emit_schema(AUDIO_WORKER_SCHEMA, compact=args.compact)

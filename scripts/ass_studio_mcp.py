@@ -20,47 +20,29 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 try:
-    import agent_io
+    import _common
+    agent_io = _common.load_agent_io()
 except ImportError:
-    class _AgentIOFallback:
-        @staticmethod
-        def add_compact_arg(p):
-            p.add_argument("--compact", action="store_true", help="Emit compact JSON summary")
+    try:
+        import agent_io
+    except ImportError:
+        class _MinimalAgentIO:
+            @staticmethod
+            def add_compact_arg(p): p.add_argument("--compact", action="store_true", default=False)
+            @staticmethod
+            def add_schema_arg(p): p.add_argument("--schema", action="store_true", default=False)
+            @staticmethod
+            def is_compact(flag=False): return bool(flag)
+            @classmethod
+            def emit_json(cls, data, *, compact=False, **_kw):
+                print(json.dumps(data, ensure_ascii=False, indent=None if compact else 2, separators=(",", ":") if compact else None))
+            @staticmethod
+            def emit_error(code, message, *, exit_code=2, **_kw):
+                print(json.dumps({"ok": False, "error": {"code": code, "message": message}}, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
+                return int(exit_code)
+        agent_io = _MinimalAgentIO
 
-        @staticmethod
-        def add_schema_arg(p):
-            p.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
-
-        @staticmethod
-        def is_compact(flag=False):
-            return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
-
-        @classmethod
-        def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
-            out = stream if stream is not None else sys.stdout
-            if cls.is_compact(compact):
-                print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=out)
-            else:
-                print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
-        @classmethod
-        def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-            cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
-            return 0
-
-        @staticmethod
-        def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
-            err = {"code": str(code), "message": str(message)}
-            if field_path is not None:
-                err["field_path"] = field_path
-            if hint is not None:
-                err["hint"] = hint
-            if schema_cmd is not None:
-                err["schema_cmd"] = schema_cmd
-            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
-            return int(exit_code)
-
-    agent_io = _AgentIOFallback
+_MAX_ERR_OUTPUT_CHARS = 4000
 
 
 TOOL_CATALOG: dict[str, dict[str, Any]] = {
@@ -69,8 +51,12 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["qc", "series_qc", "lint_tags", "timing_qc", "font_audit", "compare", "probe_env"],
     },
     "ass_edit": {
-        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, or organize Actor taxonomy & Aegisub folds.",
-        "actions": ["inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds"],
+        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, or search/download subtitle archives.",
+        "actions": [
+            "inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf",
+            "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds",
+            "subs_search", "subs_anime", "subs_episode", "subs_download",
+        ],
     },
     "ass_visual": {
         "description": "Visual QA pipeline, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and 1-shot preview burn + 2x ROI crop.",
@@ -165,6 +151,12 @@ def _resolve_cli_python() -> str:
     return _CLI_PYTHON_CACHE
 
 
+def _truncate_text(text: str, limit: int = _MAX_ERR_OUTPUT_CHARS) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit] + f"... [truncated {len(text) - limit} chars]", True
+
+
 def _run_cli(script_name: str, argv: list[str], *, compact: bool = True, inject_compact_flag: bool = True) -> str:
     script_path = (SCRIPTS_DIR / script_name).resolve()
     if not script_path.is_file() or script_path.parent != SCRIPTS_DIR.resolve():
@@ -189,16 +181,21 @@ def _run_cli(script_name: str, argv: list[str], *, compact: bool = True, inject_
                 parsed = json.loads(stdout)
                 return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
             except json.JSONDecodeError:
-                return json.dumps({"ok": True, "stdout": stdout, "returncode": 0}, ensure_ascii=False, separators=(",", ":"))
+                out_c, trunc = _truncate_text(stdout)
+                return json.dumps({"ok": True, "stdout": out_c, "stdout_truncated": trunc, "returncode": 0}, ensure_ascii=False, separators=(",", ":"))
         return json.dumps({"ok": True, "returncode": 0}, ensure_ascii=False, separators=(",", ":"))
+    stderr_c, stderr_trunc = _truncate_text(stderr)
+    stdout_c, stdout_trunc = _truncate_text(stdout)
     if stdout:
         try:
             parsed = json.loads(stdout)
             if isinstance(parsed, dict):
                 parsed.setdefault("ok", False)
                 parsed.setdefault("returncode", proc.returncode)
-                if stderr:
-                    parsed.setdefault("stderr", stderr)
+                if stderr_c:
+                    parsed.setdefault("stderr", stderr_c)
+                    if stderr_trunc:
+                        parsed.setdefault("stderr_truncated", True)
                 return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
         except json.JSONDecodeError:
             pass
@@ -210,11 +207,12 @@ def _run_cli(script_name: str, argv: list[str], *, compact: bool = True, inject_
                 return json.dumps(parsed_err, ensure_ascii=False, separators=(",", ":"))
         except json.JSONDecodeError:
             pass
-    return json.dumps(
-        {"ok": False, "returncode": proc.returncode, "stderr": stderr, "stdout": stdout},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    err_payload: dict[str, Any] = {"ok": False, "returncode": proc.returncode, "stderr": stderr_c, "stdout": stdout_c}
+    if stderr_trunc:
+        err_payload["stderr_truncated"] = True
+    if stdout_trunc:
+        err_payload["stdout_truncated"] = True
+    return json.dumps(err_payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def dispatch_ass_qc(
@@ -261,7 +259,7 @@ def dispatch_ass_qc(
         if compare_baseline:
             argv.extend(["--compare-baseline", compare_baseline])
         if allowed_fields:
-            argv.extend(["--allowed-fields", ",".join(allowed_fields)])
+            argv.extend(["--allowed-fields", *allowed_fields])
         if skip_overflow:
             argv.append("--skip-overflow")
         if style_prefix:
@@ -350,6 +348,10 @@ def dispatch_ass_edit(
     title: str | None = None,
     lines: str | None = None,
     collapsed: bool = True,
+    query: str | None = None,
+    aid: int | str | None = None,
+    eid: int | str | None = None,
+    fid: int | str | None = None,
     strict: bool = False,
     force: bool = False,
     compact: bool = True,
@@ -374,6 +376,8 @@ def dispatch_ass_edit(
         argv = ["sync-fbf", ass_path, "--offset-frames", str(offset_frames), "--fps", str(fps), "--rounding", rounding, "--output", output_path]
         if style:
             argv.extend(["--style", style])
+        if force:
+            argv.append("--force")
         return _run_cli("ass_tools.py", argv, compact=compact)
     if action == "font_subset":
         if not ass_path or not font_dirs or not out_dir:
@@ -387,7 +391,10 @@ def dispatch_ass_edit(
     if action == "ass2ttf":
         if not shapes_json or not family or not output_path:
             return _err_json("missing_arg", "shapes_json, family, and output_path are required for ass2ttf", field_path="$")
-        return _run_cli("ass_tools.py", ["ass2ttf", "--shapes-json", shapes_json, "--family", family, "--output", output_path, "--upem", str(upem)], compact=compact)
+        argv = ["ass2ttf", "--shapes-json", shapes_json, "--family", family, "--output", output_path, "--upem", str(upem)]
+        if force:
+            argv.append("--force")
+        return _run_cli("ass_tools.py", argv, compact=compact)
     if action == "organize":
         if not ass_path or not output_path:
             return _err_json("missing_arg", "ass_path and output_path are required for organize", field_path="$")
@@ -424,6 +431,23 @@ def dispatch_ass_edit(
         if force:
             argv.append("--force")
         return _run_cli("ass_organize.py", argv, compact=compact)
+    if action == "subs_search":
+        if not query:
+            return _err_json("missing_arg", "query is required for subs_search", field_path="$.query")
+        return _run_cli("typesetting_subs.py", ["search", query], compact=compact)
+    if action == "subs_anime":
+        if aid is None:
+            return _err_json("missing_arg", "aid is required for subs_anime", field_path="$.aid")
+        return _run_cli("typesetting_subs.py", ["anime", str(aid)], compact=compact)
+    if action == "subs_episode":
+        if eid is None:
+            return _err_json("missing_arg", "eid is required for subs_episode", field_path="$.eid")
+        return _run_cli("typesetting_subs.py", ["episode", str(eid)], compact=compact)
+    if action == "subs_download":
+        if fid is None:
+            return _err_json("missing_arg", "fid is required for subs_download", field_path="$.fid")
+        argv = ["download", str(fid), "--output", output_path or out_dir or "."]
+        return _run_cli("typesetting_subs.py", argv, compact=compact)
     # optimize
     if not ass_path or not output_path:
         return _err_json("missing_arg", "ass_path and output_path are required for optimize", field_path="$")
@@ -866,17 +890,18 @@ def dispatch_ass_colab(
     gpu: str = "T4",
     mode: str = "ephemeral",
     worker_args: list[str] | None = None,
-    drive_cache: str = "/content/drive/MyDrive/ass_studio_cache/models",
+    drive_cache: str | None = None,
     dry_run: bool = False,
     compact: bool = True,
 ) -> str:
     bad = _require_action("ass_colab", action)
     if bad:
         return bad
+    resolved_cache = drive_cache or os.environ.get("ASS_STUDIO_COLAB_CACHE", "/content/drive/MyDrive/ass_studio_cache/models")
     if action == "status":
         return _run_cli("colab_bridge.py", ["status"], compact=compact)
     if action == "start_gpu":
-        argv = ["start", "--session", session, "--gpu", gpu, "--drive-cache", drive_cache]
+        argv = ["start", "--session", session, "--gpu", gpu, "--drive-cache", resolved_cache]
         if dry_run:
             argv.append("--dry-run")
         return _run_cli("colab_bridge.py", argv, compact=compact)
@@ -898,7 +923,7 @@ def dispatch_ass_colab(
         "run_vector": "vector",
     }
     worker = worker_map[action]
-    argv = ["run", worker, "--mode", mode, "--gpu", gpu, "--session", session, "--drive-cache", drive_cache]
+    argv = ["run", worker, "--mode", mode, "--gpu", gpu, "--session", session, "--drive-cache", resolved_cache]
     if dry_run:
         argv.append("--dry-run")
     if worker_args:
@@ -915,222 +940,16 @@ def create_mcp_server():
         from mcp.server.fastmcp import FastMCP as _ServerCls
 
     mcp2 = _ServerCls("ass-studio")
-
-    @mcp2.tool(description=TOOL_CATALOG["ass_qc"]["description"])
-    def ass_qc(
-        action: str,
-        ass_path: str | None = None,
-        ass_files: list[str] | None = None,
-        font_dirs: list[str] | None = None,
-        cuts_json: str | None = None,
-        cuts_ms: list[int] | None = None,
-        styles: str | None = None,
-        max_vel_ratio: float = 2.0,
-        compare_baseline: str | None = None,
-        allowed_fields: list[str] | None = None,
-        skip_overflow: bool = False,
-        with_overflow: bool = False,
-        style_prefix: str = "Dial",
-        out_dir: str | None = None,
-        strict: bool = False,
-        before_path: str | None = None,
-        after_path: str | None = None,
-        style_fingerprint: bool = False,
-        probe: bool = False,
-        compact: bool = True,
-    ) -> str:
-        return dispatch_ass_qc(
-            action=action, ass_path=ass_path, ass_files=ass_files, font_dirs=font_dirs,
-            cuts_json=cuts_json, cuts_ms=cuts_ms, styles=styles, max_vel_ratio=max_vel_ratio,
-            compare_baseline=compare_baseline, allowed_fields=allowed_fields,
-            skip_overflow=skip_overflow, with_overflow=with_overflow, style_prefix=style_prefix,
-            out_dir=out_dir, strict=strict, before_path=before_path, after_path=after_path,
-            style_fingerprint=style_fingerprint, probe=probe, compact=compact,
-        )
-
-    @mcp2.tool(description=TOOL_CATALOG["ass_edit"]["description"])
-    def ass_edit(
-        action: str,
-        ass_path: str | None = None,
-        plan_path: str | None = None,
-        output_path: str | None = None,
-        offset_frames: int | None = None,
-        fps: float = 24000 / 1001,
-        rounding: str = "floor",
-        style: str | None = None,
-        font_dirs: list[str] | None = None,
-        out_dir: str | None = None,
-        rename_prefix: str | None = None,
-        shapes_json: str | None = None,
-        family: str | None = None,
-        upem: int = 1000,
-        prune_invisible: bool = False,
-        coalesce_gradients: bool = False,
-        max_px_err: float = 0.25,
-        verify_rgba: bool = False,
-        report_path: str | None = None,
-        nest_subgroups: bool = False,
-        fold_style: str = "aegisub",
-        lang: str = "vi",
-        preserve_dialogue_actor: bool = True,
-        group: str | None = None,
-        title: str | None = None,
-        lines: str | None = None,
-        collapsed: bool = True,
-        strict: bool = False,
-        force: bool = False,
-        compact: bool = True,
-    ) -> str:
-        return dispatch_ass_edit(
-            action=action, ass_path=ass_path, plan_path=plan_path, output_path=output_path,
-            offset_frames=offset_frames, fps=fps, rounding=rounding, style=style,
-            font_dirs=font_dirs, out_dir=out_dir, rename_prefix=rename_prefix,
-            shapes_json=shapes_json, family=family, upem=upem,
-            prune_invisible=prune_invisible, coalesce_gradients=coalesce_gradients,
-            max_px_err=max_px_err, verify_rgba=verify_rgba, report_path=report_path,
-            nest_subgroups=nest_subgroups, fold_style=fold_style, lang=lang,
-            preserve_dialogue_actor=preserve_dialogue_actor,
-            group=group, title=title, lines=lines, collapsed=collapsed,
-            strict=strict, force=force, compact=compact,
-        )
-
-    @mcp2.tool(description=TOOL_CATALOG["ass_visual"]["description"])
-    def ass_visual(
-        action: str,
-        ass_path: str | None = None,
-        video_path: str | None = None,
-        frames: list[int] | None = None,
-        out_dir: str | None = None,
-        before_png: str | None = None,
-        after_png: str | None = None,
-        overlay_png: str | None = None,
-        background_png: str | None = None,
-        font_dirs: list[str] | None = None,
-        size: str | None = None,
-        tonemap: str = "auto",
-        ruler_grid: int | None = 100,
-        som_marks: str | None = None,
-        roi: str | None = None,
-        ring_px: int = 6,
-        strict_3d_headers: bool = False,
-        boundaries_ms: list[int] | None = None,
-        window_ms: int = 15,
-        max_mae: float = 0.5,
-        blurs: list[float] | str | None = None,
-        playres: str = "1920x1080",
-        play_res: str | None = None,
-        target_sigma: float | None = None,
-        out_video: str | None = None,
-        matrix: str = "auto",
-        image_path: str | None = None,
-        output_path: str | None = None,
-        points: str | None = None,
-        zoom: int | None = None,
-        grid_step: int = 0,
-        patch_radius: int = 2,
-        audit_frames: list[int] | str | None = None,
-        crop_out: str | None = None,
-        force: bool = False,
-        compact: bool = True,
-    ) -> str:
-        return dispatch_ass_visual(
-            action=action, ass_path=ass_path, video_path=video_path, frames=frames,
-            out_dir=out_dir, before_png=before_png, after_png=after_png,
-            overlay_png=overlay_png, background_png=background_png, font_dirs=font_dirs,
-            size=size, tonemap=tonemap, ruler_grid=ruler_grid, som_marks=som_marks,
-            roi=roi, ring_px=ring_px, strict_3d_headers=strict_3d_headers,
-            boundaries_ms=boundaries_ms, window_ms=window_ms, max_mae=max_mae,
-            blurs=blurs, playres=playres, play_res=play_res, target_sigma=target_sigma,
-            out_video=out_video, matrix=matrix, image_path=image_path,
-            output_path=output_path, points=points, zoom=zoom, grid_step=grid_step,
-            patch_radius=patch_radius, audit_frames=audit_frames, crop_out=crop_out,
-            force=force, compact=compact,
-        )
-
-    @mcp2.tool(description=TOOL_CATALOG["ass_motion"]["description"])
-    def ass_motion(
-        action: str,
-        spec_json: str | None = None,
-        manifest_path: str | None = None,
-        input_json: str | None = None,
-        frames_dir: str | None = None,
-        roi: str | None = None,
-        track_path: str | None = None,
-        bg_color: list[float] | None = None,
-        ass_offset_ms: int = 0,
-        quad: list[float] | None = None,
-        ref_size: list[float] | None = None,
-        org: list[float] | None = None,
-        camera_dist: float = 312.5,
-        drawing: str | None = None,
-        grid_json: str | None = None,
-        subcmd: str | None = None,
-        extra_args: list[str] | None = None,
-        output_path: str | None = None,
-        output_ass: str | None = None,
-        output_report: str | None = None,
-        force: bool = False,
-        compact: bool = True,
-    ) -> str:
-        return dispatch_ass_motion(
-            action=action, spec_json=spec_json, manifest_path=manifest_path,
-            input_json=input_json, frames_dir=frames_dir, roi=roi,
-            track_path=track_path, bg_color=bg_color, ass_offset_ms=ass_offset_ms,
-            quad=quad, ref_size=ref_size, org=org, camera_dist=camera_dist,
-            drawing=drawing, grid_json=grid_json, subcmd=subcmd, extra_args=extra_args,
-            output_path=output_path, output_ass=output_ass, output_report=output_report,
-            force=force, compact=compact,
-        )
-
-    @mcp2.tool(description=TOOL_CATALOG["ass_font"]["description"])
-    def ass_font(
-        action: str,
-        font_path: str | None = None,
-        ass_path: str | None = None,
-        query: str | None = None,
-        image_path: str | None = None,
-        text: str | None = None,
-        style: str | None = None,
-        scope: str = "sign",
-        profile: str = "auto",
-        recipe_path: str | None = None,
-        set_overrides: str | None = None,
-        out_dir: str | None = None,
-        out_font: str | None = None,
-        out_sheet: str | None = None,
-        out_bord4: str | None = None,
-        orig_font: str | None = None,
-        patched_font: str | None = None,
-        remote: bool = False,
-        verify_libass: bool = False,
-        compact: bool = True,
-    ) -> str:
-        return dispatch_ass_font(
-            action=action, font_path=font_path, ass_path=ass_path, query=query,
-            image_path=image_path, text=text, style=style, scope=scope, profile=profile,
-            recipe_path=recipe_path, set_overrides=set_overrides, out_dir=out_dir,
-            out_font=out_font, out_sheet=out_sheet, out_bord4=out_bord4,
-            orig_font=orig_font, patched_font=patched_font, remote=remote,
-            verify_libass=verify_libass, compact=compact,
-        )
-
-    @mcp2.tool(description=TOOL_CATALOG["ass_colab"]["description"])
-    def ass_colab(
-        action: str,
-        session: str = "ass-gpu",
-        gpu: str = "T4",
-        mode: str = "ephemeral",
-        worker_args: list[str] | None = None,
-        drive_cache: str = "/content/drive/MyDrive/ass_studio_cache/models",
-        dry_run: bool = False,
-        compact: bool = True,
-    ) -> str:
-        return dispatch_ass_colab(
-            action=action, session=session, gpu=gpu, mode=mode,
-            worker_args=worker_args, drive_cache=drive_cache,
-            dry_run=dry_run, compact=compact,
-        )
-
+    dispatch_map = (
+        ("ass_qc", dispatch_ass_qc),
+        ("ass_edit", dispatch_ass_edit),
+        ("ass_visual", dispatch_ass_visual),
+        ("ass_motion", dispatch_ass_motion),
+        ("ass_font", dispatch_ass_font),
+        ("ass_colab", dispatch_ass_colab),
+    )
+    for tool_name, handler in dispatch_map:
+        mcp2.tool(name=tool_name, description=TOOL_CATALOG[tool_name]["description"])(handler)
     return mcp2
 
 

@@ -29,7 +29,7 @@ Trong thư mục công việc của dự án, giữ `scene.json` (tương thích
     {"id": "exit", "frames": [148, 160], "pts_ms": [6173, 6673], "status": "candidate"}
   ],
   "editable": {
-    "file": "generator.py",
+    "file": "<project_generator_or_motion_spec.json>",
     "config": "design.json",
     "track": "track.json",
     "probe": "probe.json"

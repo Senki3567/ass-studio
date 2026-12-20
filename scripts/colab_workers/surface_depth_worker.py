@@ -102,7 +102,7 @@ except ImportError:
 SCHEMA_NAME = "ass-studio.surface-depth.v1"
 NORMAL_CONVENTION = "toward_camera_pos_z"
 DEFAULT_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
-DEFAULT_CACHE_DIR = "/content/drive/MyDrive/ass_studio_cache/models"
+DEFAULT_CACHE_DIR = os.environ.get("ASS_STUDIO_COLAB_CACHE", "/content/drive/MyDrive/ass_studio_cache/models")
 SUPPORTED_BACKENDS = (
     "depth_anything_v2",
     "external_depth_png",
@@ -1320,7 +1320,13 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_schema_arg(parser)
 
     if argv is None and os.environ.get("ASS_WORKER_ARGS"):
-        argv = json.loads(os.environ["ASS_WORKER_ARGS"])
+        try:
+            parsed_env = json.loads(os.environ["ASS_WORKER_ARGS"])
+        except json.JSONDecodeError as exc:
+            return agent_io.emit_error("invalid_worker_args", f"Malformed ASS_WORKER_ARGS JSON: {exc}")
+        if not isinstance(parsed_env, list):
+            return agent_io.emit_error("invalid_worker_args", "ASS_WORKER_ARGS must be a JSON array of CLI strings")
+        argv = [str(x) for x in parsed_env]
     args = parser.parse_args(argv)
 
     if args.schema:

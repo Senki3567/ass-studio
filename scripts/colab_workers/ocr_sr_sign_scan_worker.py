@@ -57,6 +57,7 @@ except ImportError:
     agent_io = _AgentIOFallback
 
 
+DEFAULT_CACHE_DIR = os.environ.get("ASS_STUDIO_COLAB_CACHE", "/content/drive/MyDrive/ass_studio_cache/models")
 CURVED_BACKENDS = ("auto", "deepsolo", "hisam", "paddle_poly")
 
 OCR_SIGN_SCHEMA: dict[str, Any] = {
@@ -173,7 +174,7 @@ def run_sign_scan(
     input_dir: str | Path,
     out_dir: str | Path,
     cuts_json: str | None = None,
-    cache_dir: str = "/content/drive/MyDrive/ass_studio_cache/models",
+    cache_dir: str = DEFAULT_CACHE_DIR,
     device: str = "auto",
 ) -> dict[str, Any]:
     imgs = _list_images(input_dir)
@@ -450,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=float, default=24000.0 / 1001.0, help="Frame rate for --task curved-text")
     parser.add_argument("--onnx-model", help="Optional AnimeJaNai/Real-CUGAN ONNX model path")
     parser.add_argument("--cuts-json", help="Optional shot_detect.py cuts JSON for sign-scan")
-    parser.add_argument("--cache-dir", default="/content/drive/MyDrive/ass_studio_cache/models")
+    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--fp16", action="store_true", default=True)
     parser.add_argument("--out-dir", help="Output directory")
@@ -459,7 +460,13 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_schema_arg(parser)
 
     if argv is None and os.environ.get("ASS_WORKER_ARGS"):
-        argv = json.loads(os.environ["ASS_WORKER_ARGS"])
+        try:
+            parsed_env = json.loads(os.environ["ASS_WORKER_ARGS"])
+        except json.JSONDecodeError as exc:
+            return agent_io.emit_error("invalid_worker_args", f"Malformed ASS_WORKER_ARGS JSON: {exc}")
+        if not isinstance(parsed_env, list):
+            return agent_io.emit_error("invalid_worker_args", "ASS_WORKER_ARGS must be a JSON array of CLI strings")
+        argv = [str(x) for x in parsed_env]
     args = parser.parse_args(argv)
     if args.schema:
         return agent_io.emit_schema(OCR_SIGN_SCHEMA, compact=args.compact)

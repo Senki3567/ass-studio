@@ -22,50 +22,54 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 try:
-    import agent_io
+    import _common
+    agent_io = _common.load_agent_io()
 except ImportError:
-    class _AgentIOFallback:
-        @staticmethod
-        def add_compact_arg(p):
-            p.add_argument("--compact", action="store_true", help="Emit compact JSON summary")
+    try:
+        import agent_io  # type: ignore[no-redef]
+    except ImportError:
+        class _AgentIOFallback:
+            @staticmethod
+            def add_compact_arg(p):
+                p.add_argument("--compact", action="store_true", help="Emit compact JSON summary")
 
-        @staticmethod
-        def add_schema_arg(p):
-            p.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
+            @staticmethod
+            def add_schema_arg(p):
+                p.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
 
-        @staticmethod
-        def is_compact(flag=False):
-            return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
 
-        @classmethod
-        def emit_json(cls, data, *, compact=False, max_items=12, report_path=None, stream=None):
-            out = stream if stream is not None else sys.stdout
-            if cls.is_compact(compact):
-                print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=out)
-            else:
-                print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
+            @classmethod
+            def emit_json(cls, data, *, compact=False, max_items=12, report_path=None, stream=None):
+                out = stream if stream is not None else sys.stdout
+                if cls.is_compact(compact):
+                    print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=out)
+                else:
+                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
 
-        @classmethod
-        def emit_schema(cls, schema_dict, *, compact=False, stream=None):
-            cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
-            return 0
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, max_items=100, stream=stream)
+                return 0
 
-        @staticmethod
-        def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
-            err = {"code": str(code), "message": str(message)}
-            if field_path is not None:
-                err["field_path"] = field_path
-            if hint is not None:
-                err["hint"] = hint
-            if schema_cmd is not None:
-                err["schema_cmd"] = schema_cmd
-            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
-            return int(exit_code)
+            @staticmethod
+            def emit_error(code, message, *, field_path=None, hint=None, schema_cmd=None, exit_code=2, stream=None):
+                err = {"code": str(code), "message": str(message)}
+                if field_path is not None:
+                    err["field_path"] = field_path
+                if hint is not None:
+                    err["hint"] = hint
+                if schema_cmd is not None:
+                    err["schema_cmd"] = schema_cmd
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
+                return int(exit_code)
 
-    agent_io = _AgentIOFallback
+        agent_io = _AgentIOFallback
 
 
-DEFAULT_DRIVE_CACHE = "/content/drive/MyDrive/ass_studio_cache/models"
+DEFAULT_DRIVE_CACHE = os.environ.get("ASS_STUDIO_COLAB_CACHE", "/content/drive/MyDrive/ass_studio_cache/models")
 GPU_CHOICES = ("T4", "L4", "G4", "A100", "H100", "none")
 
 WORKER_REGISTRY: dict[str, dict[str, Any]] = {
@@ -74,7 +78,7 @@ WORKER_REGISTRY: dict[str, dict[str, Any]] = {
     "roto": {
         "rel_path": "colab_workers/mesh_track_roto_worker.py",
         "default_args": ["--task", "roto"],
-        "sibling_deps": ["object_clip_perception.py", "object_clip_temporal.py", "depctrl_craft.py"],
+        "sibling_deps": ["_common.py", "object_clip_perception.py", "object_clip_temporal.py", "depctrl_craft.py"],
     },
     "depth-surface": {"rel_path": "colab_workers/surface_depth_worker.py", "default_args": [], "sibling_deps": []},
     "ocr-sr": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "ocr-sr"], "sibling_deps": []},
@@ -83,10 +87,10 @@ WORKER_REGISTRY: dict[str, dict[str, Any]] = {
     "param-opt": {
         "rel_path": "colab_workers/param_opt_worker.py",
         "default_args": [],
-        "sibling_deps": ["libass_render.py", "visual_evidence.py", "ass_tools.py", "agent_io.py"],
+        "sibling_deps": ["_common.py", "libass_render.py", "visual_evidence.py", "ass_tools.py", "agent_io.py"],
     },
     "embed": {"rel_path": "colab_embed_worker.py", "default_args": [], "sibling_deps": []},
-    "vector": {"rel_path": "colab_vector_worker.py", "default_args": [], "sibling_deps": ["craft_bridge.py"]},
+    "vector": {"rel_path": "colab_vector_worker.py", "default_args": [], "sibling_deps": ["_common.py", "craft_bridge.py", "libass_render.py"]},
 }
 
 BRIDGE_SCHEMAS: dict[str, dict[str, Any]] = {

@@ -559,6 +559,25 @@ def audit_windows_compat(
             and not lsb_mismatches
             and hint_res.get("status") != "FAIL"
         )
+        suspect_items: list[dict[str, Any]] = []
+        if win_ascent_overflow > 0:
+            suspect_items.append({"id": "win_ascent", "severity": "error", "score": float(win_ascent_overflow), "reason": "usWinAscent_overflow", "overflow_u": win_ascent_overflow, "suggested_flag": "--compat-word"})
+        if win_descent_overflow > 0:
+            suspect_items.append({"id": "win_descent", "severity": "error", "score": float(win_descent_overflow), "reason": "usWinDescent_overflow", "overflow_u": win_descent_overflow, "suggested_flag": "--compat-word"})
+        if typo_clip_risk:
+            suspect_items.append({"id": "typo_clip", "severity": "error", "score": 50.0, "reason": "USE_TYPO_METRICS_clip_risk", "suggested_flag": "--compat-word"})
+        if ext["present_vi_count"] > 0 and not cp1258_set:
+            suspect_items.append({"id": "cp1258", "severity": "warn", "score": 25.0, "reason": "missing_cp1258_bit8", "suggested_flag": "--fix"})
+        if dup_feats:
+            suspect_items.append({"id": "dup_ot_features", "severity": "warn", "score": float(len(dup_feats) * 10), "reason": "duplicate_ot_features", "count": len(dup_feats), "suggested_flag": "--fix"})
+        if cff_mismatches:
+            suspect_items.append({"id": "cff_widths", "severity": "error", "score": float(len(cff_mismatches) * 10), "reason": "cff_width_mismatch", "count": len(cff_mismatches)})
+        if lsb_mismatches:
+            suspect_items.append({"id": "ttf_lsb", "severity": "warn", "score": float(len(lsb_mismatches) * 5), "reason": "ttf_lsb_mismatch", "count": len(lsb_mismatches)})
+        if hint_res.get("status") == "FAIL":
+            suspect_items.append({"id": "ft_hinting", "severity": "error", "score": 80.0, "reason": "freetype_hinting_fail", "count": len(hint_res.get("failed_glyphs") or [])})
+        suspect_items.sort(key=lambda x: (0 if x["severity"] == "error" else 1, -float(x["score"]), x["id"]))
+
         return {
             "passed": passed,
             "ink_extents": ext,
@@ -576,6 +595,8 @@ def audit_windows_compat(
             "ttf_lsb_mismatches": lsb_mismatches[:20],
             "freetype_hinting": hint_res,
             "warnings": warnings,
+            "suspect_count": len(suspect_items),
+            "suspect_items": suspect_items,
         }
     finally:
         tt.close()
@@ -943,6 +964,22 @@ def audit_diacritic_consistency(
                             "dev_ratio": round(dev, 4),
                         })
 
+        outliers.sort(key=lambda o: (-float(o.get("dev_ratio", 0.0)), str(o.get("metric", "")), str(o.get("char", ""))))
+        _metric_to_set = {"y": "dy", "dx": "dx", "sdx": "tone_dx", "sdy": "tone_dy"}
+        suspect_items = [
+            {
+                "id": f"diac:{o['metric']}:{o['char']}",
+                "severity": "error" if float(o["dev_ratio"]) >= 0.14 else "warn",
+                "score": round(float(o["dev_ratio"]) * 100.0, 2),
+                "reason": f"diacritic_{o['metric']}_outlier",
+                "char": o["char"],
+                "group": o["group"],
+                "dev_ratio": o["dev_ratio"],
+                "suggested_set": f"glyphs.{o['char']}.{_metric_to_set.get(o['metric'], 'dy')}=...",
+            }
+            for o in outliers[:32]
+        ]
+
         return {
             "passed": len(outliers) == 0,
             "slant_deg_measured": slant_deg,
@@ -950,6 +987,8 @@ def audit_diacritic_consistency(
             "cap_height": round(cap_h, 1),
             "groups": group_stats,
             "outliers": outliers[:32],
+            "suspect_count": len(outliers),
+            "suspect_items": suspect_items,
         }
     finally:
         tt.close()

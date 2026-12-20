@@ -1,5 +1,7 @@
 # Thoại, dịch và nhất quán giữa các tập
 
+> **Quick-Start**: Chốt rõ master (cue/timing) vs nguồn nghĩa trước khi sửa · giữ nguyên `{EN cue text}`/provenance ở bản Full auditable · kiểm CPS/ngắt dòng/timing bằng `studio_pipeline.py qc --compact` và `ass_tools.py compare --compact`.
+
 ## Xác định hợp đồng nguồn và đầu ra
 
 Tách ba việc: biên tập bản dịch hiện có; căn các nguồn khác cue; dịch trực tiếp từ JP. Xác định master quyết định cue/timing/style và nguồn quyết định nghĩa. Không mặc định EN luôn master hoặc luôn nghĩa chuẩn: dùng điều người dùng yêu cầu. Nếu là EN-first alignment, EN xác định câu hỏi/cấu trúc cần tìm, VI là nguồn câu chữ đã có, JP/audio giải quyết nghĩa gốc.

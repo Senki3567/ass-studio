@@ -1,6 +1,8 @@
-# Nguồn bộ tích hợp
+# Nguồn bộ tích hợp (Lưu trữ lịch sử / Archived Provenance)
 
-Scripts căn lấy từ bản softsub-align đang cài; worker OCR lấy từ hardsub-ocr và đổi duy nhất loader credential sang file/env. Workflow JP được đưa trực tiếp vào references. Các skill gốc được giữ nguyên.
+> **Lưu ý lưu trữ**: Bảng dưới đây là bản chụp lịch sử SHA256 tại thời điểm hợp nhất mã nguồn từ các skill độc lập trước đây (`softsub-align`, `hardsub-ocr`, `ja-vi-from-jp`). Các đường dẫn trong bảng chỉ mang tính đối chiếu nguồn gốc; mã nguồn vận hành hiện tại nằm trong `scripts/alignment/`, `scripts/ocr_worker.py` và `references/localization/`.
+
+Scripts căn lấy từ bản `softsub-align` thời điểm tích hợp; worker OCR lấy từ `hardsub-ocr` và đổi loader credential sang file/env (`~/.config/ass-studio/ocr_api_keys`). Workflow JP được đưa trực tiếp vào `references/`.
 
 | Nguồn | SHA256 tại lúc tích hợp |
 |---|---|

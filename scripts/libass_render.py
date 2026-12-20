@@ -67,17 +67,24 @@ def _classify_libass_message(level, text):
 
 
 def _find_libass_library():
-    """Locate libass shared library via find_library or versioned runtime SONAMEs."""
-    found = ctypes.util.find_library('ass')
-    if found:
-        return found
-    for cand in ('libass.so.9', 'libass.so.5', 'libass.so', 'libass.dylib', 'libass.9.dylib', 'ass.dll', 'libass-9.dll'):
-        try:
-            C.CDLL(cand)
-            return cand
-        except OSError:
-            continue
-    return None
+    """Locate libass shared library via _common or standalone ctypes fallback."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import _common
+        return _common.find_libass_path()
+    except ImportError:
+        found = ctypes.util.find_library('ass')
+        if found:
+            return found
+        for cand in ('libass.so.9', 'libass.so.5', 'libass.so', 'libass.dylib', 'libass.9.dylib', 'ass.dll', 'libass-9.dll'):
+            try:
+                C.CDLL(cand)
+                return cand
+            except OSError:
+                continue
+        return None
 
 
 class Renderer:
@@ -355,26 +362,29 @@ def main():
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        import agent_io
+        import _common
+        agent_io = _common.load_agent_io()
     except ImportError:
         class _AgentIOFallback:
             @staticmethod
             def add_compact_arg(p):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
+            @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
             @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
             @classmethod
             def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
                 out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
+                sep = (',', ':') if cls.is_compact(compact) else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep), file=out)
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
         agent_io = _AgentIOFallback
 
     p.add_argument('--summary-stats', action='store_true', help='Append aggregate summary_stats to JSON report')

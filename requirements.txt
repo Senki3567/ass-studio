@@ -8,6 +8,16 @@ onnxruntime>=1.16
 # Optional (advanced curve fitting / motion studio)
 scipy>=1.10
 
+# Optional (lazy-imported for vectorization, HarfBuzz shaping, SVG normalization, boolean geometry, MCP server):
+# uharfbuzz>=0.39
+# vtracer>=0.6
+# svgelements>=1.9
+# picosvg>=0.22
+# skia-pathops>=0.8
+# pyclipr>=0.3
+# shapely>=2.0
+# mcp>=1.0
+
 # Required system packages (install via OS package manager, e.g. apt):
 # - libass9 (libass.so.9 for exact pixel rendering, layout scan & font QA)
 # - ffmpeg, ffprobe (frame/audio extraction & verification)

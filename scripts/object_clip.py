@@ -34,53 +34,9 @@ if str(_SCRIPT_DIR) not in sys.path:
 from ass_tools import Document, ending, timestamp_ms
 from depctrl_craft import format_ass_time
 
-try:
-    import agent_io
-except ImportError:
-    class _AgentIOFallback:
-        @staticmethod
-        def is_compact(flag: bool = False) -> bool:
-            import os
-            return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+import _common
 
-        @staticmethod
-        def add_compact_arg(parser) -> None:
-            parser.add_argument("--compact", action="store_true", default=False, help="Emit compact 1-line JSON")
-
-        @staticmethod
-        def add_schema_arg(parser) -> None:
-            parser.add_argument("--schema", action="store_true", default=False, help="Print JSON schema and exit 0")
-
-        @staticmethod
-        def emit_json(data, *, compact: bool = False, max_items: int = 12, report_path=None, stream=None) -> str:
-            if compact:
-                payload = dict(data) if isinstance(data, dict) else data
-                if isinstance(payload, dict) and report_path is not None:
-                    payload["full_report"] = str(Path(report_path).resolve())
-                text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            else:
-                text = json.dumps(data, ensure_ascii=False, indent=2)
-            print(text, file=stream or sys.stdout)
-            return text
-
-        @classmethod
-        def emit_schema(cls, schema_dict, *, compact: bool = False, stream=None) -> int:
-            cls.emit_json(schema_dict, compact=compact, stream=stream)
-            return 0
-
-        @staticmethod
-        def emit_error(code: str, message: str, *, field_path=None, hint=None, schema_cmd=None, exit_code: int = 2, stream=None) -> int:
-            err = {"code": code, "message": message}
-            if field_path is not None:
-                err["field_path"] = field_path
-            if hint is not None:
-                err["hint"] = hint
-            if schema_cmd is not None:
-                err["schema_cmd"] = schema_cmd
-            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, separators=(",", ":")), file=stream or sys.stderr)
-            return exit_code
-
-    agent_io = _AgentIOFallback
+agent_io = _common.load_agent_io()
 
 
 OBJECT_CLIP_SCHEMA: dict[str, Any] = {
@@ -742,14 +698,11 @@ def run_segment(
         elif backend in ("onnx", "isnetis", "birefnet"):
             if not model_path:
                 raise ValueError(f"backend={backend} requires --model path/to/model.onnx")
-            try:
-                import onnxruntime as ort  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise ImportError("onnxruntime is required for ONNX segmentation. Install: pip install onnxruntime") from exc
+            from object_clip_perception import get_onnx_session
             mpath = Path(model_path).resolve()
             if not mpath.is_file():
                 raise FileNotFoundError(f"ONNX model not found: {mpath}")
-            sess = ort.InferenceSession(str(mpath), providers=["CPUExecutionProvider"])
+            sess = get_onnx_session(mpath)
             eff_arch = (
                 "birefnet" if backend == "birefnet"
                 else ("isnetis" if (backend == "isnetis" and arch == "auto" and "birefnet" not in mpath.name.lower() and "toonout" not in mpath.name.lower())
@@ -1771,6 +1724,9 @@ def run_qa(
         "vertex_count_p95": gate["vertex_count_p95"],
         "vertex_count_max": gate["vertex_count_max"],
         "status": gate["status"],
+        "suspect_frames": gate.get("suspect_frames", []),
+        "suspect_items": gate.get("suspect_items", []),
+        "zoom_audit_cmd": gate.get("zoom_audit_cmd"),
         "warnings": gate["warnings"],
         "agent_hints": gate["agent_hints"],
         "overlays": overlays,
@@ -1922,6 +1878,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_qa.add_argument("--max-vertices", type=int, help="Override vertex budget threshold for Subject Quality Gate")
     p_qa.add_argument("--contour-color", default="0,255,160", help="RGB contour color r,g,b")
     p_qa.add_argument("--tint-alpha", type=float, default=0.32)
+    p_qa.add_argument("--only-suspects", action="store_true", default=False, help="Emit only suspect_items and status summary to stdout")
+    p_qa.add_argument("--max-items", type=int, default=20, help="Max suspect_items emitted to stdout (default: 20)")
     p_qa.add_argument("--force", action="store_true")
     agent_io.add_compact_arg(p_qa)
     agent_io.add_schema_arg(p_qa)
@@ -2110,6 +2068,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "cadence": res.get("cadence"),
                 "depth_order_gate": res.get("depth_order_gate"),
                 "quality_gate_status": (res.get("quality_gate") or {}).get("status"),
+                "suspect_frames": (res.get("quality_gate") or {}).get("suspect_frames", []),
+                "suspect_items": (res.get("quality_gate") or {}).get("suspect_items", []),
+                "zoom_audit_cmd": (res.get("quality_gate") or {}).get("zoom_audit_cmd"),
                 "agent_hints": (res.get("quality_gate") or {}).get("agent_hints", []),
                 "output": str(out_p),
             }
@@ -2179,7 +2140,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tint_alpha=args.tint_alpha,
                 force=args.force,
             )
-            agent_io.emit_json(rep, compact=args.compact, report_path=Path(args.out_dir) / "qa_report.json")
+            max_n = max(1, int(getattr(args, "max_items", 20)))
+            out_payload = rep
+            if getattr(args, "only_suspects", False):
+                out_payload = {
+                    "schema": rep["schema"],
+                    "status": rep["status"],
+                    "frame_count": rep["frame_count"],
+                    "suspect_frames": rep.get("suspect_frames", []),
+                    "suspect_items": rep.get("suspect_items", [])[:max_n],
+                    "zoom_audit_cmd": rep.get("zoom_audit_cmd"),
+                    "warnings": rep.get("warnings", []),
+                    "contact_sheet": rep.get("contact_sheet"),
+                }
+            agent_io.emit_json(out_payload, compact=args.compact, max_items=max_n, report_path=Path(args.out_dir) / "qa_report.json")
             return 0
 
         if args.command == "safe-zones":

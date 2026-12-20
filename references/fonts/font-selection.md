@@ -1,5 +1,7 @@
 # Chọn font, kiểm glyph và quản lý bộ font
 
+> **Quick-Start**: Đừng đoán font theo tên file hay `PANOSE` · tra kho máy bằng `font_db.py match-font` / `search --compact`, tra web catalog bằng `typesetting_fonts.py search --lang vie --compact`, và luôn kiểm tra dấu Việt + fallback bằng `ass_tools.py font-audit --compact`.
+
 Đọc khi cần tìm font cho sign/thoại/karaoke, thay thế font gốc thiếu dấu tiếng Việt, sửa fallback hoặc chuẩn bị attachment. Nếu người dùng yêu cầu dựng chính glyph từ hình, chuyển sang [font-reconstruction.md](font-reconstruction.md); một font gần giống không thay thế bản dựng.
 
 ## Kiến trúc song song: DB cục bộ (`font_db.py`) ⇄ Web Catalog (`typesetting_fonts.py`)

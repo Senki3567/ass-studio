@@ -266,13 +266,38 @@ def cmd_cluster(args: argparse.Namespace) -> None:
         groups.append({"en_indices": sorted(component_en), "vi_indices": sorted(component_vi),
                        "kind": "temporal_review_group"})
 
+    suspect_items: List[Dict[str, Any]] = []
+    for en_id, cand_list in en_candidates.items():
+        if len(cand_list) == 0:
+            suspect_items.append({
+                "id": f"en:{en_id}",
+                "severity": "error",
+                "score": 100.0,
+                "reason": "no_temporal_vi_candidate",
+                "en_id": en_id,
+                "candidate_count": 0,
+            })
+        elif len(cand_list) > 2:
+            suspect_items.append({
+                "id": f"en:{en_id}",
+                "severity": "warn",
+                "score": float(len(cand_list) * 10),
+                "reason": "ambiguous_many_vi_candidates",
+                "en_id": en_id,
+                "candidate_count": len(cand_list),
+            })
+    suspect_items.sort(key=lambda x: (0 if x["severity"] == "error" else 1, -float(x["score"]), x["en_id"]))
+
     result = {
         "summary": {
             "total_en": len(eng_lines),
             "total_vi": len(vie_lines),
             "review_group_count": len(groups),
-            "without_temporal_candidate_count": sum(not c for c in en_candidates.values())
+            "without_temporal_candidate_count": sum(not c for c in en_candidates.values()),
+            "suspect_count": len(suspect_items),
         },
+        "suspect_count": len(suspect_items),
+        "suspect_items": suspect_items,
         "en_review_queue": [
             {"en_id": en_id, "en_text": cue["text"],
              "candidate_vi_ids": en_candidates[en_id]}
@@ -284,9 +309,7 @@ def cmd_cluster(args: argparse.Namespace) -> None:
         "classification_note": "Review en_review_queue in EN order. Candidate VI IDs and temporal groups are search hints, not matches or missing verdicts. Inspect the full VI source when needed."
     }
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_candidates)), exist_ok=True)
-    with open(out_candidates, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
+    _atomic_json(out_candidates, result)
 
     print(f"Clustering Complete:")
     print(f"  Temporal review groups      : {len(groups)}")
@@ -306,11 +329,25 @@ def cmd_review(args: argparse.Namespace) -> None:
         raise ValueError("Review requires a valid EN start, count 1-100, nonnegative window, and VI neighbors 0-10.")
 
     stop_en = min(len(en_cues), args.start_en + args.count)
+    only_suspects = bool(getattr(args, "only_suspects", False))
     visible_vi = set()
     en_rows = []
+    suspect_items: List[Dict[str, Any]] = []
     for en_id in range(args.start_en, stop_en):
         cue = en_cues[en_id]
         candidates = temporal_vi_candidates(cue, vi_cues, args.window)
+        is_suspect = (len(candidates) == 0 or len(candidates) > 1)
+        if is_suspect:
+            suspect_items.append({
+                "id": f"en:{en_id}",
+                "severity": "error" if len(candidates) == 0 else "warn",
+                "score": 100.0 if len(candidates) == 0 else float(len(candidates) * 10),
+                "reason": "no_temporal_vi_candidate" if len(candidates) == 0 else "multiple_temporal_vi_candidates",
+                "en_id": en_id,
+                "vi_ids": candidates,
+            })
+        if only_suspects and not is_suspect:
+            continue
         visible_vi.update(candidates)
         row = {"id": en_id, "time": [cue["start"], cue["end"]],
                "text": cue["text"], "vi_ids": candidates}
@@ -335,20 +372,19 @@ def cmd_review(args: argparse.Namespace) -> None:
         if 0 <= en_id < len(en_cues):
             cue = en_cues[en_id]
             context.append({"id": en_id, "text": cue["text"]})
-    print(json.dumps({"en": en_rows, "vi": vi_rows, "context_en": context},
-                     ensure_ascii=False, separators=(",", ":")))
+    payload: Dict[str, Any] = {"en": en_rows, "vi": vi_rows, "context_en": context}
+    if only_suspects:
+        payload["suspect_count"] = len(suspect_items)
+        payload["suspect_items"] = suspect_items
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
 
 def _atomic_json(path: str, value: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".softsub-map-", suffix=".json", dir=os.path.dirname(os.path.abspath(path)))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(value, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.replace(temp_path, path)
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+    scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import _common
+    _common.atomic_json_dump(path, value, indent=2)
 
 
 def _load_and_validate_map(map_data: Any, data: Dict[str, Any], en_file: str, vi_file: str) -> Dict[int, Dict[str, Any]]:
@@ -386,14 +422,25 @@ def cmd_convert_map(args: argparse.Namespace) -> None:
 
 
 def cmd_compile_map(args: argparse.Namespace) -> None:
-    """Expand explicitly reviewed compact decisions into the validated v4 map."""
+    """Expand explicitly reviewed compact decisions into the validated v4 map (supports --patch-delta)."""
     with open(args.in_data, "r", encoding="utf-8") as f:
         data = json.load(f)
-    if os.path.abspath(args.out_map) in {
-            os.path.abspath(path) for path in (
-                args.in_data, args.in_decisions, data["en_file"], data["vi_file"])}:
-        raise ValueError("Map output must not overwrite input data, decisions, or subtitles.")
-    mappings = {}
+    patch_base = getattr(args, "patch_delta", None)
+    protected = {args.in_data, args.in_decisions, data["en_file"], data["vi_file"]}
+    if patch_base:
+        protected.add(patch_base)
+    if os.path.abspath(args.out_map) in {os.path.abspath(path) for path in protected}:
+        raise ValueError("Map output must not overwrite input data, decisions, base map, or subtitles.")
+
+    mappings: Dict[str, Any] = {}
+    if patch_base:
+        with open(patch_base, "r", encoding="utf-8") as bf:
+            base_map = json.load(bf)
+        if not isinstance(base_map, dict) or base_map.get("schema_version") != 4 or not isinstance(base_map.get("mappings"), dict):
+            raise ValueError("--patch-delta requires a valid schema_version 4 base map JSON.")
+        mappings = dict(base_map["mappings"])
+
+    seen_delta: set[str] = set()
     with open(args.in_decisions, "r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, 1):
             if not line.strip():
@@ -407,8 +454,9 @@ def cmd_compile_map(args: argparse.Namespace) -> None:
                     not isinstance(row.get("text"), str) or row.get("reviewed") is not True):
                 raise ValueError(f"Decision line {line_no} needs en, parts, text, and reviewed: true.")
             key = str(row["en"])
-            if key in mappings:
+            if key in seen_delta:
                 raise ValueError(f"EN {key} appears more than once in decisions.")
+            seen_delta.add(key)
             source_parts = []
             for part in row["parts"]:
                 if not isinstance(part, list) or len(part) not in (1, 3) or any(type(n) is not int for n in part):
@@ -443,7 +491,10 @@ def cmd_compile_map(args: argparse.Namespace) -> None:
               "mappings": mappings}
     validate_map(output, data, data["en_file"], data["vi_file"])
     _atomic_json(args.out_map, output)
-    print(f"Validated map written: {args.out_map} ({len(mappings)} EN cues)")
+    if patch_base:
+        print(f"Validated delta-patched map written: {args.out_map} ({len(seen_delta)} updated / {len(mappings)} total EN cues)")
+    else:
+        print(f"Validated map written: {args.out_map} ({len(mappings)} EN cues)")
 
 
 def cmd_export(args: argparse.Namespace) -> None:
@@ -571,53 +622,8 @@ def _load_agent_io():
     scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument("--schema", action="store_true", default=False)
-                p.add_argument("--compact", action="store_true", default=False)
-                if recursive:
-                    for act in p._actions:
-                        if isinstance(act, argparse._SubParsersAction):
-                            for sp in act.choices.values():
-                                sp.add_argument("--schema", action="store_true", default=False)
-                                sp.add_argument("--compact", action="store_true", default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if "--schema" not in toks:
-                    return None
-                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
-                subcmd = None
-                rest = list(toks)
-                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
-                    subcmd = rest.pop(0)
-                unknown = [t for t in rest if t not in ("--schema", "--compact")]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
-                payload = {
-                    "schema": "ass-studio.cli-schema.v1",
-                    "command": cmd_label,
-                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
-                }
-                if sub_act and not subcmd:
-                    payload["subcommands"] = list(sub_act.choices.keys())
-                sep = (",", ":") if "--compact" in rest else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def run_with_compact_stdout(fn, *, compact=False, **_kw):
-                return fn()
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def main(argv=None):
@@ -651,6 +657,7 @@ def main(argv=None):
     p_review.add_argument("--window", type=float, default=5.0, help="Start-time search window in seconds")
     p_review.add_argument("--vi-neighbors", type=int, default=1, help="Neighboring VI cues to include (0-10)")
     p_review.add_argument("--show-raw", action="store_true", help="Include raw text and formatting tags")
+    p_review.add_argument("--only-suspects", action="store_true", default=False, help="Show only EN cues with 0 or >1 temporal VI candidates")
 
     # 4. Export
     p_exp = subparsers.add_parser("export", help="Export synthesized ASS file")
@@ -670,6 +677,7 @@ def main(argv=None):
     p_compile.add_argument("--in-data", required=True, help="sanitize-sync data file")
     p_compile.add_argument("--in-decisions", required=True, help="One reviewed EN decision per JSON line")
     p_compile.add_argument("--out-map", required=True, help="Validated schema v4 map output")
+    p_compile.add_argument("--patch-delta", default=None, help="Optional existing schema v4 map JSON to delta-patch by EN ID")
 
     aio.add_agent_flags(parser)
     schema_rc = aio.maybe_emit_schema(

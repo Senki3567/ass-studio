@@ -1,5 +1,7 @@
 # Từ footage đến mô hình, hiệu ứng và phép kiểm
 
+> **Quick-Start**: Khóa đúng thứ tự `Temporal → Surface Geometry → Layout/Mask → Local Easing → Photometric` · đo tọa độ & màu bằng `visual_evidence.py ruler-crop` · nghiệm thu bắt buộc trên ảnh phóng 2× bằng `visual_evidence.py preview-burn --compact`.
+
 Đọc khi phải khớp sign, suy motion, dựng FX từ mẫu hoặc sửa một kết quả nhìn chưa đúng. Đây là quy trình chuyển bằng chứng thành thao tác dùng được với mọi harness có công cụ phù hợp, được điều phối bởi vòng lặp 4 vai trò (Decomposer $\rightarrow$ Architect $\rightarrow$ Executor $\rightarrow$ Perceptual Critic) trong [agent-motion-architecture.md](agent-motion-architecture.md). Không cần trình bày suy luận nội bộ dài; ghi quan sát, phép đo, giả thuyết được thử, kết quả và giới hạn đủ để lần sau tiếp tục.
 
 ## Chọn câu hỏi trước khi tạo ảnh

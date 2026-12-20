@@ -10,14 +10,24 @@ import os
 import math
 import statistics
 from typing import List, Dict, Any, Tuple, Optional
-from text_utils import (
-    clean_dialogue,
-    extract_leading_tags,
-    unescape_and_clean_html,
-    normalize_nfc,
-    format_ass_line_text,
-    source_dialogue_text
-)
+try:
+    from .text_utils import (
+        clean_dialogue,
+        extract_leading_tags,
+        unescape_and_clean_html,
+        normalize_nfc,
+        format_ass_line_text,
+        source_dialogue_text,
+    )
+except ImportError:
+    from text_utils import (  # type: ignore[no-redef]
+        clean_dialogue,
+        extract_leading_tags,
+        unescape_and_clean_html,
+        normalize_nfc,
+        format_ass_line_text,
+        source_dialogue_text,
+    )
 
 def time_to_seconds(t_str: str) -> float:
     """Convert ASS timestamp 'H:MM:SS.cs' or SRT timestamp 'HH:MM:SS,mmm' to seconds."""
@@ -83,118 +93,150 @@ class ASSFile:
         self.dialogue_cues: List[SubtitleCue] = []
         self.non_dialogue_events: List[Dict[str, Any]] = []
 
-def is_dialogue_style(style_name: str, dialogue_styles: Optional[List[str]] = None) -> bool:
+DEFAULT_NON_DIALOGUE_KEYWORDS = (
+    "sign", "signs", "title", "titles", "insert", "op", "ed",
+    "kara", "karaoke", "note", "staff", "credit",
+)
+
+
+def is_dialogue_style(
+    style_name: str,
+    dialogue_styles: Optional[List[str]] = None,
+    ignore_keywords: Optional[Tuple[str, ...]] = None,
+) -> bool:
     """Determine if a style is dialogue."""
     s = style_name.strip()
     if dialogue_styles:
         if any(ds.strip() == "*" for ds in dialogue_styles):
             return True
         return any(ds.lower() == s.lower() for ds in dialogue_styles)
-    # Default heuristic: ignore signs, titles, OP, ED, Kara, Notes
     s_low = s.lower()
-    ignore_keywords = ["sign", "signs", "title", "titles", "insert", "op", "ed", "kara", "karaoke", "note", "staff", "credit"]
+    kw = DEFAULT_NON_DIALOGUE_KEYWORDS if ignore_keywords is None else ignore_keywords
     style_tokens = set(re.findall(r"[a-z0-9]+", s_low))
-    if any(k in style_tokens for k in ignore_keywords) or any(re.fullmatch(r"(?:op|ed)\d+", token) for token in style_tokens):
+    if any(k in style_tokens for k in kw) or any(re.fullmatch(r"(?:op|ed)\d+", token) for token in style_tokens):
         return False
     return True
+
 
 def _event_field_map(event_format: str) -> Dict[str, int]:
     fields = [part.strip().lower() for part in event_format.partition(":")[2].split(",")]
     return {name: i for i, name in enumerate(fields)}
 
 
+def _load_ass_tools():
+    import sys as _sys
+    scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
+    import ass_tools
+    return ass_tools
+
+
 def parse_ass(file_path: str, dialogue_styles: Optional[List[str]] = None) -> ASSFile:
-    """Parse an ASS file into header, styles, dialogue cues and non-dialogue events."""
+    """Parse an ASS file via canonical ass_tools.Document ([Fonts]/[Graphics] uuencode-safe)."""
     ass = ASSFile()
-    current_section = None
+    ass_tools = _load_ass_tools()
+    with open(file_path, "rb") as _rf:
+        raw_bytes = _rf.read()
+    try:
+        doc = ass_tools.Document(raw_bytes)
+        lines = doc.lines
+        sections = doc.section_ranges
+    except ValueError:
+        # Fallback for non-UTF8 files with replacement chars
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
+        lines = ass_tools.physical_lines(text)
+        sections = ass_tools.Document.locate_sections(lines)
+
+    # Map each 0-based line index to its section name
+    events_ranges = [(s["start"], s["end"]) for s in sections if s["name"] == "events"]
+    styles_ranges = [(s["start"], s["end"]) for s in sections if s["name"] in ("v4+ styles", "v4 styles")]
+
+    def _in_ranges(idx0: int, ranges: List[Tuple[int, int]]) -> bool:
+        return any(a <= idx0 < b for a, b in ranges)
+
     event_idx = 0
     dialogue_idx = 0
-    
-    with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
-        lines = f.readlines()
-
-    for line in lines:
+    for idx0, line in enumerate(lines):
         line_stripped = line.strip()
-        if line_stripped.startswith("[") and line_stripped.endswith("]"):
-            current_section = line_stripped
-            if current_section != "[Events]":
-                ass.header_lines.append(line)
+        in_events = _in_ranges(idx0, events_ranges)
+        if not in_events:
+            ass.header_lines.append(line)
+            if _in_ranges(idx0, styles_ranges) and not (line_stripped.startswith("[") and line_stripped.endswith("]")):
+                ass.styles_lines.append(line)
             continue
 
-        if current_section == "[V4+ Styles]" or current_section == "[V4 Styles]":
-            ass.styles_lines.append(line)
-            ass.header_lines.append(line)
-        elif current_section == "[Events]":
-            if line_stripped.startswith("Format:"):
-                ass.events_format = line_stripped
-            elif line_stripped.startswith("Dialogue:") or line_stripped.startswith("Comment:"):
-                is_comment = line_stripped.startswith("Comment:")
-                field_map = _event_field_map(ass.events_format)
-                field_count = len(field_map)
-                parts = line_stripped.split(",", max(0, field_count - 1))
-                required = {"start", "end", "style", "text"}
-                if len(parts) == field_count and required.issubset(field_map):
-                    start_str = parts[field_map["start"]]
-                    end_str = parts[field_map["end"]]
-                    style = parts[field_map["style"]]
-                    text = parts[field_map["text"]]
-                    start = time_to_seconds(start_str)
-                    end = time_to_seconds(end_str)
-                    
-                    is_dial = (not is_comment) and is_dialogue_style(style, dialogue_styles)
-                    
-                    if is_dial:
-                        lead_tags, clean_body = extract_leading_tags(text)
-                        clean_txt = clean_dialogue(clean_body)
-                        cue = SubtitleCue(
-                            idx=dialogue_idx,
-                            start=start,
-                            end=end,
-                            text=clean_txt,
-                            style=style,
-                            orig_idx=event_idx,
-                            leading_tags=lead_tags,
-                            raw_line=line_stripped,
-                            is_dialogue=True,
-                            source_text=source_dialogue_text(clean_body),
-                            raw_text=text
-                        )
-                        ass.dialogue_cues.append(cue)
-                        dialogue_idx += 1
-                        ass.all_events.append({
-                            "orig_idx": event_idx,
-                            "type": "dialogue",
-                            "dialogue_idx": cue.idx,
-                            "parts": parts,
-                            "field_map": field_map
-                        })
-                    else:
-                        ass.non_dialogue_events.append({
-                            "orig_idx": event_idx,
-                            "raw_line": line
-                        })
-                        ass.all_events.append({
-                            "orig_idx": event_idx,
-                            "type": "non_dialogue",
-                            "raw_line": line
-                        })
-                    event_idx += 1
-                else:
+        # Inside [Events]
+        if line_stripped.startswith("[") and line_stripped.endswith("]"):
+            continue
+        if line_stripped.startswith("Format:"):
+            ass.events_format = line_stripped
+        elif line_stripped.startswith("Dialogue:") or line_stripped.startswith("Comment:"):
+            is_comment = line_stripped.startswith("Comment:")
+            field_map = _event_field_map(ass.events_format)
+            field_count = len(field_map)
+            parts = line_stripped.split(",", max(0, field_count - 1))
+            required = {"start", "end", "style", "text"}
+            if len(parts) == field_count and required.issubset(field_map):
+                start_str = parts[field_map["start"]]
+                end_str = parts[field_map["end"]]
+                style = parts[field_map["style"]]
+                text = parts[field_map["text"]]
+                start = time_to_seconds(start_str)
+                end = time_to_seconds(end_str)
+
+                is_dial = (not is_comment) and is_dialogue_style(style, dialogue_styles)
+
+                if is_dial:
+                    lead_tags, clean_body = extract_leading_tags(text)
+                    clean_txt = clean_dialogue(clean_body)
+                    cue = SubtitleCue(
+                        idx=dialogue_idx,
+                        start=start,
+                        end=end,
+                        text=clean_txt,
+                        style=style,
+                        orig_idx=event_idx,
+                        leading_tags=lead_tags,
+                        raw_line=line_stripped,
+                        is_dialogue=True,
+                        source_text=source_dialogue_text(clean_body),
+                        raw_text=text,
+                    )
+                    ass.dialogue_cues.append(cue)
+                    dialogue_idx += 1
                     ass.all_events.append({
                         "orig_idx": event_idx,
-                        "type": "raw",
-                        "raw_line": line
+                        "type": "dialogue",
+                        "dialogue_idx": cue.idx,
+                        "parts": parts,
+                        "field_map": field_map,
                     })
-                    event_idx += 1
+                else:
+                    ass.non_dialogue_events.append({
+                        "orig_idx": event_idx,
+                        "raw_line": line,
+                    })
+                    ass.all_events.append({
+                        "orig_idx": event_idx,
+                        "type": "non_dialogue",
+                        "raw_line": line,
+                    })
+                event_idx += 1
             else:
                 ass.all_events.append({
                     "orig_idx": event_idx,
                     "type": "raw",
-                    "raw_line": line
+                    "raw_line": line,
                 })
                 event_idx += 1
         else:
-            ass.header_lines.append(line)
+            ass.all_events.append({
+                "orig_idx": event_idx,
+                "type": "raw",
+                "raw_line": line,
+            })
+            event_idx += 1
 
     return ass
 
@@ -257,9 +299,28 @@ def sanitize_source_vi(file_path: str, dialogue_styles: Optional[List[str]] = No
     else:
         raise ValueError(f"Unsupported subtitle format: {ext} (must be .srt or .ass)")
 
+def _stratified_sample(cues: List[SubtitleCue], sample_size: int) -> List[SubtitleCue]:
+    """Sample across start, middle, and end windows so cold-open differences cannot bias offset detection."""
+    n = len(cues)
+    if n <= sample_size:
+        return list(cues)
+    third = max(1, sample_size // 3)
+    rem = sample_size - 2 * third
+    mid_start = max(third, (n - rem) // 2)
+    end_start = max(mid_start + rem, n - third)
+    indices = list(range(0, third)) + list(range(mid_start, min(n, mid_start + rem))) + list(range(end_start, n))
+    seen = set()
+    out: List[SubtitleCue] = []
+    for i in indices:
+        if 0 <= i < n and i not in seen:
+            seen.add(i)
+            out.append(cues[i])
+    return out
+
+
 def detect_global_time_offset(en_cues: List[SubtitleCue], vi_cues: List[SubtitleCue],
                               sample_size: int = 60, max_offset: float = 120.0) -> Dict[str, Any]:
-    """Estimate a global offset from monotonic, one-to-one timing matches.
+    """Estimate a global offset from monotonic, one-to-one timing matches across start/mid/end cues.
 
     The estimate is accepted only with at least three pairs, a strong match
     ratio, low residual spread, and a clear lead over the second-best offset.
@@ -268,8 +329,8 @@ def detect_global_time_offset(en_cues: List[SubtitleCue], vi_cues: List[Subtitle
         return {"offset": 0.0, "accepted": False, "pairs": 0, "mad": None,
                 "confidence": "low", "reason": "one or both sources have no cues"}
 
-    en_sample = en_cues[:sample_size]
-    vi_sample = vi_cues[:sample_size]
+    en_sample = _stratified_sample(en_cues, sample_size)
+    vi_sample = _stratified_sample(vi_cues, sample_size)
     # Quantized start-time differences provide candidate offsets. Evaluate only
     # the strongest histogram peaks to keep the monotonic matcher inexpensive.
     votes: Dict[float, int] = {}

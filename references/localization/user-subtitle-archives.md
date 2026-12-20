@@ -49,6 +49,7 @@ Thư mục gốc: `/media/cuongba956/External/Subtitles/`
   - API PocketBase: `https://releases.moe/api/collections/entries/records?filter=(alID='<AniList_ID>')`
 - **Typesetting Subs (`subs.typesetting.cc`)**:
   - Kho tổng hợp phụ đề Typeset chất lượng cao và font trọn gói.
+  - Xác thực qua biến môi trường `ASS_STUDIO_SUBS_PASSWORD` hoặc chạy `scripts/typesetting_subs.py login --password <PASS>` (lưu cấu hình riêng quyền `600`, không lưu mật khẩu trong repo).
   - Endpoint tải font theo face ID: `https://subs.typesetting.cc/api/fonts/zip?faces=<FaceID_1>,<FaceID_2>`
 - **Nyaa (`nyaa.si`)**:
   - Kho chia sẻ torrent raw BD/WEB anime.

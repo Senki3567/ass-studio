@@ -19,37 +19,16 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 
-def _sw():
-    import surface_warp as sw
-    return sw
-
-
-def _cv2(*args, **kwargs):
-    return _sw()._cv2(*args, **kwargs)
-
-
-def _numpy(*args, **kwargs):
-    return _sw()._numpy(*args, **kwargs)
-
-
-def _load_frame_records(*args, **kwargs):
-    return _sw()._load_frame_records(*args, **kwargs)
-
-
-def _parse_roi(*args, **kwargs):
-    return _sw()._parse_roi(*args, **kwargs)
-
-
-def _preflight_write(*args, **kwargs):
-    return _sw()._preflight_write(*args, **kwargs)
-
-
-def _detect_cadence_unique_indices(*args, **kwargs):
-    return _sw()._detect_cadence_unique_indices(*args, **kwargs)
-
-
-def _extract_bright_cloth_mask(*args, **kwargs):
-    return _sw()._extract_bright_cloth_mask(*args, **kwargs)
+from surface_warp_core import (  # noqa: E402
+    _compute_centerline_endpoint_bend_deg,
+    _cv2,
+    _detect_cadence_unique_indices,
+    _extract_bright_cloth_mask,
+    _load_frame_records,
+    _numpy,
+    _parse_roi,
+    _preflight_write,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +296,6 @@ def detect_suspect_frames(
       2. delta_center_px   (abrupt midpoint jump vs linear neighbor motion via MAD)
       3. delta_arc_ratio   (anomalous arc-length contraction/expansion vs shot median via MAD)
     """
-    sw_mod = _sw()
     records: list[dict[str, Any]] = []
     for idx, fr in enumerate(frames or []):
         if not isinstance(fr, dict) or fr.get("empty", False):
@@ -346,7 +324,7 @@ def detect_suspect_frames(
                     break
                 acc += seg
         bend_deg = float(fr.get("endpoint_bend_deg")) if fr.get("endpoint_bend_deg") is not None else float(
-            sw_mod._compute_centerline_endpoint_bend_deg(pts)
+            _compute_centerline_endpoint_bend_deg(pts)
         )
         f_id = fr.get("frame_index")
         if f_id is None:

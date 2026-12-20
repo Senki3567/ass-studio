@@ -400,59 +400,8 @@ def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument('--schema', action='store_true', default=False)
-                p.add_argument('--compact', action='store_true', default=False)
-                if recursive:
-                    for act in p._actions:
-                        if isinstance(act, argparse._SubParsersAction):
-                            for sp in act.choices.values():
-                                sp.add_argument('--schema', action='store_true', default=False)
-                                sp.add_argument('--compact', action='store_true', default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if '--schema' not in toks:
-                    return None
-                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
-                subcmd = None
-                rest = list(toks)
-                if sub_act and rest and not rest[0].startswith('-') and rest[0] in sub_act.choices:
-                    subcmd = rest.pop(0)
-                unknown = [t for t in rest if t not in ('--schema', '--compact')]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                cmd_label = f'{script_name} {subcmd}'.strip() if subcmd else script_name
-                payload = {
-                    'schema': 'ass-studio.cli-schema.v1',
-                    'command': cmd_label,
-                    'subcommands': list(sub_act.choices.keys()) if (sub_act and not subcmd) else None,
-                    'minimal_example': (examples or {}).get(subcmd, f'python3 scripts/{cmd_label} --compact'),
-                }
-                if payload['subcommands'] is None:
-                    del payload['subcommands']
-                sep = (',', ':') if '--compact' in rest else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def is_compact(flag=False):
-                return bool(flag)
-
-            @staticmethod
-            def emit_json(data, *, compact=False, **_kw):
-                sep = (',', ':') if compact else None
-                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def main(argv=None):

@@ -445,46 +445,8 @@ def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument("--schema", action="store_true", default=False)
-                p.add_argument("--compact", action="store_true", default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if "--schema" not in toks:
-                    return None
-                unknown = [t for t in toks if t not in ("--schema", "--compact")]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                payload = {
-                    "schema": "ass-studio.cli-schema.v1",
-                    "command": script_name,
-                    "required_args": ["input_ttf", "--out"],
-                    "optional_flags": ["--wobble-px", "--step-px", "--ref-fontsize", "--family-suffix", "--seed", "--approx-px", "--strip-hinting", "--schema", "--compact"],
-                    "minimal_example": (examples or {}).get(None, f"python3 scripts/{script_name} orig.ttf --out orig_cel.ttf --compact"),
-                }
-                sep = (",", ":") if "--compact" in toks else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def is_compact(flag=False):
-                return bool(flag)
-
-            @staticmethod
-            def emit_json(data, *, compact=False, **_kw):
-                sep = (",", ":") if compact else None
-                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

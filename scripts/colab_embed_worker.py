@@ -41,17 +41,22 @@ def _resolve_argv(argv: Sequence[str] | None = None) -> list[str]:
     if raw:
         try:
             parsed = json.loads(raw)
-            if isinstance(parsed, list):
-                return [str(x) for x in parsed]
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed ASS_WORKER_ARGS JSON: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("ASS_WORKER_ARGS must be a JSON array of CLI strings")
+        return [str(x) for x in parsed]
     if len(sys.argv) > 1:
         return list(sys.argv[1:])
     return []
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    cli_args = _resolve_argv(argv)
+    try:
+        cli_args = _resolve_argv(argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if len(cli_args) < 2 or cli_args[0] in ("-h", "--help"):
         print("Usage: python3 colab_embed_worker.py <specimens.zip> <embeddings.npz>", file=sys.stderr)
         return 0 if (cli_args and cli_args[0] in ("-h", "--help")) else 2

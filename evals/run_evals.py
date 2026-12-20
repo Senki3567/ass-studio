@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -602,6 +603,129 @@ def _eval_hybrid_85_15_delta_loop() -> dict[str, Any]:
     }
 
 
+def _eval_localization_kfx_organize_stdlib() -> dict[str, Any]:
+    """Case 10: Pure-stdlib localization, KFX inspection, OCR uuencode shield, and ASS organization."""
+    import ass_organize
+    import ocr_worker
+    from alignment import ass_parser, sub_align
+
+    sample_ass = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        "Style: OP,Arial,44,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1\n\n"
+        "[Fonts]\n"
+        "fontname: FakeFont.ttf\n"
+        "[Events] fake uuencode line that must not break parser\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Comment: 0,0:00:01.00,0:00:03.00,OP,,0,0,0,template line,{\\pos($x,$y)}!retime(\"line\",0,0)!\n"
+        "Comment: 0,0:00:01.00,0:00:03.00,OP,,0,0,0,karaoke,{\\k50}A{\\k50}B\n"
+        "Dialogue: 0,0:00:04.00,0:00:06.00,Default,Hero,0,0,0,,Xin chào thế giới!\n"
+        "Dialogue: 0,0:00:06.50,0:00:08.50,Default,Hero,0,0,0,,Hôm nay trời đẹp quá.\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="eval_loc_kfx_") as td:
+        td_p = Path(td)
+        ep_p = td_p / "ep.ass"
+        ep_p.write_text(sample_ass, encoding="utf-8")
+
+        # 1. Alignment parser & OCR parser both shield [Fonts] uuencode lines
+        parsed_align = ass_parser.parse_ass(str(ep_p))
+        assert len(parsed_align.dialogue_cues) == 2
+        ocr_cues, _, is_ass, _ = ocr_worker.parse_sub_file(str(ep_p))
+        assert is_ass and len(ocr_cues) == 2
+
+        # 2. KFX inspect CLI with --only-suspects
+        p_kfx = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "kfx_inspect.py"), str(ep_p), "--only-suspects", "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        kfx_rep = json.loads(p_kfx.stdout)
+        assert "suspect_items" in kfx_rep and kfx_rep["counts"]["component"] == 1 and kfx_rep["counts"]["explicit_source"] == 1
+
+        # 3. Organize + strict lint via CLI
+        org_p = td_p / "ep_org.ass"
+        p_org = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "ass_organize.py"), "organize", str(ep_p), "--output", str(org_p), "--force", "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        org_res = json.loads(p_org.stdout)
+        assert org_p.is_file() and org_res.get("payload_multiset_match") is True, org_res
+        p_lint = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "ass_organize.py"), "lint", str(org_p), "--strict", "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        lint_res = json.loads(p_lint.stdout)
+        assert lint_res.get("status") == "PASS", lint_res
+
+        # 4. Alignment sanitize-sync CLI
+        al_data_p = td_p / "ep_data.json"
+        subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "alignment" / "sub_align.py"),
+                "sanitize-sync", "--en-file", str(ep_p), "--vi-file", str(ep_p),
+                "--out-data", str(al_data_p), "--offset", "none",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        al_rep = json.loads(al_data_p.read_text(encoding="utf-8"))
+        assert len(al_rep["eng_lines"]) == 2 and len(al_rep["vie_lines"]) == 2
+
+    return {
+        "uuencode_shield_dialogues": len(parsed_align.dialogue_cues),
+        "kfx_components": kfx_rep["counts"]["component"],
+        "organize_lint": lint_res["status"],
+        "align_eng_lines": len(al_rep["eng_lines"]),
+    }
+
+
+def _eval_font_profiles_and_colab_hygiene() -> dict[str, Any]:
+    """Case 11: Pure-stdlib font_vi_profiles validation, outline utils, and Colab ASS_WORKER_ARGS safety."""
+    import font_outline_utils
+    import font_vi_profiles
+
+    recipe = font_vi_profiles.default_recipe()
+    font_vi_profiles.apply_set_kv(recipe, "marks.acute.sx=1.15")
+    assert abs(recipe["marks"]["acute"]["sx"] - 1.15) < 1e-6
+
+    typo_rejected = False
+    try:
+        font_vi_profiles.apply_set_kv(recipe, "marks.acute.sxx=1.15")
+    except ValueError as exc:
+        typo_rejected = "sxx" in str(exc) or "Unknown" in str(exc)
+    assert typo_rejected, "Expected apply_set_kv to reject unknown key with ValueError"
+
+    # Outline utils area & resampling on a 100x50 rectangle (perimeter 300)
+    sq = [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)]
+    area = abs(font_outline_utils.signed_area(sq))
+    assert abs(area - 5000.0) < 1e-6
+    resampled = font_outline_utils.resample_closed_contour(sq, 25.0)
+    assert len(resampled) == 12
+
+    # Malformed ASS_WORKER_ARGS must exit 2 cleanly without Python traceback
+    env = dict(os.environ)
+    env["ASS_WORKER_ARGS"] = "{not-valid-json"
+    p_bad = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "colab_workers" / "audio_align_worker.py")],
+        env=env, capture_output=True, text=True,
+    )
+    assert p_bad.returncode == 2 and "Traceback" not in p_bad.stderr
+    err_payload = json.loads(p_bad.stderr)
+    assert err_payload["error"]["code"] == "invalid_worker_args"
+
+    return {
+        "typo_rejected": typo_rejected,
+        "square_area": area,
+        "resampled_pts": len(resampled),
+        "malformed_worker_args_exit": p_bad.returncode,
+    }
+
+
 CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("field_edit_effect_only", _eval_field_edit_effect_only),
     ("layoutres_3d_trap", _eval_layoutres_3d_trap),
@@ -612,6 +736,8 @@ CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("agent_first_primitives", _eval_agent_first_primitives),
     ("multi_surface_agent_loop", _eval_multi_surface_agent_loop),
     ("hybrid_85_15_delta_loop", _eval_hybrid_85_15_delta_loop),
+    ("localization_kfx_organize_stdlib", _eval_localization_kfx_organize_stdlib),
+    ("font_profiles_and_colab_hygiene", _eval_font_profiles_and_colab_hygiene),
 ]
 
 

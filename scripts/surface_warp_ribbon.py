@@ -18,178 +18,35 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 
-def _sw():
-    import surface_warp as sw
-    return sw
-
-
-SURFACE_GROUP_KEY = "surface_warp"
-
-
-def _cv2(*args, **kwargs):
-    return _sw()._cv2(*args, **kwargs)
-
-
-def _numpy(*args, **kwargs):
-    return _sw()._numpy(*args, **kwargs)
-
-
-def _load_frame_records(*args, **kwargs):
-    return _sw()._load_frame_records(*args, **kwargs)
-
-
-def _parse_roi(*args, **kwargs):
-    return _sw()._parse_roi(*args, **kwargs)
-
-
-def _preflight_write(*args, **kwargs):
-    return _sw()._preflight_write(*args, **kwargs)
-
-
-def _build_ribbon_table(*args, **kwargs):
-    return _sw()._build_ribbon_table(*args, **kwargs)
-
-
-def _format_ass_time(*args, **kwargs):
-    return _sw()._format_ass_time(*args, **kwargs)
-
-
-def _midpoint_boundary_ms(*args, **kwargs):
-    return _sw()._midpoint_boundary_ms(*args, **kwargs)
-
-
-def _regularize_ribbon_heights(*args, **kwargs):
-    return _sw()._regularize_ribbon_heights(*args, **kwargs)
-
-
-def _resolve_actor(*args, **kwargs):
-    return _sw()._resolve_actor(*args, **kwargs)
-
-
-def _sanitize_slug(*args, **kwargs):
-    return _sw()._sanitize_slug(*args, **kwargs)
-
-
-def _smooth_1d_gaussian(*args, **kwargs):
-    return _sw()._smooth_1d_gaussian(*args, **kwargs)
-
-
-def _write_ass_output(*args, **kwargs):
-    return _sw()._write_ass_output(*args, **kwargs)
-
-
-def evaluate_surface_quality_gate(*args, **kwargs):
-    return _sw().evaluate_surface_quality_gate(*args, **kwargs)
-
-
-def detect_suspect_frames(*args, **kwargs):
-    return _sw().detect_suspect_frames(*args, **kwargs)
+from surface_warp_core import (  # noqa: E402
+    RIBBON_PRESETS,
+    SURFACE_GROUP_KEY,
+    _build_ribbon_table,
+    _compute_centerline_endpoint_bend_deg,
+    _cv2,
+    _detect_cadence_unique_indices,
+    _extract_bright_cloth_mask,
+    _fit_control_points_from_centerline,
+    _format_ass_time,
+    _load_frame_records,
+    _midpoint_boundary_ms,
+    _numpy,
+    _parse_roi,
+    _preflight_write,
+    _regularize_ribbon_heights,
+    _resolve_actor,
+    _sanitize_slug,
+    _smooth_1d_gaussian,
+    _write_ass_output,
+    resolve_ribbon_preset,
+    select_spline_keyframes,
+)
+from surface_warp_diagnose import detect_suspect_frames, evaluate_surface_quality_gate  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
 # 5. Automated Dense Ribbon Pipeline (`auto-ribbon`: dedup + extract + QA)
 # ---------------------------------------------------------------------------
-
-def _detect_cadence_unique_indices(grays_roi: list[Any], diff_thresh: float = 2.5) -> tuple[list[int], list[float]]:
-    """Deduplicate static anime holds inside ROI via mean abs pixel diff against last unique frame.
-
-    Returns (unique_positions, step_diffs) where `unique_positions` indexes into `grays_roi`.
-    """
-    np = _numpy()
-    if not grays_roi:
-        return [], []
-    thresh = max(0.0, float(diff_thresh))
-    unique_pos = [0]
-    step_diffs: list[float] = [0.0]
-    ref = grays_roi[0].astype(np.float32)
-    for i in range(1, len(grays_roi)):
-        cur = grays_roi[i].astype(np.float32)
-        d = float(np.mean(np.abs(cur - ref)))
-        step_diffs.append(round(d, 4))
-        if d >= thresh:
-            unique_pos.append(i)
-            ref = cur
-    return unique_pos, step_diffs
-
-
-def _extract_bright_cloth_mask(
-    img_bgr,
-    roi_xywh: tuple[int, int, int, int],
-    *,
-    lum_min: float = 200.0,
-    sat_max: float = 16.0,
-):
-    """Extract bright low-saturation cloth banner mask inside ROI with internal holes filled."""
-    cv2 = _cv2()
-    np = _numpy()
-    rx, ry, rw, rh = roi_xywh
-    sub = img_bgr[ry:ry + rh, rx:rx + rw]
-    b, g, r = sub[:, :, 0].astype(np.int16), sub[:, :, 1].astype(np.int16), sub[:, :, 2].astype(np.int16)
-    lum = (b + g + r) / 3.0
-    sat = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
-    raw = ((lum >= float(lum_min)) & (sat <= float(sat_max))).astype(np.uint8)
-    # Break thin 1-2px sparkle/cloud bridges before connected component selection
-    opened = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(opened, connectivity=8)
-    if num_lbl <= 1:
-        return np.zeros((rh, rw), dtype=np.uint8), {"fill_ratio": 0.0, "border_touch_ratio": 0.0, "component_count": 0}
-
-    roi_area = max(1.0, float(rw * rh))
-    rcx, rcy = 0.5 * rw, 0.5 * rh
-    diag = math.hypot(rw, rh)
-    best_lbl = 0
-    best_score = -1.0
-    for lbl in range(1, num_lbl):
-        area = float(stats[lbl, cv2.CC_STAT_AREA])
-        if area < max(40.0, roi_area * 0.01):
-            continue
-        x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
-        y0 = int(stats[lbl, cv2.CC_STAT_TOP])
-        w0 = int(stats[lbl, cv2.CC_STAT_WIDTH])
-        h0 = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        touches = (
-            (1 if x0 <= 1 else 0)
-            + (1 if y0 <= 1 else 0)
-            + (1 if x0 + w0 >= rw - 1 else 0)
-            + (1 if y0 + h0 >= rh - 1 else 0)
-        )
-        cx, cy = float(centroids[lbl, 0]), float(centroids[lbl, 1])
-        dist_norm = math.hypot(cx - rcx, cy - rcy) / max(1.0, diag)
-        border_pen = 0.35 if touches >= 3 else (0.75 if touches == 2 else 1.0)
-        score = area * max(0.25, 1.0 - 0.65 * dist_norm) * border_pen
-        if score > best_score:
-            best_score = score
-            best_lbl = lbl
-
-    if best_lbl == 0:
-        return np.zeros((rh, rw), dtype=np.uint8), {"fill_ratio": 0.0, "border_touch_ratio": 0.0, "component_count": num_lbl - 1}
-
-    comp = (labels == best_lbl).astype(np.uint8)
-    # Keep ribbon geometry mask strict (no soft-shadow grow here) so adjacent bright sleeves/skin
-    # never pull medial-axis endpoints downward. Soft-shadow fold coverage is applied exclusively
-    # in `_expand_cloth_mask_for_paint` when erasing shaded ink strokes.
-    # Close small notches caused by ink touching cloth edge, then fill interior ink holes
-    closed = cv2.morphologyEx(comp, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    filled = np.zeros((rh, rw), dtype=np.uint8)
-    if cnts:
-        largest = max(cnts, key=cv2.contourArea)
-        cv2.drawContours(filled, [largest], -1, 1, thickness=cv2.FILLED)
-
-    perim_n = max(1, 2 * (rw + rh))
-    border_px = (
-        int(filled[0, :].sum())
-        + int(filled[-1, :].sum())
-        + int(filled[:, 0].sum())
-        + int(filled[:, -1].sum())
-    )
-    fill_ratio = float(filled.sum()) / roi_area
-    border_touch_ratio = float(border_px) / float(perim_n)
-    return filled, {
-        "fill_ratio": round(fill_ratio, 4),
-        "border_touch_ratio": round(border_touch_ratio, 4),
-        "component_count": int(num_lbl - 1),
-    }
 
 
 def _expand_cloth_mask_for_paint(
@@ -1260,10 +1117,11 @@ def run_auto_ribbon(
     spatial_smooth: float = 1.2,
     temporal_smooth: int = 1,
     max_temporal_disp_px: float = 14.0,
-    cloth_lum_min: float = 205.0,
-    cloth_sat_max: float = 12.0,
-    ink_lum_max: float = 135.0,
-    ink_sat_max: float = 35.0,
+    cloth_lum_min: float | None = None,
+    cloth_sat_max: float | None = None,
+    ink_lum_max: float | None = None,
+    ink_sat_max: float | None = None,
+    preset: str | None = None,
     paint_over: bool = False,
     paint_dilate: int = 4,
     paint_blur: float = 1.8,
@@ -1283,6 +1141,17 @@ def run_auto_ribbon(
     """Run deterministic auto-ribbon extraction: cadence dedup + dense ribbon + metrics + optional paint-over/QA."""
     cv2 = _cv2()
     np = _numpy()
+    preset_cfg = resolve_ribbon_preset(preset) if preset else None
+    if preset_cfg is not None:
+        cloth_lum_min = float(preset_cfg["cloth_lum_min"]) if cloth_lum_min is None else float(cloth_lum_min)
+        cloth_sat_max = float(preset_cfg["cloth_sat_max"]) if cloth_sat_max is None else float(cloth_sat_max)
+        ink_lum_max = float(preset_cfg["ink_lum_max"]) if ink_lum_max is None else float(ink_lum_max)
+        ink_sat_max = float(preset_cfg["ink_sat_max"]) if ink_sat_max is None else float(ink_sat_max)
+    else:
+        cloth_lum_min = 205.0 if cloth_lum_min is None else float(cloth_lum_min)
+        cloth_sat_max = 12.0 if cloth_sat_max is None else float(cloth_sat_max)
+        ink_lum_max = 135.0 if ink_lum_max is None else float(ink_lum_max)
+        ink_sat_max = 35.0 if ink_sat_max is None else float(ink_sat_max)
     if mask_mode not in ("auto", "bright-cloth", "ink-band", "source-text", "external"):
         raise ValueError(
             f"Unsupported mask_mode {mask_mode!r} (choose auto, bright-cloth, ink-band, source-text, external)"
@@ -1813,7 +1682,6 @@ def run_auto_ribbon(
         )
 
     # Measure per-frame surface bending deformation, endpoint hook angle, center drift & compact spline control_points
-    sw_mod = _sw()
     cp_count = max(3, min(9, int(control_points_count)))
     frame_arcs: list[tuple[int, float]] = []
     frame_hmeds: list[tuple[int, float]] = []
@@ -1834,9 +1702,9 @@ def run_auto_ribbon(
             frame_hmeds.append((fi_u, hm_u))
         if len(ctr_u) >= 2:
             c_arr = np.asarray(ctr_u, dtype=float)
-            uf["control_points"] = sw_mod._fit_control_points_from_centerline(c_arr, n_points=cp_count)
+            uf["control_points"] = _fit_control_points_from_centerline(c_arr, n_points=cp_count)
             uf["height_px"] = round(hm_u, 2)
-            ep_bend = float(sw_mod._compute_centerline_endpoint_bend_deg(c_arr))
+            ep_bend = float(_compute_centerline_endpoint_bend_deg(c_arr))
             uf["endpoint_bend_deg"] = round(ep_bend, 2)
             endpoint_bends.append((fi_u, ep_bend))
             mid_pt = c_arr[len(c_arr) // 2]
@@ -1976,7 +1844,7 @@ def run_auto_ribbon(
             ],
         }
         if select_keyframes and len(spline_doc["frames"]) >= 2:
-            spline_doc = sw_mod.select_spline_keyframes(
+            spline_doc = select_spline_keyframes(
                 spline_doc,
                 min_keyframes=min_keyframes,
                 max_keyframes=max_keyframes,

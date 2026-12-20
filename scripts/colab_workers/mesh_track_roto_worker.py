@@ -56,6 +56,7 @@ except ImportError:
     agent_io = _AgentIOFallback
 
 
+DEFAULT_CACHE_DIR = os.environ.get("ASS_STUDIO_COLAB_CACHE", "/content/drive/MyDrive/ass_studio_cache/models")
 TRACKER_BACKENDS = ("auto", "cotracker3", "alltracker", "spatracker2", "pyrlk")
 ROTO_BACKENDS = (
     "auto",
@@ -926,7 +927,7 @@ def run_mesh_track_roto(
     sam_model: str = "tiny",
     samurai: bool = False,
     fps: float = 24000 / 1001,
-    cache_dir: str = "/content/drive/MyDrive/ass_studio_cache/models",
+    cache_dir: str = DEFAULT_CACHE_DIR,
     device: str = "auto",
     fp16: bool = True,
     force: bool = False,
@@ -1264,7 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sam-model", choices=("tiny", "small"), default="tiny")
     parser.add_argument("--samurai", action="store_true", help="Enable SAMURAI Kalman motion-aware tracking & jump gating")
     parser.add_argument("--fps", type=float, default=24000 / 1001)
-    parser.add_argument("--cache-dir", default="/content/drive/MyDrive/ass_studio_cache/models")
+    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--fp16", action="store_true", default=True)
     parser.add_argument("--out-dir", help="Output directory for mesh_track.json and masks")
@@ -1273,7 +1274,13 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_schema_arg(parser)
 
     if argv is None and os.environ.get("ASS_WORKER_ARGS"):
-        argv = json.loads(os.environ["ASS_WORKER_ARGS"])
+        try:
+            parsed_env = json.loads(os.environ["ASS_WORKER_ARGS"])
+        except json.JSONDecodeError as exc:
+            return agent_io.emit_error("invalid_worker_args", f"Malformed ASS_WORKER_ARGS JSON: {exc}")
+        if not isinstance(parsed_env, list):
+            return agent_io.emit_error("invalid_worker_args", "ASS_WORKER_ARGS must be a JSON array of CLI strings")
+        argv = [str(x) for x in parsed_env]
     args = parser.parse_args(argv)
     if args.schema:
         return agent_io.emit_schema(MESH_ROTO_SCHEMA, compact=args.compact)

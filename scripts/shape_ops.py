@@ -1988,36 +1988,29 @@ def _get_agent_io():
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        import agent_io
-        return agent_io
+        import _common
+        return _common.load_agent_io()
     except ImportError:
         class _AgentIOFallback:
             @staticmethod
             def add_compact_arg(p):
                 p.add_argument("--compact", action="store_true", help="Emit compact JSON summary")
-
             @staticmethod
             def add_schema_arg(p):
                 p.add_argument("--schema", action="store_true", help="Print JSON Schema + minimal example and exit 0")
-
             @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
-
             @classmethod
             def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
                 out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
+                sep = (",", ":") if cls.is_compact(compact) else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep), file=out)
             @classmethod
             def emit_schema(cls, schema_dict, *, compact=False, stream=None):
                 cls.emit_json(schema_dict, compact=compact, stream=stream)
                 return 0
-
         return _AgentIOFallback
 
 

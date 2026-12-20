@@ -993,6 +993,26 @@ def track_sequence(
         'mean_warped_mae': round(float(sum(valid_maes) / len(valid_maes)), 6) if valid_maes else None,
         'max_warped_mae': round(float(max(valid_maes)), 6) if valid_maes else None,
     }
+    suspect_items = []
+    for r in results:
+        st = r.get('status')
+        if st in ('diverged', 'failed', 'needs_review') or r.get('diverged'):
+            sev = 'error' if (st == 'failed' or r.get('diverged')) else 'warning'
+            score = 1.0 if st == 'failed' else (0.9 if r.get('diverged') else 0.6)
+            if r.get('warped_mae') is not None:
+                score = round(score + min(0.5, float(r['warped_mae']) / 50.0), 4)
+            suspect_items.append({
+                'kind': f'track_{st}',
+                'severity': sev,
+                'score': score,
+                'frame': r.get('frame_index_0based'),
+                'warped_mae': r.get('warped_mae'),
+                'raw_mae': r.get('raw_mae'),
+                'ecc_fallback': bool(r.get('ecc_fallback')),
+                'message': f"frame {r.get('frame_index_0based')}: {st} (warped_mae={r.get('warped_mae')})",
+            })
+    suspect_items.sort(key=lambda x: (-float(x.get('score', 0.0)), int(x.get('frame') or 0)))
+
     return {
         'schema': 'ass-studio.motion.v1',
         'tracker': 'motion_track',
@@ -1009,6 +1029,7 @@ def track_sequence(
         'fb_threshold_px': float(fb_thresh),
         'ransac_threshold_px': float(ransac_thresh),
         'frames': results,
+        'suspect_items': suspect_items,
         'skipped_points': [],
         'unmeasured_frame_intervals': gaps,
         'warnings': top_warnings,
@@ -1046,28 +1067,34 @@ def main(argv=None):
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        import agent_io
+        import _common
+        agent_io = _common.load_agent_io()
     except ImportError:
         class _AgentIOFallback:
             @staticmethod
             def add_compact_arg(p):
                 p.add_argument('--compact', action='store_true', help='Emit compact JSON summary')
-
+            @staticmethod
+            def add_schema_arg(p):
+                p.add_argument('--schema', action='store_true', help='Print JSON Schema + minimal example and exit 0')
             @staticmethod
             def is_compact(flag=False):
                 import os as _os
                 return bool(flag) or _os.environ.get('ASS_STUDIO_COMPACT', '').strip().lower() in ('1', 'true', 'yes', 'on')
-
             @classmethod
             def emit_json(cls, data, *, compact=False, max_items=10, report_path=None, stream=None):
                 out = stream if stream is not None else sys.stdout
-                if cls.is_compact(compact):
-                    print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), file=out)
-                else:
-                    print(json.dumps(data, indent=2, ensure_ascii=False), file=out)
-
+                sep = (',', ':') if cls.is_compact(compact) else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep), file=out)
+            @classmethod
+            def emit_schema(cls, schema_dict, *, compact=False, stream=None):
+                cls.emit_json(schema_dict, compact=compact, stream=stream)
+                return 0
         agent_io = _AgentIOFallback
 
+    parser.add_argument('--override-frames', help='Optional JSON patch file mapping frame_index -> override dict (matrix/status/origin_translation_px)')
+    parser.add_argument('--only-suspects', action='store_true', default=False, help='Emit only suspect_items and summary to stdout')
+    parser.add_argument('--max-items', type=int, default=20, help='Max suspect/frame items printed in compact/filtered stdout (default: 20)')
     parser.add_argument('--out', help='Output track.json path (prints full JSON to stdout if omitted)')
     parser.add_argument('--force', action='store_true', help='Overwrite existing --out file')
     agent_io.add_compact_arg(parser)
@@ -1163,12 +1190,47 @@ def main(argv=None):
                 end_frames=args.extrapolate_end,
                 max_degree=args.extrapolate_degree,
             )
+        if args.override_frames:
+            ov_raw = json.loads(Path(args.override_frames).read_text(encoding='utf-8'))
+            ov_map = ov_raw.get('frames', ov_raw) if isinstance(ov_raw, dict) else {}
+            if isinstance(ov_map, dict):
+                by_idx = {int(k): v for k, v in ov_map.items() if str(k).lstrip('-').isdigit() and isinstance(v, dict)}
+                for row in report.get('frames', []):
+                    fidx = row.get('frame_index_0based')
+                    if fidx in by_idx:
+                        row.update(by_idx[fidx])
+                        row['overridden'] = True
+        max_n = max(1, int(getattr(args, 'max_items', 20)))
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-            agent_io.emit_json({'output': str(out_path), 'summary': report['summary'], 'warnings': report['warnings']}, compact=args.compact, report_path=out_path)
+            stdout_payload = {
+                'output': str(out_path),
+                'summary': report['summary'],
+                'warnings': report['warnings'],
+                'suspect_count': len(report.get('suspect_items', [])),
+                'suspect_items': report.get('suspect_items', [])[:max_n],
+            }
+            agent_io.emit_json(stdout_payload, compact=args.compact, max_items=max_n, report_path=out_path)
         else:
-            agent_io.emit_json(report, compact=args.compact)
+            if getattr(args, 'only_suspects', False):
+                stdout_payload = {
+                    'schema': report['schema'],
+                    'summary': report['summary'],
+                    'suspect_count': len(report.get('suspect_items', [])),
+                    'suspect_items': report.get('suspect_items', [])[:max_n],
+                    'warnings': report['warnings'],
+                }
+            elif agent_io.is_compact(args.compact):
+                stdout_payload = dict(report)
+                stdout_payload['frames'] = [
+                    {k: v for k, v in fr.items() if k not in ('file', 'matrix_ref_to_frame', 'homography_ref_to_frame')}
+                    for fr in report.get('frames', [])[:max_n]
+                ]
+                stdout_payload['suspect_items'] = report.get('suspect_items', [])[:max_n]
+            else:
+                stdout_payload = report
+            agent_io.emit_json(stdout_payload, compact=args.compact, max_items=max_n)
         s = report['summary']
         return 3 if (s['diverged'] or s['failed'] or s['needs_review']) else 0
     except (ValueError, OSError, KeyError) as exc:

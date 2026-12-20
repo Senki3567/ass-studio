@@ -25,7 +25,7 @@
 
 ## 2. Cấu hình OCR trong bộ tích hợp
 
-Worker tích hợp đọc key từ `~/.config/hardsub-ocr/api_keys` (quyền 600), `HARDSUB_GEMINI_API_KEYS_FILE`, `HARDSUB_GEMINI_API_KEYS` hoặc `GEMINI_API_KEY`. Bản skill/ZIP không chứa credential; khi cài trên máy đang dùng, có thể giữ cấu hình OCR riêng hiện có. Không in key trong log hoặc kết quả.
+Worker tích hợp đọc key từ `~/.config/ass-studio/ocr_api_keys` (quyền 600; vẫn hỗ trợ tương thích ngược `~/.config/hardsub-ocr/api_keys`), `HARDSUB_GEMINI_API_KEYS_FILE`, `HARDSUB_GEMINI_API_KEYS` hoặc `GEMINI_API_KEY`. Bản skill/ZIP không chứa credential; khi cài trên máy đang dùng, có thể giữ cấu hình OCR riêng hiện có. Không in key trong log hoặc kết quả.
 
 Khai báo `HARDSUB_GEMINI_OCR_MODELS` và `HARDSUB_GEMINI_RESCUE_MODELS` theo các model project đang cho phép. Doctor kiểm tra cả hai allowlist trước đợt chạy; primary chỉ dùng rescue khi có cue cần rescue. Tên/quota cũ trong lịch sử không là mặc định ổn định. Checkpoint và key/model pool giữ cơ chế resume; không coi nhiều key cùng project là quota riêng hoặc dùng rotation để vượt giới hạn.
 

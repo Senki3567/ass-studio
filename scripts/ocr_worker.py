@@ -19,7 +19,10 @@ import base64
 import urllib.error
 import urllib.request
 import urllib.parse
-from PIL import Image, ImageDraw, ImageStat
+try:
+    from PIL import Image, ImageDraw, ImageStat
+except ImportError:
+    Image = ImageDraw = ImageStat = None  # type: ignore[assignment]
 
 
 class TechnicalPipelineError(RuntimeError):
@@ -219,12 +222,17 @@ def ass_leading_tags(t):
 
 def parse_sub_file(sub_path, styles=None):
     """
-    Parse file .ass hoặc .srt.
+    Parse file .ass hoặc .srt (dùng canonical ass_tools.Document cho .ass để bảo vệ [Fonts]/[Graphics]).
     styles: set of style names to keep (None = keep all).
     Trả về: (items, raw_lines, is_ass, ass_header)
     """
-    with open(sub_path, "r", encoding="utf-8-sig", errors="ignore") as f:
-        content = f.read()
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    with open(sub_path, "rb") as _rf:
+        raw_bytes = _rf.read()
+    content = raw_bytes.decode("utf-8-sig", errors="ignore")
 
     items = []
     is_ass = sub_path.lower().endswith(".ass") or ".ass." in sub_path.lower() or "[Script Info]" in content
@@ -233,55 +241,63 @@ def parse_sub_file(sub_path, styles=None):
     ass_header = ""
 
     if is_ass:
-        header_match = re.search(r"(?is)^(.*?\[Events\][^\S\r\n]*\r?\n\s*Format:[^\r\n]*\r?\n)", content)
+        import ass_tools
+        try:
+            doc = ass_tools.Document(raw_bytes)
+            raw_lines = list(doc.lines)
+        except ValueError:
+            doc = ass_tools.Document(content.encode("utf-8"))
+            raw_lines = list(doc.lines)
+
+        header_match = re.search(r"(?is)^(.*?\[Events\][^\S\r\n]*\r?\n\s*Format:[^\r\n]*\r?\n)", "".join(raw_lines))
         if header_match:
             ass_header = header_match.group(1)
 
-        for idx, line in enumerate(raw_lines):
-            s = line.strip()
-            if not s or s.startswith(";"):
+        for line_num, ev in doc.events.items():
+            if ev.kind != "Dialogue":
                 continue
-            m = re.match(r"(?i)^Dialogue\s*:\s*", line)
-            if not m:
+            row = ev.data()
+            style = row.get("Style", "").strip()
+            if styles is not None and style not in styles:
                 continue
+            layer = row.get("Layer", "0").strip()
+            start_raw = row.get("Start", "0:00:00.00").strip()
+            end_raw = row.get("End", "0:00:00.00").strip()
+            name = row.get("Name", "").strip()
+            ml = row.get("MarginL", "0").strip()
+            mr = row.get("MarginR", "0").strip()
+            mv = row.get("MarginV", "0").strip()
+            effect = row.get("Effect", "").strip()
+            text_raw = row.get("Text", "")
 
-            payload = line[m.end():].rstrip("\r\n")
-            parts = payload.split(",", 9)
-            if len(parts) == 10:
-                layer, start_raw, end_raw, style, name, ml, mr, mv, effect = [p.strip() for p in parts[:9]]
-                # Style filter
-                if styles is not None and style not in styles:
-                    continue
-                text_raw = parts[9]
-                # Check if there is an existing inline comment (non-backslash)
-                comment_match = re.search(r"\{([^\}\\]+)\}", text_raw)
-                if comment_match:
-                    clean_text = comment_match.group(1).strip()
-                else:
-                    clean_text = strip_ass_tags(text_raw)
-                    clean_text = re.sub(r"^\[(?:NEED_FIX:)?[A-Z_]+\]\s*", "", clean_text).strip()
-                leading_tags = ass_leading_tags(text_raw)
-                items.append({
-                    "id": len(items) + 1,
-                    "line_idx": idx,
-                    "start_sec": tc_to_sec(start_raw),
-                    "end_sec": tc_to_sec(end_raw),
-                    "start_raw": start_raw,
-                    "end_raw": end_raw,
-                    "en_ref": clean_text,
-                    "leading_tags": leading_tags,
-                    "text_raw": text_raw,
-                    "ass_fields": {
-                        "layer": layer,
-                        "style": style,
-                        "name": name,
-                        "ml": ml,
-                        "mr": mr,
-                        "mv": mv,
-                        "effect": effect
-                    },
-                    "raw_line": line
-                })
+            comment_match = re.search(r"\{([^\}\\]+)\}", text_raw)
+            if comment_match:
+                clean_text = comment_match.group(1).strip()
+            else:
+                clean_text = strip_ass_tags(text_raw)
+                clean_text = re.sub(r"^\[(?:NEED_FIX:)?[A-Z_]+\]\s*", "", clean_text).strip()
+            leading_tags = ass_leading_tags(text_raw)
+            items.append({
+                "id": len(items) + 1,
+                "line_idx": line_num - 1,
+                "start_sec": tc_to_sec(start_raw),
+                "end_sec": tc_to_sec(end_raw),
+                "start_raw": start_raw,
+                "end_raw": end_raw,
+                "en_ref": clean_text,
+                "leading_tags": leading_tags,
+                "text_raw": text_raw,
+                "ass_fields": {
+                    "layer": layer,
+                    "style": style,
+                    "name": name,
+                    "ml": ml,
+                    "mr": mr,
+                    "mv": mv,
+                    "effect": effect,
+                },
+                "raw_line": raw_lines[line_num - 1] if 0 <= line_num - 1 < len(raw_lines) else ev.render(),
+            })
     else:
         # SRT Parser
         def flush_block(b):
@@ -328,8 +344,19 @@ def _label_sort_key(tag):
         return (int(m.group(1)), m.group(2))
     return (999999, tag)
 
-def _crop_filter(crop_mode):
-    """Return a deterministic visual transform; never infer subtitle semantics."""
+def _crop_filter(crop_mode, crop_box=None):
+    """Return a deterministic visual transform; supports bottom/top/full or custom crop_box='x,y,w,h'."""
+    if crop_box:
+        parts = [p.strip() for p in str(crop_box).split(",") if p.strip()]
+        if len(parts) != 4:
+            raise ValueError("crop_box phải có dạng x,y,w,h (pixel hoặc tỷ lệ 0..1)")
+        vals = [float(p) for p in parts]
+        x, y, w, h = vals
+        if w <= 0 or h <= 0 or x < 0 or y < 0:
+            raise ValueError("crop_box x,y >= 0 và w,h > 0")
+        if max(vals) <= 1.0:
+            return f"crop=in_w*{w:.4f}:in_h*{h:.4f}:in_w*{x:.4f}:in_h*{y:.4f},scale=560:-2:flags=lanczos"
+        return f"crop={int(round(w))}:{int(round(h))}:{int(round(x))}:{int(round(y))},scale=560:-2:flags=lanczos"
     filters = {
         "bottom": "crop=in_w:in_h*0.24:0:in_h*0.74,scale=560:-2:flags=lanczos",
         "top": "crop=in_w:in_h*0.24:0:in_h*0.02,scale=560:-2:flags=lanczos",
@@ -363,37 +390,20 @@ def _safe_interval(item):
 
 
 def _atomic_json_dump(path, data, *, indent=None, separators=None):
-    """Write only complete JSON files so interrupted jobs never look successful."""
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".hardsub-", suffix=".json", dir=parent, text=True)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent, separators=separators)
-            f.write("\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        raise
+    """Write only complete JSON files via shared _common.atomic_json_dump."""
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import _common
+    _common.atomic_json_dump(path, data, indent=indent, separators=separators)
 
 
 def _atomic_text_write(path, content, *, encoding="utf-8-sig"):
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".hardsub-", suffix=".tmp", dir=parent, text=True)
-    try:
-        with os.fdopen(fd, "w", encoding=encoding) as f:
-            f.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        raise
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import _common
+    _common.atomic_write_text(path, content, encoding=encoding)
 
 
 def _is_uniform_strip(image):
@@ -423,7 +433,7 @@ def _save_contact_sheet(tiles, output_path, columns=3):
     return {"columns": cols, "rows": rows, "tile_width": tile_w, "tile_height": tile_h}
 
 
-def build_mega_batches(video_path, items, out_dir="/tmp/sub_ocr", batch_size=20, crop_mode="bottom", source_info=None):
+def build_mega_batches(video_path, items, out_dir="/tmp/sub_ocr", batch_size=20, crop_mode="bottom", source_info=None, crop_box=None):
     """Extract one safe midpoint per cue and build validated, 3-column OCR sheets."""
     if not isinstance(batch_size, int) or batch_size < 1:
         raise TechnicalPipelineError("batch_size phải là số nguyên dương.")
@@ -431,12 +441,12 @@ def build_mega_batches(video_path, items, out_dir="/tmp/sub_ocr", batch_size=20,
     os.makedirs(f"{out_dir}/frames", exist_ok=True)
     os.makedirs(f"{out_dir}/batches", exist_ok=True)
 
-    vf = _crop_filter(crop_mode)
+    vf = _crop_filter(crop_mode, crop_box=crop_box)
     manifest = {
         "version": 2,
         "run_id": f"{int(time.time())}-{os.getpid()}",
         "source": {"video": _file_identity(video_path), "video_meta": video_meta, **(source_info or {})},
-        "render": {"crop_mode": crop_mode, "filter": vf, "batch_size": batch_size, "columns": 3},
+        "render": {"crop_mode": crop_mode, "crop_box": crop_box, "filter": vf, "batch_size": batch_size, "columns": 3},
         "cues": {},
         "labels": {},
         "prefilled": {},
@@ -654,9 +664,11 @@ def _gemini_api_keys():
     keys = []
     key_file = os.environ.get("HARDSUB_GEMINI_API_KEYS_FILE", "").strip()
     if not key_file:
-        default_file = os.path.expanduser("~/.config/hardsub-ocr/api_keys")
-        if os.path.isfile(default_file):
-            key_file = default_file
+        for candidate in ("~/.config/ass-studio/ocr_api_keys", "~/.config/hardsub-ocr/api_keys"):
+            expanded = os.path.expanduser(candidate)
+            if os.path.isfile(expanded):
+                key_file = expanded
+                break
     if key_file:
         try:
             mode = os.stat(key_file).st_mode
@@ -1096,58 +1108,63 @@ def export_sub(input_sub_path, output_sub_path, items, aligned_map, raw_lines=No
         aligned_map[s_id] = al_info
         aligned_map[str(s_id)] = al_info
 
-    # ==================== NHÁNH 1: ASS FILE VỚI RAW LINES ====================
+    _KNOWN_OCR_EFFECTS = {
+        "NEED_FIX", "xxx", "DIRECT", "MERGE_N1", "COPY_M", "DUP_CASCADE",
+        "MISSING_ROLLOVER", "RESCUE_CAND", "TOP_RESCUE", "RESCUE",
+        "SEQ_SPLIT", "NEED_SEQ_PROBE", "NEED_SEMANTIC_REVIEW", "MISSING", "MERGED_INTO",
+    }
+
+    def _format_ass_row(it, include_style_in_report=True):
+        nonlocal matched_count, missing_count
+        s_id = it["id"]
+        al_info = _normalize_al_info(aligned_map.get(s_id) or aligned_map.get(str(s_id)))
+        vi_text = str(al_info.get("vi", "") or "").strip()
+        method = al_info.get("method", "MISSING")
+
+        flds = it.get("ass_fields", {})
+        leading_tags = it.get("leading_tags", "")
+        clean_en = it.get("en_ref", "").strip().replace("{", "(").replace("}", ")")
+        en_inline = f"{{{clean_en}}}" if clean_en else ""
+
+        if not vi_text or vi_text in ("[MISSING]", "[EMPTY]"):
+            effect = "" if method == "DIRECT" else method
+            final_text = f"{leading_tags}{en_inline}".strip()
+            missing_count += 1
+        else:
+            if method == "DIRECT":
+                orig_eff = flds.get("effect", "")
+                effect = "" if (orig_eff in _KNOWN_OCR_EFFECTS or orig_eff.startswith("NEED_FIX")) else orig_eff
+            else:
+                effect = method
+            clean_vi = re.sub(r"^\{[^\}\\]+\}\s*", "", vi_text).strip()
+            final_text = f"{leading_tags}{en_inline}{clean_vi}".strip()
+            matched_count += 1
+
+        dialogue_line = (
+            f"Dialogue: {flds.get('layer', '0')},{it.get('start_raw', sec_to_ass_tc(it['start_sec']))},"
+            f"{it.get('end_raw', sec_to_ass_tc(it['end_sec']))},{flds.get('style', 'Default')},"
+            f"{flds.get('name', '')},{flds.get('ml', '0')},{flds.get('mr', '0')},"
+            f"{flds.get('mv', '0')},{effect},{final_text}"
+        )
+        rec = {
+            "id": s_id,
+            "en_ref": clean_en,
+            "vi_aligned": vi_text,
+            "method": method,
+            "effect": effect,
+            "sources": al_info.get("sources", [s_id]),
+        }
+        if include_style_in_report:
+            rec["style"] = flds.get("style", "")
+        cues_report.append(rec)
+        return dialogue_line
+
+    # ==================== NHÁNH ASS (RAW LINES HOẶC TẠO MỚI) ====================
     if is_ass and raw_lines:
         out_raw_lines = list(raw_lines)
         for it in items:
-            s_id = it["id"]
-            line_idx = it["line_idx"]
-            al_info = _normalize_al_info(aligned_map.get(s_id) or aligned_map.get(str(s_id)))
-            vi_text = str(al_info.get("vi", "") or "").strip()
-            method = al_info.get("method", "MISSING")
-
-            flds = it.get("ass_fields", {})
-            leading_tags = it.get("leading_tags", "")
-            clean_en = it.get("en_ref", "").strip().replace("{", "(").replace("}", ")")
-
-            en_inline = f"{{{clean_en}}}" if clean_en else ""
-            if not vi_text or vi_text in ("[MISSING]", "[EMPTY]"):
-                effect = "" if method == "DIRECT" else method
-                final_text = f"{leading_tags}{en_inline}".strip()
-                missing_count += 1
-            else:
-                if method == "DIRECT":
-                    orig_eff = flds.get("effect", "")
-                    known_methods = {"NEED_FIX", "xxx", "DIRECT", "MERGE_N1", "COPY_M", "DUP_CASCADE", "MISSING_ROLLOVER", "RESCUE_CAND", "TOP_RESCUE", "RESCUE", "SEQ_SPLIT", "NEED_SEQ_PROBE", "NEED_SEMANTIC_REVIEW", "MISSING", "MERGED_INTO"}
-                    effect = "" if (orig_eff in known_methods or orig_eff.startswith("NEED_FIX")) else orig_eff
-                else:
-                    effect = method
-
-                clean_vi = re.sub(r"^\{[^\}\\]+\}\s*", "", vi_text).strip()
-                final_text = f"{leading_tags}{en_inline}{clean_vi}".strip()
-                matched_count += 1
-
-            dialogue_line = (
-                f"Dialogue: {flds.get('layer', '0')},{it.get('start_raw', sec_to_ass_tc(it['start_sec']))},"
-                f"{it.get('end_raw', sec_to_ass_tc(it['end_sec']))},{flds.get('style', 'Default')},"
-                f"{flds.get('name', '')},{flds.get('ml', '0')},{flds.get('mr', '0')},"
-                f"{flds.get('mv', '0')},{effect},{final_text}{nl}"
-            )
-            out_raw_lines[line_idx] = dialogue_line
-
-            cues_report.append({
-                "id": s_id,
-                "style": flds.get("style", ""),
-                "en_ref": clean_en,
-                "vi_aligned": vi_text,
-                "method": method,
-                "effect": effect,
-                "sources": al_info.get("sources", [s_id])
-            })
-
+            out_raw_lines[it["line_idx"]] = _format_ass_row(it, include_style_in_report=True) + nl
         _atomic_text_write(output_sub_path, "".join(out_raw_lines))
-
-    # ==================== NHÁNH 2: ASS FILE MỚI HOẶC KHÔNG CÓ RAW LINES ====================
     elif is_ass:
         if not ass_header:
             ass_header = (
@@ -1158,52 +1175,9 @@ def export_sub(input_sub_path, output_sub_path, items, aligned_map, raw_lines=No
             )
         if not ass_header.endswith("\n"):
             ass_header += "\n"
-
         out_lines = [ass_header.rstrip("\r\n")]
         for it in items:
-            s_id = it["id"]
-            al_info = _normalize_al_info(aligned_map.get(s_id) or aligned_map.get(str(s_id)))
-            vi_text = str(al_info.get("vi", "") or "").strip()
-            method = al_info.get("method", "MISSING")
-
-            flds = it.get("ass_fields", {})
-            leading_tags = it.get("leading_tags", "")
-            clean_en = it.get("en_ref", "").strip().replace("{", "(").replace("}", ")")
-
-            en_inline = f"{{{clean_en}}}" if clean_en else ""
-            if not vi_text or vi_text in ("[MISSING]", "[EMPTY]"):
-                effect = "" if method == "DIRECT" else method
-                final_text = f"{leading_tags}{en_inline}".strip()
-                missing_count += 1
-            else:
-                if method == "DIRECT":
-                    orig_eff = flds.get("effect", "")
-                    known_methods = {"NEED_FIX", "xxx", "DIRECT", "MERGE_N1", "COPY_M", "DUP_CASCADE", "MISSING_ROLLOVER", "RESCUE_CAND", "TOP_RESCUE", "RESCUE", "SEQ_SPLIT", "NEED_SEQ_PROBE", "NEED_SEMANTIC_REVIEW", "MISSING", "MERGED_INTO"}
-                    effect = "" if (orig_eff in known_methods or orig_eff.startswith("NEED_FIX")) else orig_eff
-                else:
-                    effect = method
-
-                clean_vi = re.sub(r"^\{[^\}\\]+\}\s*", "", vi_text).strip()
-                final_text = f"{leading_tags}{en_inline}{clean_vi}".strip()
-                matched_count += 1
-
-            dialogue_line = (
-                f"Dialogue: {flds.get('layer', '0')},{it.get('start_raw', sec_to_ass_tc(it['start_sec']))},"
-                f"{it.get('end_raw', sec_to_ass_tc(it['end_sec']))},{flds.get('style', 'Default')},"
-                f"{flds.get('name', '')},{flds.get('ml', '0')},{flds.get('mr', '0')},"
-                f"{flds.get('mv', '0')},{effect},{final_text}"
-            )
-            out_lines.append(dialogue_line)
-
-            cues_report.append({
-                "id": s_id,
-                "en_ref": clean_en,
-                "vi_aligned": vi_text,
-                "method": method,
-                "effect": effect,
-                "sources": al_info.get("sources", [s_id])
-            })
-
+            out_lines.append(_format_ass_row(it, include_style_in_report=False))
         _atomic_text_write(output_sub_path, "\n".join(out_lines) + "\n")
     else:
         # SRT Export
@@ -1594,7 +1568,7 @@ _OCR_SUBCOMMAND_SCHEMAS = {
     },
     "batch-extract": {
         "required_args": ["--video-dir", "--sub-dir", "--styles"],
-        "optional_flags": ["--batch-size", "--out-base", "--episodes", "--replace-run", "--schema", "--compact"],
+        "optional_flags": ["--batch-size", "--out-base", "--episodes", "--crop-mode", "--crop-box", "--replace-run", "--schema", "--compact"],
         "minimal_example": "python3 scripts/ocr_worker.py batch-extract --video-dir videos --sub-dir subs --styles Default --compact",
     },
     "ocr-vlm": {
@@ -1609,7 +1583,7 @@ _OCR_SUBCOMMAND_SCHEMAS = {
     },
     "pr-view": {
         "required_args": ["pr_tasks.json"],
-        "optional_flags": ["--start", "--count", "--schema", "--compact"],
+        "optional_flags": ["--start", "--count", "--only-suspects", "--status-filter", "--schema", "--compact"],
         "minimal_example": "python3 scripts/ocr_worker.py pr-view pr_tasks.json --start 1 --count 20 --compact",
     },
     "merge-pr": {
@@ -1644,25 +1618,8 @@ def _load_agent_io():
     scripts_dir = os.path.dirname(os.path.abspath(__file__))
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def is_compact(flag=False):
-                return bool(flag)
-
-            @staticmethod
-            def emit_json(data, *, compact=False, **_kw):
-                sep = (",", ":") if compact else None
-                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-
-            @staticmethod
-            def run_with_compact_stdout(fn, *, compact=False, **_kw):
-                return fn()
-
-        return _Fallback()
+    import _common
+    return _common.load_agent_io()
 
 
 def _cli_help():
@@ -1670,10 +1627,10 @@ def _cli_help():
     print("  [global flags] --schema [--compact]  (machine-readable JSON schema discovery; --compact emits 1-line JSON)")
     print("  ocr-doctor --video <video> --sub <file.ass> [--styles S1,S2] [--compact]")
     print("  preflight --video-dir <dir> --sub-dir <dir> [--episodes E01,E02] [--compact]")
-    print("  batch-extract --video-dir <dir> --sub-dir <dir> --styles <S1,S2> [--out-base /tmp/sub_ocr] [--replace-run] [--compact]")
+    print("  batch-extract --video-dir <dir> --sub-dir <dir> --styles <S1,S2> [--crop-mode bottom|top|full] [--crop-box x,y,w,h] [--out-base /tmp/sub_ocr] [--replace-run] [--compact]")
     print("  ocr-vlm <batches_dir> <ocr_raw.json> [--compact]")
     print("  prepare-pr <sub.ass> <ocr_raw.json> <pr_tasks.json> [--styles S1,S2] [--compact]")
-    print("  pr-view <pr_tasks.json> [--start ID] [--count N] [--compact]")
+    print("  pr-view <pr_tasks.json> [--start ID] [--count N] [--only-suspects] [--status-filter S1,S2] [--compact]")
     print("  merge-pr <pr_tasks_locked.json> <pr_done.json> <pr_merged.json> [--compact]")
     print("  export <sub.ass> <pr_merged.json> <name_vi.ass> [--styles S1,S2] [--report report.json] [--compact]")
     print("  batch-rescue --out-base /tmp/sub_ocr [--top-ids ...] [--full-ids ...] [--seq-ids ...] [--replace-rescue] [--compact]")
@@ -1817,6 +1774,9 @@ def _main_dispatch():
                 raise TechnicalPipelineError("ASS-native yêu cầu --styles rõ ràng để không OCR nhầm Signs/OP/ED.")
             batch_size = int(values.get("--batch-size", "20"))
             out_base = values.get("--out-base", "/tmp/sub_ocr")
+            crop_mode = values.get("--crop-mode", "bottom")
+            crop_box = values.get("--crop-box")
+            _crop_filter(crop_mode, crop_box=crop_box)  # validate early
             episodes = _styles_from_arg(values.get("--episodes"))
             pairs, missing_video, missing_sub, unknown, _, _ = _exact_pairs(video_dir, sub_dir, episodes)
             if missing_video or missing_sub or unknown or not pairs:
@@ -1825,7 +1785,9 @@ def _main_dispatch():
                 _require_ass(sub)
                 _validate_selected_styles(sub, styles)
                 ep_out = os.path.join(out_base, f"ep{ep_name}")
-                config = {"styles": sorted(styles), "crop_mode": "bottom", "batch_size": batch_size}
+                config = {"styles": sorted(styles), "crop_mode": crop_mode, "batch_size": batch_size}
+                if crop_box:
+                    config["crop_box"] = crop_box
                 source_info = {"subtitle": _file_identity(sub), "config": config}
                 manifest_path = os.path.join(ep_out, "batch_manifest.json")
                 if os.path.isfile(manifest_path):
@@ -1846,7 +1808,7 @@ def _main_dispatch():
                 _atomic_json_dump(os.path.join(ep_out, "session_info.json"), {
                     "ep": ep_name, "video": _file_identity(video), "sub": _file_identity(sub), "config": config,
                 }, indent=2)
-                build_mega_batches(video, items, out_dir=ep_out, batch_size=batch_size, crop_mode="bottom", source_info=source_info)
+                build_mega_batches(video, items, out_dir=ep_out, batch_size=batch_size, crop_mode=crop_mode, source_info=source_info, crop_box=crop_box)
                 manifest = _read_json(manifest_path)
                 manifest["purpose"] = "primary"
                 _atomic_json_dump(manifest_path, manifest, indent=2)
@@ -1966,11 +1928,11 @@ def _main_dispatch():
 
         if cmd == "pr-view":
             if len(sys.argv) < 3:
-                raise TechnicalPipelineError("Usage: pr-view <pr_tasks.json> [--start ID] [--count N]")
+                raise TechnicalPipelineError("Usage: pr-view <pr_tasks.json> [--start ID] [--count N] [--only-suspects] [--status-filter S1,S2]")
             tasks_file = sys.argv[2]
             values, flags = _parse_flag_values(sys.argv[3:])
-            if flags or set(values) - {"--start", "--count"}:
-                raise TechnicalPipelineError("pr-view chỉ nhận --start ID và --count N.")
+            if (flags - {"--only-suspects"}) or (set(values) - {"--start", "--count", "--status-filter"}):
+                raise TechnicalPipelineError("pr-view chỉ nhận --start ID, --count N, --only-suspects và --status-filter S1,S2.")
             meta = _require_meta_for_source(tasks_file, expected_kind="pr_tasks")
             tasks = _read_json(tasks_file)
             if tasks.get("run_id") != meta.get("run_id") or not isinstance(tasks.get("cues"), list):
@@ -1982,7 +1944,20 @@ def _main_dispatch():
                 raise TechnicalPipelineError("--start và --count phải là số nguyên dương.") from exc
             if start < 1 or (count is not None and count < 1):
                 raise TechnicalPipelineError("--start và --count phải là số nguyên dương.")
+            status_filter = None
+            if "--status-filter" in values:
+                status_filter = {s.strip().upper() for s in values["--status-filter"].split(",") if s.strip()}
+            only_suspects = "--only-suspects" in flags
             cues = [cue for cue in tasks["cues"] if int(cue["id"]) >= start]
+            if status_filter is not None:
+                cues = [cue for cue in cues if str(cue.get("source_state", "OCR")).upper() in status_filter]
+            elif only_suspects:
+                cues = [
+                    cue for cue in cues
+                    if str(cue.get("source_state", "OCR")).upper() != "OCR"
+                    or not str(cue.get("ocr", "")).strip()
+                    or str(cue.get("ocr", "")).strip() in ("[UNCERTAIN]", "[EMPTY]", "[MISSING]")
+                ]
             if count is not None:
                 cues = cues[:count]
             print(f"run_id={tasks['run_id']} | id\tEN\tVI OCR\tstate nếu khác OCR")

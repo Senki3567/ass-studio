@@ -6,7 +6,10 @@ from __future__ import annotations
 import json
 import sys
 
-import fontforge
+try:
+    import fontforge
+except ImportError:
+    fontforge = None  # type: ignore[assignment]
 
 
 class _OpsRecorder:
@@ -373,6 +376,9 @@ def _run_import_svg(font: fontforge.font, svg_path: str) -> list[list]:
 def main() -> int:
     if len(sys.argv) < 3:
         sys.stderr.write("Usage: font_vi_ff_ops.py <in.json> <out.json>\n")
+        return 2
+    if fontforge is None:
+        sys.stderr.write("ERROR: python3-fontforge is not installed in this Python interpreter.\n")
         return 2
     in_path, out_path = sys.argv[1], sys.argv[2]
     with open(in_path, "r", encoding="utf-8") as f:

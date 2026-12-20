@@ -18,45 +18,17 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 
-def _sw():
-    import surface_warp as sw
-    return sw
-
-
-def _cv2(*args, **kwargs):
-    return _sw()._cv2(*args, **kwargs)
-
-
-def _numpy(*args, **kwargs):
-    return _sw()._numpy(*args, **kwargs)
-
-
-def _load_frame_records(*args, **kwargs):
-    return _sw()._load_frame_records(*args, **kwargs)
-
-
-def _parse_grid(*args, **kwargs):
-    return _sw()._parse_grid(*args, **kwargs)
-
-
-def _parse_roi(*args, **kwargs):
-    return _sw()._parse_roi(*args, **kwargs)
-
-
-def _preflight_write(*args, **kwargs):
-    return _sw()._preflight_write(*args, **kwargs)
-
-
-def _seed_grid_points(*args, **kwargs):
-    return _sw()._seed_grid_points(*args, **kwargs)
-
-
-def _eval_dense_mesh(*args, **kwargs):
-    return _sw()._eval_dense_mesh(*args, **kwargs)
-
-
-def evaluate_surface_quality_gate(*args, **kwargs):
-    return _sw().evaluate_surface_quality_gate(*args, **kwargs)
+from surface_warp_core import (  # noqa: E402
+    _cv2,
+    _eval_dense_mesh,
+    _load_frame_records,
+    _numpy,
+    _parse_grid,
+    _parse_roi,
+    _preflight_write,
+    _seed_grid_points,
+)
+from surface_warp_diagnose import evaluate_surface_quality_gate  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

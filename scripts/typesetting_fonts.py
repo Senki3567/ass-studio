@@ -28,8 +28,17 @@ from typing import Any
 
 import os
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import _common  # noqa: E402
+
 CONFIG_FILE = Path.home() / ".config" / "ass-studio" / "typesetting_fonts.json"
-DEFAULT_PASSWORD = "SansSerifSloth"
+PASSWORD_ENV_VAR = "ASS_STUDIO_FONTS_PASSWORD"
+BASE_URL_ENV_VAR = "ASS_STUDIO_FONTS_BASE_URL"
+DEFAULT_BASE_URL = "https://fonts.typesetting.cc"
+DEFAULT_PASSWORD: str | None = None
 LOCAL_DB_CANDIDATES = tuple(
     p for p in (
         Path(os.environ["ASS_STUDIO_FONT_DB"]).expanduser() if os.environ.get("ASS_STUDIO_FONT_DB") else None,
@@ -43,8 +52,8 @@ LOCAL_DB_CANDIDATES = tuple(
 def _lookup_local_db(family_ids: list[int] | None = None, names: list[str] | None = None) -> tuple[dict[int, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Cross-reference remote family IDs / names against local font_intel.sqlite if available."""
     import sqlite3
-    db_p = next((p for p in LOCAL_DB_CANDIDATES if p.is_file()), None)
-    if db_p is None:
+    db_p = _common.resolve_font_db_path()
+    if not db_p.is_file():
         return {}, {}
     by_id: dict[int, list[dict[str, Any]]] = {}
     by_name: dict[str, list[dict[str, Any]]] = {}
@@ -59,12 +68,11 @@ def _lookup_local_db(family_ids: list[int] | None = None, names: list[str] | Non
                 f"FROM faces WHERE cc_family_id IN ({ph}) ORDER BY vi_count DESC",
                 fids,
             ).fetchall():
-                sub_low = (r["subfamily_id2"] or "").lower()
                 by_id.setdefault(int(r["cc_family_id"]), []).append({
                     "ass_fn": r["family_id1"],
                     "subfamily": r["subfamily_id2"],
-                    "bold": -1 if any(k in sub_low for k in ("bold", "heavy", "black", "demi", "semibold")) else 0,
-                    "italic": -1 if any(k in sub_low for k in ("italic", "oblique", "slant")) else 0,
+                    "bold": -1 if _common.is_bold_subfamily(r["subfamily_id2"]) else 0,
+                    "italic": -1 if _common.is_italic_subfamily(r["subfamily_id2"]) else 0,
                     "vi_count": r["vi_count"],
                     "vi_fake_cmap": bool(r["vi_fake_cmap"]),
                     "case_behavior": r["case_behavior"],
@@ -80,12 +88,11 @@ def _lookup_local_db(family_ids: list[int] | None = None, names: list[str] | Non
                 f"FROM faces WHERE LOWER(family_id1) IN ({ph}) ORDER BY vi_count DESC",
                 nms,
             ).fetchall():
-                sub_low = (r["subfamily_id2"] or "").lower()
                 by_name.setdefault(str(r["nm"]), []).append({
                     "ass_fn": r["family_id1"],
                     "subfamily": r["subfamily_id2"],
-                    "bold": -1 if any(k in sub_low for k in ("bold", "heavy", "black", "demi", "semibold")) else 0,
-                    "italic": -1 if any(k in sub_low for k in ("italic", "oblique", "slant")) else 0,
+                    "bold": -1 if _common.is_bold_subfamily(r["subfamily_id2"]) else 0,
+                    "italic": -1 if _common.is_italic_subfamily(r["subfamily_id2"]) else 0,
                     "vi_count": r["vi_count"],
                     "vi_fake_cmap": bool(r["vi_fake_cmap"]),
                     "case_behavior": r["case_behavior"],
@@ -94,7 +101,7 @@ def _lookup_local_db(family_ids: list[int] | None = None, names: list[str] | Non
                     "path": r["primary_path"],
                 })
         conn.close()
-    except Exception:
+    except (sqlite3.Error, OSError):
         return {}, {}
     return by_id, by_name
 
@@ -112,11 +119,14 @@ def _annotate_local_status(entry: dict[str, Any], by_id: dict[int, list[dict[str
 class TypesettingFontsClient:
     def __init__(
         self,
-        base_url: str = "https://fonts.typesetting.cc",
+        base_url: str | None = None,
         password: str | None = None,
         cookie_str: str | None = None,
+        *,
+        auto_login: bool = True,
     ):
-        self.base_url = base_url.rstrip("/")
+        resolved_base = base_url or os.environ.get(BASE_URL_ENV_VAR) or DEFAULT_BASE_URL
+        self.base_url = resolved_base.rstrip("/")
         self.cj = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
         self.opener.addheaders = [
@@ -125,18 +135,19 @@ class TypesettingFontsClient:
         ]
 
         saved = self._load_saved_config()
-        self.password = password or saved.get("password") or DEFAULT_PASSWORD
+        env_pwd = os.environ.get(PASSWORD_ENV_VAR, "").strip() or None
+        self.password = password or env_pwd or saved.get("password") or DEFAULT_PASSWORD
         cookie_to_load = cookie_str or saved.get("cookie")
         if cookie_to_load:
             self.set_cookie_string(cookie_to_load)
-        else:
+        elif auto_login and self.password:
             self.login()
 
     def _load_saved_config(self) -> dict[str, Any]:
         if CONFIG_FILE.is_file():
             try:
                 return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError):
                 pass
         return {}
 
@@ -149,6 +160,7 @@ class TypesettingFontsClient:
             if cookie_str is not None:
                 data["cookie"] = cookie_str
             CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.chmod(CONFIG_FILE, 0o600)
         except OSError:
             pass
 
@@ -174,7 +186,12 @@ class TypesettingFontsClient:
         return "; ".join(cookies)
 
     def login(self, password: str | None = None) -> tuple[bool, str]:
-        pwd = password or self.password or DEFAULT_PASSWORD
+        pwd = password or self.password or os.environ.get(PASSWORD_ENV_VAR, "").strip() or None
+        if not pwd:
+            return (
+                False,
+                f"Chưa cấu hình mật khẩu. Truyền --password, đặt biến môi trường {PASSWORD_ENV_VAR}, hoặc lưu trong {CONFIG_FILE}.",
+            )
         data = urllib.parse.urlencode({"password": pwd, "next": "/"}).encode("utf-8")
         req = urllib.request.Request(f"{self.base_url}/login", data=data, method="POST")
         try:
@@ -434,12 +451,13 @@ class TypesettingFontsClient:
         }
 
 
-def _compact_family_summary(det: dict[str, Any]) -> dict[str, Any]:
+def _compact_family_summary(det: dict[str, Any], *, base_url: str | None = None) -> dict[str, Any]:
     tags = det.get("tags") or {}
+    root_url = (base_url or os.environ.get(BASE_URL_ENV_VAR) or DEFAULT_BASE_URL).rstrip("/")
     return {
         "id": det.get("id"),
         "name": det.get("name"),
-        "url": f"https://fonts.typesetting.cc/families/{det.get('id')}",
+        "url": f"{root_url}/families/{det.get('id')}",
         "foundry": (det.get("foundry") or {}).get("name"),
         "primary_script": det.get("primary_script"),
         "weight_range": [det.get("weight_min"), det.get("weight_max")],
@@ -455,56 +473,7 @@ def _compact_family_summary(det: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_agent_io():
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import agent_io as _aio
-        return _aio
-    except ImportError:
-        class _Fallback:
-            @staticmethod
-            def add_agent_flags(p, *, recursive=True):
-                p.add_argument("--schema", action="store_true", default=False)
-                p.add_argument("--compact", action="store_true", default=False)
-                if recursive:
-                    for act in p._actions:
-                        if isinstance(act, argparse._SubParsersAction):
-                            for sp in act.choices.values():
-                                sp.add_argument("--schema", action="store_true", default=False)
-                                sp.add_argument("--compact", action="store_true", default=False)
-
-            @staticmethod
-            def maybe_emit_schema(argv, script_name, p, *, examples=None):
-                toks = list(sys.argv[1:] if argv is None else argv)
-                if "--schema" not in toks:
-                    return None
-                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
-                subcmd = None
-                rest = list(toks)
-                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
-                    subcmd = rest.pop(0)
-                unknown = [t for t in rest if t not in ("--schema", "--compact")]
-                if unknown:
-                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
-                    return 2
-                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
-                payload = {
-                    "schema": "ass-studio.cli-schema.v1",
-                    "command": cmd_label,
-                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
-                }
-                if sub_act and not subcmd:
-                    payload["subcommands"] = list(sub_act.choices.keys())
-                sep = (",", ":") if "--compact" in rest else None
-                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
-                return 0
-
-            @staticmethod
-            def run_with_compact_stdout(fn, *, compact=False, **_kw):
-                return fn()
-
-        return _Fallback()
+    return _common.load_agent_io()
 
 
 def main(argv=None) -> int:
@@ -513,7 +482,10 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_login = sub.add_parser("login", help="Authenticate with fonts.typesetting.cc")
-    p_login.add_argument("--password", "-p", default=DEFAULT_PASSWORD)
+    p_login.add_argument(
+        "--password", "-p", default=None,
+        help=f"Site password (or set {PASSWORD_ENV_VAR} env var / {CONFIG_FILE})",
+    )
 
     p_sr = sub.add_parser("search", help="Search families by name, visual description, tags, and Vietnamese support")
     p_sr.add_argument("--q", help="Family name keyword")
@@ -585,19 +557,24 @@ def main(argv=None) -> int:
         return schema_rc
 
     args = p.parse_args(argv)
-    return int(aio.run_with_compact_stdout(lambda: _dispatch_cmd(args), compact=args.compact) or 0)
+    return _dispatch_cmd(args, aio=aio)
 
 
-def _dispatch_cmd(args) -> int:
-    client = TypesettingFontsClient()
+def _dispatch_cmd(args, *, aio=None) -> int:
+    aio = aio or _load_agent_io()
+    compact = aio.is_compact(getattr(args, "compact", False))
+    client = TypesettingFontsClient(auto_login=(args.cmd != "login"))
 
     if args.cmd == "login":
         ok, msg = client.login(args.password)
-        print(json.dumps({"ok": bool(ok), "message": msg}, ensure_ascii=False) if getattr(args, "compact", False) else msg)
+        if compact:
+            aio.emit_json({"ok": bool(ok), "message": msg}, compact=True)
+        else:
+            print(msg)
         return 0 if ok else 1
 
     if args.cmd == "tags":
-        print(json.dumps(client.get_tags(), ensure_ascii=False, indent=2))
+        aio.emit_json(client.get_tags(), compact=compact)
         return 0
 
     if args.cmd == "search":
@@ -622,28 +599,28 @@ def _dispatch_cmd(args) -> int:
                     enriched.append(entry)
                 else:
                     enriched.append(it)
-            print(json.dumps({"items": enriched}, ensure_ascii=False, indent=2))
+            aio.emit_json({"items": enriched}, compact=compact)
         else:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            aio.emit_json(res, compact=compact)
         return 0
 
     if args.cmd == "download":
         if args.mode == "zip":
-            print(json.dumps(client.download_family_zip(args.family_id, args.out), ensure_ascii=False, indent=2))
+            aio.emit_json(client.download_family_zip(args.family_id, args.out), compact=compact)
         else:
-            print(json.dumps(client.download_family_hero(args.family_id, args.out, fmt=args.format), ensure_ascii=False, indent=2))
+            aio.emit_json(client.download_family_hero(args.family_id, args.out, fmt=args.format), compact=compact)
         return 0
 
     if args.cmd == "info":
         det = client.get_family(args.family_id)
         sp = det.get("specimen") or {}
         if not sp.get("storage_key"):
-            print(json.dumps({"error": "No specimen storage_key", "family": _compact_family_summary(det)}, ensure_ascii=False, indent=2))
+            aio.emit_json({"error": "No specimen storage_key", "family": _compact_family_summary(det, base_url=client.base_url)}, compact=compact)
             return 1
         info = client.get_font_info(sp["storage_key"], int(sp.get("face_index") or 0))
         blocks = {b["name"]: int(b.get("count") or 0) for b in (info.get("coverage") or {}).get("blocks", [])}
-        print(json.dumps({
-            "family": _compact_family_summary(det),
+        aio.emit_json({
+            "family": _compact_family_summary(det, base_url=client.base_url),
             "file": info.get("file"),
             "vi_block_check": {
                 "full_vi_likely": blocks.get("Latin Extended Additional", 0) >= 90 and blocks.get("Latin Extended-A", 0) >= 100,
@@ -653,7 +630,7 @@ def _dispatch_cmd(args) -> int:
             },
             "layout": info.get("layout"),
             "variable": info.get("variable"),
-        }, ensure_ascii=False, indent=2))
+        }, compact=compact)
         return 0
 
     if args.cmd == "preview":
@@ -700,7 +677,7 @@ def _dispatch_cmd(args) -> int:
             sheet.paste(p_im, (0, y))
             y += p_im.height + 4
         sheet.save(out_p)
-        print(json.dumps({"preview_sheet": str(out_p), "families": meta}, ensure_ascii=False, indent=2))
+        aio.emit_json({"preview_sheet": str(out_p), "families": meta}, compact=compact)
         return 0
 
     if args.cmd == "detect":
@@ -725,17 +702,17 @@ def _dispatch_cmd(args) -> int:
                     ]
                 except Exception as exc:
                     ln["identify_error"] = str(exc)
-        print(json.dumps({"width": det_res.get("width"), "height": det_res.get("height"), "lines": lines}, ensure_ascii=False, indent=2))
+        aio.emit_json({"width": det_res.get("width"), "height": det_res.get("height"), "lines": lines}, compact=compact)
         return 0
 
     if args.cmd == "family":
         det = client.get_family(args.family_id)
-        out = _compact_family_summary(det)
+        out = _compact_family_summary(det, base_url=client.base_url)
         by_id, by_name = _lookup_local_db([args.family_id], [out.get("name") or ""])
         _annotate_local_status(out, by_id, by_name)
         if args.matches:
             out["matches"] = client.get_family_matches(args.family_id)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        aio.emit_json(out, compact=compact)
         return 0
 
     if args.cmd == "identify":
@@ -754,10 +731,10 @@ def _dispatch_cmd(args) -> int:
                 "styles": [s.get("label") for s in f.get("styles", [])],
             }
             if fam_id and fam_id in details:
-                entry["visual_profile"] = _compact_family_summary(details[fam_id])
+                entry["visual_profile"] = _compact_family_summary(details[fam_id], base_url=client.base_url)
             _annotate_local_status(entry, by_id, by_name)
             families_out.append(entry)
-        print(json.dumps({"families": families_out}, ensure_ascii=False, indent=2))
+        aio.emit_json({"families": families_out}, compact=compact)
         return 0
 
     if args.cmd == "lookup":
@@ -769,11 +746,11 @@ def _dispatch_cmd(args) -> int:
             else:
                 hashes.append(t.strip().lower())
         items = client.lookup_hashes(hashes)
-        print(json.dumps({"items": items}, ensure_ascii=False, indent=2))
+        aio.emit_json({"items": items}, compact=compact)
         return 0
 
     if args.cmd == "ass-fonts":
-        print(json.dumps(client.inspect_ass_fonts(args.ass_file), ensure_ascii=False, indent=2))
+        aio.emit_json(client.inspect_ass_fonts(args.ass_file), compact=compact)
         return 0
 
     return 0

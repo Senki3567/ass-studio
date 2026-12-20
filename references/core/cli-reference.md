@@ -31,10 +31,10 @@
 <details>
 <summary><strong>Module nội bộ (Agent không cần gọi trực tiếp — chạy thẳng sẽ trả JSON `internal_module` trỏ về entry-point)</strong></summary>
 
-- **Hạ tầng chung & hình học lõi**: `agent_io.py`, `bezier_fit.py`, `depctrl_craft.py`.
-- **Module con của `surface_warp.py`**: `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
+- **Hạ tầng chung & hình học lõi**: `_common.py`, `agent_io.py`, `bezier_fit.py`, `depctrl_craft.py`.
+- **Module con của `surface_warp.py`**: `surface_warp_core.py`, `surface_warp_shading.py`, `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
 - **Module con của `object_clip.py`**: `object_clip_perception.py`, `object_clip_temporal.py`.
-- **Module con của `font_vi_patch.py`**: `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
+- **Module con của `font_vi_patch.py` & font QA**: `font_render.py`, `font_vi_profiles.py`, `font_outline_utils.py`, `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
 - **Module con của `alignment/sub_align.py` & kho sub**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `typesetting_subs_mcp.py`.
 - **Colab GPU workers** (chạy gián tiếp qua `colab_bridge.py`, trừ chế độ offline `external_depth_png`): `colab_workers/*`, `colab_embed_worker.py`, `colab_vector_worker.py`.
 
@@ -111,7 +111,7 @@ python3 scripts/visual_evidence.py compare /path/to/before.png /path/to/after.pn
 python3 scripts/visual_evidence.py readability-check /path/to/overlay.png /path/to/background.png --roi 100,80,400,200 --ring-px 6 --compact
 python3 scripts/visual_evidence.py seam-check /path/to/ep.ass --boundaries-ms 12000,15000 --window-ms 1 --size 1920x1080 --report /path/to/seam.json --compact
 python3 scripts/visual_evidence.py blur-calib --blurs 0.5,1,2,4,8 --play-res 1920x1080 --size 1920x1080 --target-sigma 1.8 --report /path/to/blur.json --compact
-python3 scripts/scan_layout_overflow.py /path/to/ep.ass --font-dir /path/to/Fonts --json /path/to/overflow.json
+python3 scripts/scan_layout_overflow.py /path/to/ep.ass --font-dir /path/to/Fonts --fallback-font Arial --only-suspects --max-items 20 --json /path/to/overflow.json
 ```
 
 ---
@@ -164,7 +164,7 @@ python3 scripts/craft_bridge.py render-compare /path/to/candidate.ass --time-s 1
 
 ```bash
 # Tracking phẳng CV (PyrLK + ECC + occlusion guard + color tracking) & Fit landmark CSV
-python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --ref-frame 0 --mode hybrid --model euclidean --occlusion-guard --out /path/to/track.json --compact
+python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --ref-frame 0 --mode hybrid --model euclidean --occlusion-guard --only-suspects --max-items 20 --out /path/to/track.json --compact
 python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --color-track --ring-px 6 --out /path/to/color_track.json --compact
 python3 scripts/motion_fit.py /path/to/points.csv --model similarity --threshold-px 1.5 --output /path/to/track.json
 
@@ -206,7 +206,7 @@ python3 scripts/surface_warp.py diagnose --frames-dir /path/to/frames --roi 100,
 python3 scripts/surface_warp.py spline-fbf /path/to/spline_spec.json --override-frames /path/to/delta.json --output-ass /path/to/spline.ass --template-ass /path/to/ep.ass --fold-title "Curved Sign" --compact
 python3 scripts/surface_warp.py keyframe-select /path/to/auto_ribbon.json --min-keyframes 5 --max-keyframes 8 --error-tol 4.0 --output /path/to/spline_kf.json --compact
 python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --anchor-frame 0 --arap-iters 6 --cadence 2 --range 0 40 --qa-sheet /path/to/mesh_qa.png --output /path/to/mesh_track.json --compact
-python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 0 48 --roi 120,80,640,320 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --control-points 4 --export-spline /path/to/spline_proposal.json --select-keyframes --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact
+python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 0 48 --roi 120,80,640,320 --preset general_sign --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --control-points 4 --export-spline /path/to/spline_proposal.json --select-keyframes --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact
 python3 scripts/surface_warp.py project /path/to/project_spec.json --override-frames /path/to/delta.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact
 python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact
 python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
@@ -256,9 +256,10 @@ python3 scripts/cel_font.py /path/to/orig.ttf --out /path/to/orig_cel.ttf --wobb
 ```bash
 python3 scripts/ocr_worker.py --schema --compact
 python3 scripts/alignment/sub_align.py --schema --compact
-python3 scripts/kfx_inspect.py /path/to/karaoke.ass --compact
+python3 scripts/kfx_inspect.py /path/to/karaoke.ass --only-suspects --compact
+# Đặt biến môi trường ASS_STUDIO_SUBS_PASSWORD (hoặc login 1 lần để lưu token chmod 600)
 python3 scripts/typesetting_subs.py login --password <PASS> --compact
-python3 scripts/typesetting_subs.py search Kaguya --compact
+python3 scripts/typesetting_subs.py search "<anime_title>" --compact
 python3 scripts/typesetting_subs.py download 123 --output /path/to/subs --compact
 ```
 
