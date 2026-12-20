@@ -7,12 +7,14 @@ and direct subtitle file downloading via /api/scripts/{fid}.
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.cookiejar
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,8 +25,17 @@ DEFAULT_PASSWORD = "SlothStationAlpha"
 
 
 class TypesettingSubsClient:
-    def __init__(self, base_url: str = "https://subs.typesetting.cc", password: str | None = None, cookie_str: str | None = None):
+    def __init__(
+        self,
+        base_url: str = "https://subs.typesetting.cc",
+        password: str | None = None,
+        cookie_str: str | None = None,
+        *,
+        auto_login: bool = True,
+        timeout: float = 15.0,
+    ):
         self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
         self.cj = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
         self.opener.addheaders = [
@@ -37,7 +48,7 @@ class TypesettingSubsClient:
         cookie_to_load = cookie_str or saved.get("cookie")
         if cookie_to_load:
             self.set_cookie_string(cookie_to_load)
-        else:
+        elif auto_login:
             # Auto-login with default password if no cookie stored
             self.login()
 
@@ -79,13 +90,32 @@ class TypesettingSubsClient:
         cookies = [f"{c.name}={c.value}" for c in self.cj if c.domain == domain or domain.endswith(c.domain)]
         return "; ".join(cookies)
 
+    def _open_read(self, req: urllib.request.Request, *, retries: int = 2) -> tuple[bytes, dict]:
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                with self.opener.open(req, timeout=self.timeout) as resp:
+                    headers = dict(resp.headers.items()) if resp.headers else {}
+                    body = resp.read()
+                return body, headers
+            except urllib.error.HTTPError:
+                raise
+            except (http.client.IncompleteRead, http.client.RemoteDisconnected, urllib.error.URLError, TimeoutError) as exc:
+                last_err = exc
+                if attempt < retries:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
+
     def login(self, password: str | None = None) -> tuple[bool, str]:
         pwd = password or self.password or DEFAULT_PASSWORD
         data = urllib.parse.urlencode({"password": pwd, "next": "/"}).encode("utf-8")
         req = urllib.request.Request(f"{self.base_url}/login", data=data, method="POST")
         try:
-            resp = self.opener.open(req)
-            html = resp.read().decode("utf-8", errors="replace")
+            body, _ = self._open_read(req, retries=1)
+            html = body.decode("utf-8", errors="replace")
             if "Wrong password" in html:
                 return False, "Mật khẩu không đúng (Wrong password)."
             cookie_hdr = self.get_cookie_header()
@@ -102,15 +132,15 @@ class TypesettingSubsClient:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         req = urllib.request.Request(url)
         try:
-            resp = self.opener.open(req)
-            return json.loads(resp.read().decode("utf-8"))
+            body, _ = self._open_read(req)
+            return json.loads(body.decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code in (302, 401):
                 ok, msg = self.login()
                 if ok:
                     req = urllib.request.Request(url)
-                    resp = self.opener.open(req)
-                    return json.loads(resp.read().decode("utf-8"))
+                    body, _ = self._open_read(req)
+                    return json.loads(body.decode("utf-8"))
                 raise PermissionError(f"Cần đăng nhập: {msg}")
             raise
 
@@ -144,16 +174,16 @@ class TypesettingSubsClient:
         url = f"{self.base_url}/api/scripts/{fid}/download"
         req = urllib.request.Request(url)
         try:
-            resp = self.opener.open(req)
+            body, headers = self._open_read(req)
         except urllib.error.HTTPError as e:
             if e.code in (302, 401):
                 self.login()
                 req = urllib.request.Request(url)
-                resp = self.opener.open(req)
+                body, headers = self._open_read(req)
             else:
                 raise
 
-        cd = resp.headers.get("Content-Disposition", "")
+        cd = next((v for k, v in headers.items() if k.lower() == "content-disposition"), "")
         filename = None
         if "filename=" in cd:
             m = re.search(r'filename=["\']?([^"\';]+)["\']?', cd)
@@ -171,7 +201,7 @@ class TypesettingSubsClient:
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         with open(dest, "wb") as f:
-            f.write(resp.read())
+            f.write(body)
         return dest
 
 
