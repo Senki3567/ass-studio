@@ -1,3 +1,4 @@
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -183,6 +184,10 @@ class AssOptimizeTests(unittest.TestCase):
         _, rep_st, _ = ass_optimize.optimize_document(Document(''.join(static_sharp).encode('utf-8')), max_px_err=0.25)
         self.assertEqual(rep_st['dialogues_after'], 1)
 
+    @unittest.skipUnless(
+        importlib.util.find_spec('numpy') is not None and importlib.util.find_spec('PIL') is not None,
+        'requires optional numpy and Pillow for --verify-rgba',
+    )
     def test_cli_verify_rgba_pass_and_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -68,9 +68,18 @@ class TestRepoHygieneAndDocs(unittest.TestCase):
     def test_no_web_scaffold_or_hardcoded_personal_paths(self):
         for forbidden in ("package.json", "server.mjs", "vite.config.ts", "index.html"):
             self.assertFalse((ROOT / forbidden).exists(), f"Stray web file found: {forbidden}")
-        for md in [ROOT / "SKILL.md", ROOT / "README.md", ROOT / "AGENTS.md", *sorted((ROOT / "agents").rglob("*.md"))]:
-            txt = md.read_text(encoding="utf-8")
-            self.assertNotIn("/home/cuongba956", txt, f"Hardcoded personal path in {md.relative_to(ROOT)}")
+        personal_prefix = "/home/" + "cuongba956"
+        scan_files = [
+            ROOT / "SKILL.md",
+            ROOT / "README.md",
+            ROOT / "AGENTS.md",
+            *sorted((ROOT / "agents").rglob("*.md")),
+            *sorted((ROOT / "scripts").rglob("*.py")),
+            *(p for p in sorted((ROOT / "tests").rglob("*.py")) if p.name != "test_skill_hygiene.py"),
+        ]
+        for fp in scan_files:
+            txt = fp.read_text(encoding="utf-8")
+            self.assertNotIn(personal_prefix, txt, f"Hardcoded personal path in {fp.relative_to(ROOT)}")
 
     def test_references_grouped_and_archive_evals_excluded_from_skill_router(self):
         refs_root = ROOT / "references"
@@ -655,6 +664,53 @@ class TestStudioPipelineAndSync(unittest.TestCase):
 
     def test_no_stray_public_directory(self):
         self.assertFalse((ROOT / "public").exists(), "Stray public/ directory must not exist in the skill repo")
+
+    def test_libass_scanner_adds_fonts_and_sets_fonts_correctly(self):
+        from unittest import mock
+        import scan_layout_overflow
+
+        fake_cdll = mock.MagicMock()
+        fake_cdll.ass_library_init.return_value = 111
+        fake_cdll.ass_renderer_init.return_value = 222
+
+        with tempfile.TemporaryDirectory() as td:
+            d1 = Path(td) / "fonts1"
+            d2 = Path(td) / "fonts2"
+            d1.mkdir()
+            d2.mkdir()
+            (d1 / "A.ttf").write_bytes(b"\x00\x01\x00\x00FAKE_TTF")
+            (d1 / "lfs.otf").write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\n")
+            (d2 / "B.otf").write_bytes(b"OTTOFAKE_OTF")
+
+            with mock.patch("ctypes.util.find_library", return_value="libass.so.9"), \
+                 mock.patch("ctypes.CDLL", return_value=fake_cdll):
+                with scan_layout_overflow.LibassScanner([str(d1), str(d2)]) as sc:
+                    sc.init_frame(1920, 1080)
+
+        added_names = [call.args[1] for call in fake_cdll.ass_add_font.call_args_list]
+        self.assertEqual(added_names, [b"A.ttf", b"B.otf"])
+        fake_cdll.ass_set_fonts.assert_called_once_with(222, None, b"Arial", 1, None, 1)
+        fake_cdll.ass_renderer_done.assert_called_once_with(222)
+        fake_cdll.ass_library_done.assert_called_once_with(111)
+
+    def test_schema_rejects_bogus_flags_and_series_qc_surfaces_unknown_checks(self):
+        for script, subcmd in (("visual_evidence.py", "compare"), ("motion_studio.py", "probe")):
+            p_bad = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / script), subcmd, "--schema", "--bogus-flag-xyz"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_bad.returncode, 0, f"{script} {subcmd} --schema must reject unknown flags")
+
+        with tempfile.TemporaryDirectory() as td:
+            ep1 = Path(td) / "ep01.ass"
+            ep1.write_text(SAMPLE_ASS_CLEAN, encoding="utf-8")
+            p_ser = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "studio_pipeline.py"), "series-qc", str(ep1), "--compact"],
+                capture_output=True, text=True, check=True,
+            )
+            ser = json.loads(p_ser.stdout)
+            self.assertIn("unknown_checks", ser)
+            self.assertIn("layout_overflow", ser["unknown_checks"])
 
 
 if __name__ == "__main__":

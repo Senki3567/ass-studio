@@ -57,18 +57,24 @@ except ImportError:
     agent_io = _AgentIOFallback
 
 
+CURVED_BACKENDS = ("auto", "deepsolo", "hisam", "paddle_poly")
+
 OCR_SIGN_SCHEMA: dict[str, Any] = {
     "schema": "ass-studio.cli-schema.v1",
     "command": "colab_workers/ocr_sr_sign_scan_worker.py",
+    "tasks": ["ocr-sr", "sign-scan", "curved-text"],
+    "curved_backends": list(CURVED_BACKENDS),
     "required_args": ["--task", "--input-dir", "--out-dir"],
-    "optional_flags": ["--crop-roi", "--scale", "--backend", "--onnx-model", "--cuts-json", "--cache-dir", "--device", "--fp16", "--force", "--compact"],
+    "optional_flags": [
+        "--crop-roi", "--scale", "--backend", "--curved-backend", "--cols", "--fps",
+        "--onnx-model", "--cuts-json", "--cache-dir", "--device", "--fp16", "--force", "--compact",
+    ],
     "minimal_example": {
-        "task": "ocr-sr",
+        "task": "curved-text",
+        "curved_backend": "deepsolo",
         "input_dir": "frames/",
-        "crop_roi": "120,860,1680,180",
-        "scale": 2,
-        "backend": "auto",
-        "out_dir": "sr_crops/",
+        "cols": 24,
+        "out_dir": "curved_out/",
     },
 }
 
@@ -222,13 +228,226 @@ def run_sign_scan(
     return rep
 
 
+def _resample_polyline_pure(pts: list[list[float]], n: int) -> list[list[float]]:
+    """Pure-Python uniform arc-length resampling of a 2D polyline to `n` points."""
+    if not pts:
+        return []
+    if len(pts) == 1 or n <= 1:
+        return [[round(float(pts[0][0]), 2), round(float(pts[0][1]), 2)]] * max(1, n)
+    cum = [0.0]
+    for i in range(1, len(pts)):
+        dx = float(pts[i][0]) - float(pts[i - 1][0])
+        dy = float(pts[i][1]) - float(pts[i - 1][1])
+        cum.append(cum[-1] + (dx * dx + dy * dy) ** 0.5)
+    total = cum[-1]
+    if total <= 1e-9:
+        return [[round(float(pts[0][0]), 2), round(float(pts[0][1]), 2)]] * n
+    out: list[list[float]] = []
+    seg = 0
+    for k in range(n):
+        target = total * k / float(n - 1)
+        while seg + 1 < len(cum) - 1 and cum[seg + 1] < target:
+            seg += 1
+        span = max(1e-9, cum[seg + 1] - cum[seg])
+        t = max(0.0, min(1.0, (target - cum[seg]) / span))
+        x = float(pts[seg][0]) + t * (float(pts[seg + 1][0]) - float(pts[seg][0]))
+        y = float(pts[seg][1]) + t * (float(pts[seg + 1][1]) - float(pts[seg][1]))
+        out.append([round(x, 2), round(y, 2)])
+    return out
+
+
+def _polygon_to_ribbon_rails(poly: list[list[float]], cols: int = 24) -> dict[str, Any] | None:
+    """Convert an even-vertex curved-text polygon (top L->R, bottom R->L) to auto-ribbon rails."""
+    if len(poly) < 4:
+        return None
+    half = len(poly) // 2
+    top_raw = poly[:half]
+    bot_raw = list(reversed(poly[half:2 * half]))
+    top = _resample_polyline_pure(top_raw, cols)
+    bot = _resample_polyline_pure(bot_raw, cols)
+    ctr = [[round(0.5 * (t[0] + b[0]), 2), round(0.5 * (t[1] + b[1]), 2)] for t, b in zip(top, bot)]
+    heights = [round(((b[0] - t[0]) ** 2 + (b[1] - t[1]) ** 2) ** 0.5, 2) for t, b in zip(top, bot)]
+    return {"top": top, "bottom": bot, "centerline": ctr, "height": heights}
+
+
+def _load_frame_entries(input_dir: str | Path, fps: float = 24000.0 / 1001.0) -> list[dict[str, Any]]:
+    """Load frame paths preserving exact `frame_index` and PTS `time_ms` when a manifest is provided."""
+    p = Path(input_dir).resolve()
+    step_ms = int(round(1000.0 / max(1e-6, float(fps))))
+    if p.is_file() and p.suffix.lower() == ".json":
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out: list[dict[str, Any]] = []
+        for idx, rec in enumerate(data.get("frames", [])):
+            fp = Path(rec["file"])
+            if not fp.is_absolute():
+                fp = (p.parent / fp).resolve()
+            pts_val = rec.get("pts_ms_rounded")
+            if pts_val is None and "pts_time_s" in rec:
+                pts_val = round(float(rec["pts_time_s"]) * 1000.0)
+            if pts_val is None:
+                pts_val = idx * step_ms
+            out.append({
+                "frame_index": int(rec.get("frame_index_0based", rec.get("frame_index", idx))),
+                "time_ms": int(round(float(pts_val))),
+                "file": fp,
+            })
+        return out
+    if p.is_dir() and (p / "frames.json").is_file():
+        return _load_frame_entries(p / "frames.json", fps=fps)
+    imgs = _list_images(input_dir)
+    return [
+        {"frame_index": idx, "time_ms": idx * step_ms, "file": fp}
+        for idx, fp in enumerate(imgs)
+    ]
+
+
+def run_curved_text_ribbon(
+    *,
+    input_dir: str | Path,
+    out_dir: str | Path,
+    curved_backend: str = "auto",
+    cols: int = 24,
+    fps: float = 24000.0 / 1001.0,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """Extract arbitrary curved source-text polygons into `ass-studio.auto-ribbon.v1` geometry."""
+    entries = _load_frame_entries(input_dir, fps=fps)
+    if not entries:
+        raise ValueError(f"No images found in {input_dir}")
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    has_deepsolo = importlib.util.find_spec("deepsolo") is not None or importlib.util.find_spec("adet") is not None
+    has_hisam = importlib.util.find_spec("hi_sam") is not None or importlib.util.find_spec("hisam") is not None
+    has_paddle = importlib.util.find_spec("paddleocr") is not None
+
+    chosen = None
+    if curved_backend == "deepsolo" and has_deepsolo:
+        chosen = "deepsolo"
+    elif curved_backend == "hisam" and has_hisam:
+        chosen = "hisam"
+    elif curved_backend == "paddle_poly" and has_paddle:
+        chosen = "paddle_poly"
+    elif curved_backend == "auto":
+        if has_deepsolo:
+            chosen = "deepsolo"
+        elif has_hisam:
+            chosen = "hisam"
+        elif has_paddle:
+            chosen = "paddle_poly"
+
+    step_ms = int(round(1000.0 / max(1e-6, float(fps))))
+    frames_out: list[dict[str, Any]] = []
+
+    if chosen is None:
+        missing = []
+        if curved_backend in ("auto", "deepsolo") and not has_deepsolo:
+            missing.append("deepsolo/adet")
+        if curved_backend in ("auto", "hisam") and not has_hisam:
+            missing.append("hi_sam")
+        if curved_backend in ("auto", "paddle_poly") and not has_paddle:
+            missing.append("paddleocr")
+        doc: dict[str, Any] = {
+            "schema": "ass-studio.auto-ribbon.v1",
+            "status": "UNKNOWN",
+            "backend": curved_backend,
+            "missing_deps": missing,
+            "reason": (
+                f"Curved-text detector `{curved_backend}` unavailable locally (missing: {', '.join(missing)}). "
+                "Run on Colab GPU with DeepSolo/Hi-SAM/PaddleOCR or use local CPU `surface_warp.py auto-ribbon --mask-mode source-text`."
+            ),
+            "cols": int(cols),
+            "scanned_frames": len(entries),
+            "frames": [],
+        }
+        rep_path = out_p / "curved_text_ribbons.json"
+        rep_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        doc["output"] = str(rep_path)
+        return doc
+
+    if chosen == "paddle_poly":
+        from paddleocr import PaddleOCR  # type: ignore
+        ocr = PaddleOCR(use_angle_cls=True, lang="japan", use_gpu=(device != "cpu"), det_box_type="poly", show_log=False)
+        for idx, ent in enumerate(entries):
+            img_p = ent["file"]
+            f_idx = int(ent["frame_index"])
+            t0 = int(ent["time_ms"])
+            t1 = int(entries[idx + 1]["time_ms"]) if idx + 1 < len(entries) else t0 + step_ms
+            if t1 <= t0:
+                t1 = t0 + max(10, step_ms)
+            res = ocr.ocr(str(img_p), det=True, rec=False) or []
+            best_poly = None
+            best_span = -1.0
+            for poly_list in res:
+                for poly in poly_list or []:
+                    pts = [[float(pt[0]), float(pt[1])] for pt in poly]
+                    xs = [p[0] for p in pts]
+                    span = max(xs) - min(xs) if xs else 0.0
+                    if span > best_span and len(pts) >= 4:
+                        best_span = span
+                        best_poly = pts
+            rails = _polygon_to_ribbon_rails(best_poly, cols=int(cols)) if best_poly else None
+            if rails is not None:
+                frames_out.append({
+                    "frame_index": f_idx,
+                    "pts_ms": t0,
+                    "time_ms": t0,
+                    "end_ms": t1,
+                    "hold_frames": 1,
+                    "empty": False,
+                    "mask_mode_used": chosen,
+                    **rails,
+                })
+            else:
+                frames_out.append({
+                    "frame_index": f_idx,
+                    "pts_ms": t0,
+                    "time_ms": t0,
+                    "end_ms": t1,
+                    "hold_frames": 1,
+                    "empty": True,
+                    "mask_mode_used": chosen,
+                })
+    else:
+        # DeepSolo / Hi-SAM custom GPU runner hook
+        doc_u: dict[str, Any] = {
+            "schema": "ass-studio.auto-ribbon.v1",
+            "status": "UNKNOWN",
+            "backend": chosen,
+            "reason": f"Detected `{chosen}` package; supply pretrained weights in cache_dir or use `--curved-backend paddle_poly`.",
+            "cols": int(cols),
+            "scanned_frames": len(entries),
+            "frames": [],
+        }
+        rep_path = out_p / "curved_text_ribbons.json"
+        rep_path.write_text(json.dumps(doc_u, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        doc_u["output"] = str(rep_path)
+        return doc_u
+
+    doc_ok: dict[str, Any] = {
+        "schema": "ass-studio.auto-ribbon.v1",
+        "status": "PASS",
+        "backend": chosen,
+        "cols": int(cols),
+        "scanned_frames": len(entries),
+        "frames": frames_out,
+    }
+    rep_path = out_p / "curved_text_ribbons.json"
+    rep_path.write_text(json.dumps(doc_ok, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    doc_ok["output"] = str(rep_path)
+    return doc_ok
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=("ocr-sr", "sign-scan"), default="ocr-sr")
+    parser.add_argument("--task", choices=("ocr-sr", "sign-scan", "curved-text"), default="ocr-sr")
     parser.add_argument("--input-dir", help="Input directory of frames or frames.json")
     parser.add_argument("--crop-roi", help="Crop ROI x,y,w,h for ocr-sr (runs SR only on subtitle strip)")
     parser.add_argument("--scale", type=int, default=2)
     parser.add_argument("--backend", choices=("auto", "onnx", "realesrgan", "bicubic_fallback"), default="auto")
+    parser.add_argument("--curved-backend", choices=CURVED_BACKENDS, default="auto", help="Curved text polygon detector for --task curved-text")
+    parser.add_argument("--cols", type=int, default=24, help="Ribbon sample columns for --task curved-text")
+    parser.add_argument("--fps", type=float, default=24000.0 / 1001.0, help="Frame rate for --task curved-text")
     parser.add_argument("--onnx-model", help="Optional AnimeJaNai/Real-CUGAN ONNX model path")
     parser.add_argument("--cuts-json", help="Optional shot_detect.py cuts JSON for sign-scan")
     parser.add_argument("--cache-dir", default="/content/drive/MyDrive/ass_studio_cache/models")
@@ -265,6 +484,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             rep_path = Path(args.out_dir).resolve() / "ocr_sr_report.json"
             rep_path.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        elif args.task == "curved-text":
+            rep = run_curved_text_ribbon(
+                input_dir=args.input_dir,
+                out_dir=args.out_dir,
+                curved_backend=args.curved_backend,
+                cols=args.cols,
+                fps=args.fps,
+                device=args.device,
+            )
+            rep_path = Path(rep["output"])
         else:
             rep = run_sign_scan(
                 input_dir=args.input_dir,

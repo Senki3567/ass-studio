@@ -418,9 +418,11 @@ Dialogue: 0,0:00:02.00,0:00:04.00,InstalledFont,A,0,0,0,,ABC
 
             fake_tt = {"cmap": mock.Mock(tables=[mock.Mock(isUnicode=lambda: True, cmap={ord("A"): "A", ord("B"): "B", ord("C"): "C"})]),
                        "name": mock.Mock(names=[mock.Mock(nameID=1, toUnicode=lambda: "TestRealFont")])}
+            fake_ttlib = mock.MagicMock(TTFont=mock.Mock(return_value=fake_tt), TTCollection=mock.Mock())
+            fake_ft = mock.MagicMock(ttLib=fake_ttlib)
             with mock.patch("shutil.which", return_value="/usr/bin/fc-match"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
-                 mock.patch("fontTools.ttLib.TTFont", return_value=fake_tt):
+                 mock.patch.dict(sys.modules, {"fontTools": fake_ft, "fontTools.ttLib": fake_ttlib}):
                 rep = ass_tools.audit_fonts(doc, font_dirs=[])
 
         by_family = {row["requested_family"]: row for row in rep["font_checks"]}

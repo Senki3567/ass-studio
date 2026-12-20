@@ -28,9 +28,9 @@ python3 scripts/motion_studio.py tps-warp --schema --compact
 # Kiểm kê 6 Mega-Tool MCP gom miền (chạy server qua `uv run --with mcp python3 scripts/ass_studio_mcp.py`)
 python3 scripts/ass_studio_mcp.py --list-tools --compact
 
-# Kiểm toán đa tập: series-audit liên tập + qc từng tập, chỉ báo các tập/xung đột lỗi
+# Kiểm toán đa tập: series-audit liên tập + qc từng tập, chỉ báo các tập/xung đột lỗi (thêm --with-overflow nếu muốn quét tràn khung từng tập)
 python3 scripts/studio_pipeline.py series-qc /path/to/ep01.ass /path/to/ep02.ass \
-  --font-dir /path/to/Fonts --out-dir /path/to/series_qc --compact
+  --font-dir /path/to/Fonts --with-overflow --out-dir /path/to/series_qc --compact
 
 # Tổ chức Actor & Aegisub fold qua pipeline một-phát
 python3 scripts/studio_pipeline.py organize /path/to/ep.ass \
@@ -113,11 +113,12 @@ python3 scripts/motion_studio.py per-char-warp /path/to/char_spec.json --output-
 python3 scripts/motion_studio.py fold-shading /path/to/fold_spec.json --output-ass /path/to/shade.ass --compact
 
 # Uốn bề mặt cong/cầu/phi tuyến FBF (`surface_warp.py`)
-python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --cadence 2 --range 0 40 --output /path/to/mesh_track.json --compact
-python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 39 128 --roi 170,0,1520,1040 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --output /path/to/auto_ribbon.json --compact
-python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact  # surface: cylinder|sphere|bicubic_fbf|dense_mesh|ribbon_fbf|depth_mesh (depth_json|depth_frames|depth_png, normal_cull_cos, shading)
-python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact  # mode: tps|mls_rigid|mls_similarity|delaunay|per-char (use_scipy)
-python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
+python3 scripts/surface_warp.py diagnose --frames-dir /path/to/frames --roi 100,80,320,180 --surface-hint auto --compact
+python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --arap-iters 6 --cadence 2 --range 0 40 --qa-sheet /path/to/mesh_qa.png --output /path/to/mesh_track.json --compact
+python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 39 128 --roi 170,0,1520,1040 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact  # mask-mode: auto|bright-cloth|ink-band|source-text|external (+ --mask-dir)
+python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact  # surface: cylinder|sphere|bicubic_fbf|dense_mesh|ribbon_fbf|depth_mesh (uv_mode: auto|geodesic|linear, depth_jump_thresh, refit_bezier, shading)
+python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact  # mode: tps|mls_rigid|mls_similarity|delaunay|per-char (refit_bezier, use_scipy)
+python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact  # mode: strip|shadow-layer|cel-shadow
 
 # 11 Primitive DepCtrl Craft thuần Python (đều gọi qua motion_studio.py)
 python3 scripts/motion_studio.py magic-gradient /path/to/magic_spec.json --output-ass /path/to/magic.ass
@@ -133,25 +134,31 @@ python3 scripts/motion_studio.py resample-perspective /path/to/resample_spec.jso
 python3 scripts/motion_studio.py align-distribute /path/to/align_spec.json
 
 # Hình học \p1, Mask nhân vật che (ONNX tùy chọn), Colab Vector & Craft Bridge
-python3 scripts/shape_ops.py mask-to-ass --input /path/to/mask.png --backend auto --epsilon 1.5 --scale 1 --compact
+python3 scripts/shape_ops.py mask-to-ass --input /path/to/mask.png --backend bezier --sign-roi 120,100,200,120 --epsilon 1.5 --scale 2 --compact  # backend: auto|opencv|bezier|vtracer
 python3 scripts/shape_ops.py offset --drawing "m 0 0 l 100 0 100 50 0 50" --delta 4 --join round
 python3 scripts/shape_ops.py stroke-to-outline --drawing "m 0 0 l 100 0 100 50" --width 6
 python3 scripts/shape_ops.py merge-drawings --spec /path/to/shapes.json
 python3 scripts/shape_ops.py flip-mask --drawing "m 20 20 l 80 20 80 80 20 80" --frame-box 0 0 100 100
 python3 scripts/shape_ops.py feathered-wipe --angle 0 --pos 500 --width 120 --bands 8
 python3 scripts/shape_ops.py boolean --op difference --backend auto --a "m 0 0 l 100 0 100 100 0 100" --b "m 20 20 l 80 20 80 80 20 80" --fallback-raster
-python3 scripts/occlusion_clip.py check --model /path/to/isnetis.onnx
+python3 scripts/occlusion_clip.py check --model /path/to/birefnet_toonout.onnx  # arch: auto|birefnet|isnetis
+python3 scripts/occlusion_clip.py detect --image /path/to/frame.png --model /path/to/anime_face.onnx --compact
 
-# Mask vật thể che FBF `\clip` / `\iclip` (`object_clip.py`)
+# Nhận diện chủ thể, Set-of-Mark & Mask vật thể che FBF `\clip` / `\iclip` (`object_clip.py`)
+python3 scripts/object_clip.py discover --frames-dir /path/to/frames --sign-roi 120,100,200,120 --out-dir /path/to/disc_out --compact
+python3 scripts/object_clip.py safe-zones --proposals /path/to/disc_out/proposals.json --check-box 120,100,200,120 --compact
 python3 scripts/object_clip.py probe --ass /path/to/ep.ass --frames-dir /path/to/frames --compact
-python3 scripts/object_clip.py segment --frames-dir /path/to/frames --backend grabcut --roi 100,80,240,200 --sign-roi 120,100,200,120 --ass /path/to/ep.ass --track-cc --fill-holes --output /path/to/masks.json --compact
-python3 scripts/object_clip.py apply --ass /path/to/ep.ass --masks /path/to/masks.json --output /path/to/ep.clipped.ass --mode iclip --apply-mode auto --on-existing-clip intersect --slug obj --preserve-role --fold --compact
+python3 scripts/object_clip.py segment --frames-dir /path/to/frames --backend birefnet --model /path/to/birefnet_toonout.onnx --proposals /path/to/disc_out/proposals.json --select M1 --sign-roi 120,100,200,120 --cadence-dedup --vector-backend bezier --p-scale 2 --depth-dir /path/to/depth --occlusion-gate auto --soft-bands 2 --ass /path/to/ep.ass --output /path/to/masks.json --compact
+python3 scripts/object_clip.py apply --ass /path/to/ep.ass --masks /path/to/masks.json --output /path/to/ep.clipped.ass --mode iclip --soft-bands 2 --apply-mode auto --on-existing-clip intersect --slug obj --preserve-role --fold --compact
 python3 scripts/object_clip.py qa --masks /path/to/masks.json --out-dir /path/to/clip_qa --compact
 python3 scripts/colab_vector_worker.py prepare --input-dir /path/to/sign_crops --output /path/to/batch.json
 python3 scripts/colab_bridge.py status --usage --compact
 python3 scripts/colab_bridge.py run mesh-track --mode ephemeral --gpu T4 --dry-run --compact
-python3 scripts/colab_workers/mesh_track_roto_worker.py --task mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --out-dir /path/to/mesh_out --compact
-python3 scripts/colab_workers/surface_depth_worker.py --backend external_depth_png --depth-dir /path/to/depth_pngs --roi 100,80,240,120 --grid 12x8 --play-res 1920x1080 --out-json /path/to/surface_depth.json --compact
+python3 scripts/colab_workers/mesh_track_roto_worker.py --task roto --roto-backend sam2+matanyone --frames-dir /path/to/frames --box 100,80,240,320 --neg-points "20,20" --out-dir /path/to/roto_out --compact  # tracker: auto|cotracker3|alltracker|spatracker2|pyrlk; roto: auto|sam2|sam3|grounded-sam2|samurai|matanyone|sam2+matanyone|birefnet+matanyone
+python3 scripts/colab_workers/surface_depth_worker.py --backend external_depth_png --depth-dir /path/to/depth_pngs --roi 100,80,240,120 --grid 12x8 --temporal-stabilize global_roi --play-res 1920x1080 --out-json /path/to/surface_depth.json --compact  # backend: depth_anything_v2|external_depth_png|moge2|video_depth_anything|normalcrafter|lotus2
+python3 scripts/colab_workers/audio_align_worker.py --audio /path/to/ep.wav --language ja --output /path/to/audio_evidence.json --compact
+python3 scripts/colab_workers/ocr_sr_sign_scan_worker.py --task sign-scan --input-dir /path/to/frames --cuts-json /path/to/cuts.json --out-dir /path/to/sign_scan --compact  # --task curved-text --curved-backend deepsolo|hisam|paddle_poly -> auto-ribbon.v1
+python3 scripts/colab_workers/param_opt_worker.py --raw-png /path/to/raw.png --spec-json /path/to/opt_spec.json --font-dir /path/to/Fonts --max-evals 60 --output /path/to/opt_report.json --compact
 python3 scripts/craft_bridge.py check
 python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --parser auto --normalize-svg --format clip
 python3 scripts/craft_bridge.py extract-keyframes --project /path/to/sign.ecproj --layer "SignText" --start-s 0.0 --end-s 2.0 --fps 23.976 --output /path/to/track_data.json

@@ -2546,16 +2546,8 @@ def main(argv=None):
         agent_io = _AgentIOFallback
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
-    _schema_cmds = {
-        'compile', 'clip-gradient', 'wobble', 'wave', 'path-motion', 'envelope-warp',
-        'tps-warp', 'per-char-warp', 'fold-shading',
-        'magic-gradient', 'gradient-by-char', 'reveal-phantom', 'double-border',
-        'extrude-3d', 'fbf-bake', 'fbf-transform', 'cascade', 'motion-blur',
-        'resample-perspective', 'align-distribute',
-    }
-    for _cname in _schema_cmds:
-        if _cname in sub.choices:
-            agent_io.add_schema_arg(sub.choices[_cname])
+        agent_io.add_schema_arg(_sp)
+    _schema_cmds = set(sub.choices.keys())
 
     COMMAND_SCHEMAS = {
         'compile': {
@@ -2675,7 +2667,61 @@ def main(argv=None):
                 'text': 'SIGN',
             },
         },
+        'probe': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py probe',
+            'required_args': ['manifest', '--output'],
+            'optional_flags': ['--roi', '--track', '--bg-color', '--fg-threshold', '--ass-offset-ms', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/motion_studio.py probe frames/frames.json --roi 100 80 600 320 --output probe.json --compact',
+        },
+        'fit-curve': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py fit-curve',
+            'required_args': ['input_json', '--output'],
+            'optional_flags': ['--max-segments', '--force', '--compact'],
+            'minimal_example': {'times_ms': [0, 250, 500], 'values': [0.0, 0.7, 1.0]},
+        },
+        'quad-to-ass3d': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py quad-to-ass3d',
+            'required_args': ['--quad'],
+            'optional_flags': ['--ref-size', '--org', '--camera-dist', '--output', '--compact'],
+            'minimal_example': 'python3 scripts/motion_studio.py quad-to-ass3d --quad 100 100 300 100 320 220 90 210 --ref-size 200 100',
+        },
+        'text-to-shape': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py text-to-shape',
+            'required_args': ['--text', '--font'],
+            'optional_flags': ['--fontsize', '--spacing', '--p-scale', '--precision', '--kern', '--normalize-origin', '--anchor', '--shaper', '--language', '--output', '--compact'],
+            'minimal_example': 'python3 scripts/motion_studio.py text-to-shape --text "Đêm Hè" --font font.ttf --fontsize 64 --shaper auto --kern --normalize-origin --anchor an5',
+        },
+        'transform-shape': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py transform-shape',
+            'required_args': ['--drawing', '--matrix'],
+            'optional_flags': ['--p-scale', '--precision', '--output', '--compact'],
+            'minimal_example': 'python3 scripts/motion_studio.py transform-shape --drawing "m 0 0 l 100 0 100 50 0 50 c" --matrix 1 0 10 0 1 20 0 0 1',
+        },
+        'extrapolate-track': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'motion_studio.py extrapolate-track',
+            'required_args': ['series_json'],
+            'optional_flags': ['--count', '--direction', '--max-degree', '--output', '--compact'],
+            'minimal_example': {'frames': [0, 1, 2, 3], 'values': [100.0, 102.0, 104.0, 106.0]},
+        },
     }
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    _ms_tail = raw_argv[1:]
+    if raw_argv and raw_argv[0] in sub.choices and '--schema' in _ms_tail and set(_ms_tail).issubset({'--schema', '--compact'}):
+        cname = raw_argv[0]
+        schema_payload = COMMAND_SCHEMAS.get(cname) or {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': f'motion_studio.py {cname}',
+            'required_args': ['spec_json'],
+            'minimal_example': {'note': f'Provide spec JSON matching scripts/depctrl_craft.py for {cname}.'},
+        }
+        return agent_io.emit_schema(schema_payload, compact=('--compact' in _ms_tail))
 
     args = parser.parse_args(argv)
     try:

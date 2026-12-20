@@ -71,17 +71,22 @@ GPU_CHOICES = ("T4", "L4", "G4", "A100", "H100", "none")
 WORKER_REGISTRY: dict[str, dict[str, Any]] = {
     "audio": {"rel_path": "colab_workers/audio_align_worker.py", "default_args": [], "sibling_deps": []},
     "mesh-track": {"rel_path": "colab_workers/mesh_track_roto_worker.py", "default_args": ["--task", "mesh-track"], "sibling_deps": []},
-    "roto": {"rel_path": "colab_workers/mesh_track_roto_worker.py", "default_args": ["--task", "roto"], "sibling_deps": []},
+    "roto": {
+        "rel_path": "colab_workers/mesh_track_roto_worker.py",
+        "default_args": ["--task", "roto"],
+        "sibling_deps": ["occlusion_clip.py", "depctrl_craft.py"],
+    },
     "depth-surface": {"rel_path": "colab_workers/surface_depth_worker.py", "default_args": [], "sibling_deps": []},
     "ocr-sr": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "ocr-sr"], "sibling_deps": []},
     "sign-scan": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "sign-scan"], "sibling_deps": []},
+    "curved-text": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "curved-text"], "sibling_deps": []},
     "param-opt": {
         "rel_path": "colab_workers/param_opt_worker.py",
         "default_args": [],
         "sibling_deps": ["libass_render.py", "visual_evidence.py", "ass_tools.py", "agent_io.py"],
     },
     "embed": {"rel_path": "colab_embed_worker.py", "default_args": [], "sibling_deps": []},
-    "vector": {"rel_path": "colab_vector_worker.py", "default_args": [], "sibling_deps": []},
+    "vector": {"rel_path": "colab_vector_worker.py", "default_args": [], "sibling_deps": ["craft_bridge.py"]},
 }
 
 BRIDGE_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -241,7 +246,7 @@ def build_worker_plan(
         raise ValueError(f"Worker script missing: {worker_path}")
 
     fwd_args = list(meta["default_args"]) + list(worker_args or [])
-    if worker in ("audio", "mesh-track", "roto", "depth-surface", "ocr-sr", "sign-scan") and "--cache-dir" not in fwd_args:
+    if worker in ("audio", "mesh-track", "roto", "depth-surface", "ocr-sr", "sign-scan", "curved-text") and "--cache-dir" not in fwd_args:
         fwd_args.extend(["--cache-dir", drive_cache])
 
     sibling_uploads = [

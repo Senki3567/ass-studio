@@ -43,6 +43,7 @@ class LibassScanner:
         self.a.ass_set_frame_size.argtypes = [C.c_void_p, C.c_int, C.c_int]
         self.a.ass_set_storage_size.argtypes = [C.c_void_p, C.c_int, C.c_int]
         self.a.ass_set_fonts.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, C.c_int, C.c_char_p, C.c_int]
+        self.a.ass_add_font.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, C.c_int]
         self.a.ass_read_memory.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t, C.c_char_p]
         self.a.ass_read_memory.restype = C.c_void_p
         self.a.ass_render_frame.argtypes = [C.c_void_p, C.c_void_p, C.c_longlong, C.POINTER(C.c_int)]
@@ -52,15 +53,43 @@ class LibassScanner:
         self.a.ass_library_done.argtypes = [C.c_void_p]
 
         self.lib = self.a.ass_library_init()
-        self.renderer = self.a.ass_renderer_init(self.lib)
-        self.font_dir = font_dir.encode('utf-8') if font_dir else None
+        if not self.lib:
+            raise RuntimeError('Cannot initialize libass library')
+        self.renderer = None
+        try:
+            self.renderer = self.a.ass_renderer_init(self.lib)
+            if not self.renderer:
+                raise RuntimeError('Cannot initialize libass renderer')
+            if font_dir is None:
+                self.font_dirs = []
+            elif isinstance(font_dir, (list, tuple, set)):
+                self.font_dirs = [Path(d).resolve() for d in font_dir if d]
+            else:
+                self.font_dirs = [Path(font_dir).resolve()]
+            seen_paths = set()
+            for d in self.font_dirs:
+                if not d.is_dir():
+                    continue
+                for fp in sorted(d.rglob('*')):
+                    if not fp.is_file() or fp.suffix.casefold() not in ('.ttf', '.otf', '.ttc'):
+                        continue
+                    if str(fp) in seen_paths:
+                        continue
+                    seen_paths.add(str(fp))
+                    data = fp.read_bytes()
+                    if data.startswith(b'version https://git-lfs.github.com/spec/v1'):
+                        continue
+                    self.a.ass_add_font(self.lib, fp.name.encode('utf-8'), data, len(data))
+        except Exception:
+            self.close()
+            raise
 
     def init_frame(self, play_res_x, play_res_y):
         self.play_res_x = play_res_x
         self.play_res_y = play_res_y
         self.a.ass_set_frame_size(self.renderer, play_res_x, play_res_y)
         self.a.ass_set_storage_size(self.renderer, play_res_x, play_res_y)
-        self.a.ass_set_fonts(self.renderer, None, None, 1, self.font_dir, 1)
+        self.a.ass_set_fonts(self.renderer, None, b'Arial', 1, None, 1)
 
     def measure_unwrapped_width(self, style_line, text, style_name='Default'):
         """Render a single event with WrapStyle 2 (unwrapped) to measure exact pixel width."""
@@ -254,13 +283,13 @@ def scan_overflows(file_path, font_dir=None, style_prefix='Dial'):
 def main():
     parser = argparse.ArgumentParser(description='Scan ASS dialogue lines for layout margin overflow.')
     parser.add_argument('ass', help='Path to .ass file')
-    parser.add_argument('--font-dir', help='Optional path to font directory for libass', default=None)
+    parser.add_argument('--font-dir', action='append', default=[], help='Optional font directory for libass (repeatable)')
     parser.add_argument('--style-prefix', help='Style prefix to filter (default: Dial, use * for all)', default='Dial')
     parser.add_argument('--json', nargs='?', const='-', default=None,
                         help='Output results in JSON format (optionally provide file path)')
     args = parser.parse_args()
 
-    overflows, prx, pry = scan_overflows(args.ass, args.font_dir, args.style_prefix)
+    overflows, prx, pry = scan_overflows(args.ass, args.font_dir or None, args.style_prefix)
 
     if args.json is not None:
         payload = json.dumps({

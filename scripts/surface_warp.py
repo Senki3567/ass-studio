@@ -614,8 +614,109 @@ def _smooth_grid_tracks(pts_all, vis_all, window: int = 3):
     return smoothed
 
 
-def _analyze_mesh_quality(pts_all, vis_all, nx: int, ny: int) -> dict[str, Any]:
-    """Compute visibility stats and grid-cell Jacobian/orientation inversions."""
+def _estimate_grid_iso_scale(cur_grid, src_grid, vis_grid) -> float:
+    """Estimate per-frame median isotropic scale `s_t = median(l_cur / l_0)` over visible grid edges."""
+    np = _numpy()
+    ny, nx = cur_grid.shape[:2]
+    ratios: list[float] = []
+    for iy in range(ny):
+        for ix in range(nx):
+            if not bool(vis_grid[iy, ix]):
+                continue
+            for dy, dx in ((0, 1), (1, 0)):
+                jy, jx = iy + dy, ix + dx
+                if jy < ny and jx < nx and bool(vis_grid[jy, jx]):
+                    l0 = float(np.linalg.norm(src_grid[jy, jx] - src_grid[iy, ix]))
+                    if l0 > 1e-3:
+                        l1 = float(np.linalg.norm(cur_grid[jy, jx] - cur_grid[iy, ix]))
+                        if l1 > 1e-6:
+                            ratios.append(l1 / l0)
+    if not ratios:
+        return 1.0
+    s_med = float(np.median(ratios))
+    return max(0.25, min(4.0, s_med))
+
+
+def _regularize_mesh_arap_jacobi(
+    pts_all,
+    vis_all,
+    src_points: Sequence[Sequence[float]],
+    nx: int,
+    ny: int,
+    *,
+    ref_idx: int = 0,
+    iters: int = 6,
+    weight: float = 0.35,
+):
+    """Lightweight similarity-invariant Jacobi ARAP edge-length regularization for tracked grids.
+
+    Preserves per-frame isotropic scale `s_t` (so camera zoom/approaching surfaces never shrink)
+    while enforcing rest grid edge proportions (4-connected + diagonals) so textureless flat anime
+    cel regions resist sliding, anisotropic stretching, or quad foldovers.
+    """
+    np = _numpy()
+    n_iters = max(0, int(iters))
+    w_reg = max(0.0, min(0.95, float(weight)))
+    if n_iters == 0 or w_reg <= 0.0 or nx < 2 or ny < 2:
+        return pts_all
+    n_frames, n_pts, _ = pts_all.shape
+    if n_pts != nx * ny:
+        return pts_all
+
+    src_grid = np.asarray(src_points, dtype=np.float64).reshape(ny, nx, 2)
+    # Build rest neighbor offset & length pairs (4-connected + diagonals)
+    nbr_offsets = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 0.5), (-1, 1, 0.5), (1, -1, 0.5), (1, 1, 0.5)]
+    edges: list[tuple[int, int, int, int, float, float]] = []
+    for iy in range(ny):
+        for ix in range(nx):
+            for dy, dx, ew in nbr_offsets:
+                jy, jx = iy + dy, ix + dx
+                if 0 <= jy < ny and 0 <= jx < nx:
+                    d0 = float(np.linalg.norm(src_grid[iy, ix] - src_grid[jy, jx]))
+                    if d0 > 1e-6:
+                        edges.append((iy, ix, jy, jx, d0, ew))
+
+    out = np.asarray(pts_all, dtype=np.float64).copy()
+    for t in range(n_frames):
+        if t == int(ref_idx):
+            continue
+        cur = out[t].reshape(ny, nx, 2).copy()
+        data_anchor = cur.copy()
+        vis_g = (np.asarray(vis_all[t], dtype=np.float64).reshape(ny, nx) > 0.5)
+        iso_scale = _estimate_grid_iso_scale(cur, src_grid, vis_g)
+        for _ in range(n_iters):
+            acc = np.zeros_like(cur)
+            wsum = np.zeros((ny, nx), dtype=np.float64)
+            for iy, ix, jy, jx, d0, ew in edges:
+                d_target = d0 * iso_scale
+                diff = cur[iy, ix] - cur[jy, jx]
+                dist = float(np.linalg.norm(diff))
+                if dist > 1e-6:
+                    target_pt = cur[jy, jx] + diff * (d_target / dist)
+                else:
+                    target_pt = cur[jy, jx] + iso_scale * (src_grid[iy, ix] - src_grid[jy, jx])
+                # Give slightly higher pull from visible neighbors
+                nw = ew * (1.25 if vis_g[jy, jx] else 0.5)
+                acc[iy, ix] += nw * target_pt
+                wsum[iy, ix] += nw
+            valid_w = wsum > 1e-9
+            relaxed = np.where(valid_w[..., None], acc / np.maximum(wsum[..., None], 1e-9), cur)
+            # Blend: visible vertices keep strong data anchor; occluded vertices follow ARAP relaxation
+            alpha = np.where(vis_g, w_reg, min(0.92, max(0.75, w_reg * 2.0)))
+            cur = (1.0 - alpha[..., None]) * data_anchor + alpha[..., None] * relaxed
+        out[t] = cur.reshape(n_pts, 2)
+    return out.astype(pts_all.dtype, copy=False)
+
+
+def _analyze_mesh_quality(
+    pts_all,
+    vis_all,
+    nx: int,
+    ny: int,
+    *,
+    src_points: Sequence[Sequence[float]] | None = None,
+) -> dict[str, Any]:
+    """Compute visibility stats, grid-cell Jacobian inversions, ARAP UV stretch, and temporal jitter."""
     np = _numpy()
     n_frames, n_pts, _ = pts_all.shape
     vis_ratios = np.mean(vis_all > 0.5, axis=1) if n_pts else np.zeros((n_frames,))
@@ -625,11 +726,19 @@ def _analyze_mesh_quality(pts_all, vis_all, nx: int, ny: int) -> dict[str, Any]:
     # Check signed area of every quad cell split into 2 triangles (detects mesh foldover/inversion)
     inversions_total = 0
     inversion_frames: list[int] = []
+    stretch_ratios: list[float] = []
+    src_grid = None
+    if src_points is not None and nx >= 2 and ny >= 2 and len(src_points) == nx * ny:
+        src_grid = np.asarray(src_points, dtype=np.float64).reshape(ny, nx, 2)
+    elif n_frames > 0 and nx >= 2 and ny >= 2 and n_pts == nx * ny:
+        src_grid = np.asarray(pts_all[0], dtype=np.float64).reshape(ny, nx, 2)
+
     if nx >= 2 and ny >= 2 and n_pts == nx * ny:
         for t in range(n_frames):
             frame_inv = 0
             grid = pts_all[t].reshape(ny, nx, 2)
             vgrid = vis_all[t].reshape(ny, nx) > 0.5
+            iso_scale = _estimate_grid_iso_scale(grid, src_grid, vgrid) if src_grid is not None else 1.0
             for iy in range(ny - 1):
                 for ix in range(nx - 1):
                     if not (vgrid[iy, ix] and vgrid[iy, ix + 1] and vgrid[iy + 1, ix + 1] and vgrid[iy + 1, ix]):
@@ -643,19 +752,163 @@ def _analyze_mesh_quality(pts_all, vis_all, nx: int, ny: int) -> dict[str, Any]:
                     cross2 = float((d[0] - c[0]) * (b[1] - c[1]) - (d[1] - c[1]) * (b[0] - c[0]))
                     if cross1 <= 1e-3 or cross2 <= 1e-3:
                         frame_inv += 1
+                    if src_grid is not None:
+                        sa, sb, sd = src_grid[iy, ix], src_grid[iy, ix + 1], src_grid[iy + 1, ix]
+                        l0_h = float(np.linalg.norm(sb - sa)) * iso_scale
+                        l0_v = float(np.linalg.norm(sd - sa)) * iso_scale
+                        if l0_h > 1e-3:
+                            lh = float(np.linalg.norm(b - a))
+                            stretch_ratios.append(max(lh / l0_h, l0_h / max(lh, 1e-3)))
+                        if l0_v > 1e-3:
+                            lv = float(np.linalg.norm(d - a))
+                            stretch_ratios.append(max(lv / l0_v, l0_v / max(lv, 1e-3)))
             if frame_inv > 0:
                 inversions_total += frame_inv
                 inversion_frames.append(t)
 
+    # Temporal second-difference jitter RMS across visible points
+    jitter_rms = 0.0
+    if n_frames >= 3 and n_pts > 0:
+        acc_vals = []
+        for t in range(1, n_frames - 1):
+            ok = (vis_all[t - 1] > 0.5) & (vis_all[t] > 0.5) & (vis_all[t + 1] > 0.5)
+            if bool(np.any(ok)):
+                mid = 0.5 * (pts_all[t - 1, ok] + pts_all[t + 1, ok])
+                err = np.linalg.norm(pts_all[t, ok] - mid, axis=1)
+                acc_vals.extend(err.tolist())
+        if acc_vals:
+            jitter_rms = float(math.sqrt(float(np.mean(np.square(acc_vals)))))
+
+    uv_stretch_p95 = float(np.percentile(stretch_ratios, 95)) if stretch_ratios else 1.0
+    uv_stretch_max = float(np.max(stretch_ratios)) if stretch_ratios else 1.0
+
     recommended = "local_ok"
-    if min_vis < 0.65 or inversions_total > 0:
+    if min_vis < 0.65 or inversions_total > 0 or uv_stretch_p95 > 1.75:
         recommended = "cotracker3_colab"
     return {
         "min_visible_ratio": round(min_vis, 4),
         "mean_visible_ratio": round(mean_vis, 4),
         "jacobian_inversions_total": int(inversions_total),
         "inversion_frame_indices": inversion_frames,
+        "uv_stretch_p95": round(uv_stretch_p95, 4),
+        "uv_stretch_max": round(uv_stretch_max, 4),
+        "temporal_jitter_rms_px": round(jitter_rms, 3),
         "recommended_backend": recommended,
+    }
+
+
+def render_mesh_distortion_qa_sheet(
+    mesh_doc: dict[str, Any],
+    records: list[dict[str, Any]],
+    out_png: Path,
+    *,
+    tile_w: int = 320,
+    max_cols: int = 6,
+    max_tiles: int = 24,
+) -> dict[str, Any]:
+    """Render a mesh distortion QA contact sheet coloring quad edges by ARAP stretch & inversions."""
+    cv2 = _cv2()
+    np = _numpy()
+    frames = mesh_doc.get("frames", [])
+    if not frames:
+        raise ValueError("mesh_doc contains no frames for QA sheet")
+    nx, ny = int(mesh_doc["grid"][0]), int(mesh_doc["grid"][1])
+    src_grid = np.asarray(mesh_doc["src_points"], dtype=np.float64).reshape(ny, nx, 2)
+    file_by_idx = {int(r["frame_index"]): r["file"] for r in records}
+
+    # Evenly sample up to max_tiles frames
+    if len(frames) > max_tiles:
+        idxs = np.linspace(0, len(frames) - 1, max_tiles).round().astype(int).tolist()
+        sel_frames = [frames[i] for i in dict.fromkeys(idxs)]
+    else:
+        sel_frames = frames
+
+    sample_file = file_by_idx.get(int(sel_frames[0]["frame_index"]), records[0]["file"])
+    sample_img = cv2.imread(sample_file)
+    if sample_img is None:
+        raise ValueError(f"Failed to read frame for mesh QA sheet: {sample_file}")
+    sh, sw = sample_img.shape[:2]
+    tw = max(160, int(tile_w))
+    th = max(90, int(round(tw * sh / max(1.0, float(sw)))))
+    hdr_h = 36
+    row_h = hdr_h + th
+    sx, sy = tw / float(sw), th / float(sh)
+
+    n = len(sel_frames)
+    ncols = min(max(1, int(max_cols)), n)
+    nrows = int(math.ceil(n / float(ncols)))
+    sheet = np.full((nrows * row_h, ncols * tw, 3), 24, dtype=np.uint8)
+
+    def _stretch_bgr(ratio: float) -> tuple[int, int, int]:
+        # 1.0 -> green, 1.35 -> yellow, >=1.75 -> red (BGR)
+        t = max(0.0, min(1.0, (ratio - 1.0) / 0.75))
+        if t < 0.5:
+            u = t * 2.0
+            return (40, 230, int(round(40 + 215 * u)))
+        u = (t - 0.5) * 2.0
+        return (40, int(round(230 * (1.0 - u))), 255)
+
+    for idx, mf in enumerate(sel_frames):
+        r, c = divmod(idx, ncols)
+        fp = file_by_idx.get(int(mf["frame_index"]))
+        img = cv2.imread(fp) if fp else None
+        tile = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA) if img is not None else np.zeros((th, tw, 3), dtype=np.uint8)
+        grid = np.asarray(mf["dst_points"], dtype=np.float64).reshape(ny, nx, 2)
+        vis = np.asarray(mf.get("visibility", [1] * (nx * ny)), dtype=np.float64).reshape(ny, nx) > 0.5
+
+        f_stretches = []
+        f_inv = 0
+        for iy in range(ny - 1):
+            for ix in range(nx - 1):
+                pts_q = [grid[iy, ix], grid[iy, ix + 1], grid[iy + 1, ix + 1], grid[iy + 1, ix]]
+                v_ok = bool(vis[iy, ix] and vis[iy, ix + 1] and vis[iy + 1, ix + 1] and vis[iy + 1, ix])
+                if v_ok:
+                    a, b, c_pt, d = pts_q
+                    cr1 = float((b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]))
+                    cr2 = float((d[0] - c_pt[0]) * (b[1] - c_pt[1]) - (d[1] - c_pt[1]) * (b[0] - c_pt[0]))
+                    if cr1 <= 1e-3 or cr2 <= 1e-3:
+                        f_inv += 1
+                        poly = np.round(np.asarray(pts_q) * np.array([sx, sy])).astype(np.int32)
+                        ov = tile.copy()
+                        cv2.fillPoly(ov, [poly], (0, 0, 255))
+                        tile = cv2.addWeighted(ov, 0.45, tile, 0.55, 0)
+        iso_s = _estimate_grid_iso_scale(grid, src_grid, vis)
+        for iy in range(ny):
+            for ix in range(nx):
+                p0 = (int(round(grid[iy, ix, 0] * sx)), int(round(grid[iy, ix, 1] * sy)))
+                for dy, dx in ((0, 1), (1, 0)):
+                    jy, jx = iy + dy, ix + dx
+                    if jy < ny and jx < nx:
+                        p1 = (int(round(grid[jy, jx, 0] * sx)), int(round(grid[jy, jx, 1] * sy)))
+                        if vis[iy, ix] and vis[jy, jx]:
+                            l0 = float(np.linalg.norm(src_grid[jy, jx] - src_grid[iy, ix])) * iso_s
+                            l1 = float(np.linalg.norm(grid[jy, jx] - grid[iy, ix]))
+                            rat = max(l1 / max(l0, 1e-3), l0 / max(l1, 1e-3))
+                            f_stretches.append(rat)
+                            col = _stretch_bgr(rat)
+                        else:
+                            col = (140, 140, 140)
+                        cv2.line(tile, p0, p1, col, 1, cv2.LINE_AA)
+                if not vis[iy, ix]:
+                    cv2.circle(tile, p0, 2, (0, 60, 255), -1)
+
+        p95 = float(np.percentile(f_stretches, 95)) if f_stretches else 1.0
+        vis_pct = int(round(100.0 * float(np.mean(vis))))
+        header = np.full((hdr_h, tw, 3), (12, 12, 16), dtype=np.uint8)
+        cv2.putText(header, f"f{mf['frame_index']} [{mf['time_ms']}ms] vis={vis_pct}%", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
+        sub_col = (0, 80, 255) if (f_inv > 0 or p95 > 1.75) else ((0, 210, 255) if p95 > 1.35 else (120, 255, 160))
+        cv2.putText(header, f"stretch_p95={p95:.2f} inv={f_inv}", (6, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.38, sub_col, 1, cv2.LINE_AA)
+        y0 = r * row_h
+        sheet[y0:y0 + hdr_h, c * tw:(c + 1) * tw] = header
+        sheet[y0 + hdr_h:y0 + row_h, c * tw:(c + 1) * tw] = tile
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_png), sheet)
+    return {
+        "path": str(out_png),
+        "tiles": n,
+        "grid": [nrows, ncols],
+        "size_px": [ncols * tw, nrows * row_h],
     }
 
 
@@ -816,6 +1069,9 @@ def run_mesh_track(
     backend: str = "auto",
     fb_thresh: float = 1.5,
     smooth_window: int = 3,
+    arap_iters: int = 0,
+    arap_weight: float = 0.35,
+    qa_sheet: str | Path | None = None,
     cadence: int = 1,
     frame_range: tuple[int, int] | None = None,
     fps: float = 24000.0 / 1001.0,
@@ -840,11 +1096,16 @@ def run_mesh_track(
     pts_all, vis_all, backend_used = _track_grid_local(
         records, src_pts, ref_frame, backend=backend, fb_thresh=fb_thresh
     )
+    if int(arap_iters) > 0:
+        pts_all = _regularize_mesh_arap_jacobi(
+            pts_all, vis_all, src_pts, nx, ny,
+            ref_idx=ref_frame, iters=int(arap_iters), weight=float(arap_weight),
+        )
     if int(smooth_window) > 1:
         pts_all = _smooth_grid_tracks(pts_all, vis_all, window=int(smooth_window))
 
     cad = max(1, int(cadence))
-    quality = _analyze_mesh_quality(pts_all, vis_all, nx, ny)
+    quality = _analyze_mesh_quality(pts_all, vis_all, nx, ny, src_points=src_pts)
 
     n_frames = len(records)
     default_step = max(1, int(round(1000.0 / max(1e-6, fps))))
@@ -876,12 +1137,17 @@ def run_mesh_track(
         "ref_frame": int(ref_frame),
         "cadence": cad,
         "smooth_window": int(smooth_window),
+        "arap_iters": int(arap_iters),
         "src_points": src_pts,
         "quality": quality,
+        "quality_gate": evaluate_surface_quality_gate(quality),
         "frames": frames_out,
     }
     if range_out is not None:
         mesh_doc["range"] = range_out
+    if qa_sheet:
+        qa_p = _preflight_write(qa_sheet, [], force=force)
+        mesh_doc["qa_sheet"] = render_mesh_distortion_qa_sheet(mesh_doc, records, qa_p)
     if out_json:
         out_p = _preflight_write(out_json, [], force=force)
         out_p.write_text(json.dumps(mesh_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1505,6 +1771,305 @@ def _pack_balanced_chunks(comp_cmd_lists: list[list[dict[str, Any]]], max_cmds: 
     return chunks
 
 
+# ---------------------------------------------------------------------------
+# 2a. Post-Warp Cubic Bezier Refit (Philip J. Schneider, Graphics Gems 1990)
+# ---------------------------------------------------------------------------
+
+def _v2_sub(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    return (a[0] - b[0], a[1] - b[1])
+
+
+def _v2_add(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    return (a[0] + b[0], a[1] + b[1])
+
+
+def _v2_scale(a: tuple[float, float], s: float) -> tuple[float, float]:
+    return (a[0] * s, a[1] * s)
+
+
+def _v2_dot(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1]
+
+
+def _v2_len(a: tuple[float, float]) -> float:
+    return math.hypot(a[0], a[1])
+
+
+def _v2_norm(a: tuple[float, float]) -> tuple[float, float]:
+    l = math.hypot(a[0], a[1])
+    if l <= 1e-12:
+        return (0.0, 0.0)
+    return (a[0] / l, a[1] / l)
+
+
+def _eval_cubic_pt(bez: Sequence[tuple[float, float]], t: float) -> tuple[float, float]:
+    mt = 1.0 - t
+    b0 = mt * mt * mt
+    b1 = 3.0 * mt * mt * t
+    b2 = 3.0 * mt * t * t
+    b3 = t * t * t
+    return (
+        b0 * bez[0][0] + b1 * bez[1][0] + b2 * bez[2][0] + b3 * bez[3][0],
+        b0 * bez[0][1] + b1 * bez[1][1] + b2 * bez[2][1] + b3 * bez[3][1],
+    )
+
+
+def _eval_cubic_d1(bez: Sequence[tuple[float, float]], t: float) -> tuple[float, float]:
+    mt = 1.0 - t
+    d0 = _v2_sub(bez[1], bez[0])
+    d1 = _v2_sub(bez[2], bez[1])
+    d2 = _v2_sub(bez[3], bez[2])
+    c0, c1, c2 = 3.0 * mt * mt, 6.0 * mt * t, 3.0 * t * t
+    return (c0 * d0[0] + c1 * d1[0] + c2 * d2[0], c0 * d0[1] + c1 * d1[1] + c2 * d2[1])
+
+
+def _eval_cubic_d2(bez: Sequence[tuple[float, float]], t: float) -> tuple[float, float]:
+    mt = 1.0 - t
+    a = _v2_sub(_v2_sub(bez[2], bez[1]), _v2_sub(bez[1], bez[0]))
+    b = _v2_sub(_v2_sub(bez[3], bez[2]), _v2_sub(bez[2], bez[1]))
+    c0, c1 = 6.0 * mt, 6.0 * t
+    return (c0 * a[0] + c1 * b[0], c0 * a[1] + c1 * b[1])
+
+
+def _chord_length_params(pts: Sequence[tuple[float, float]]) -> list[float]:
+    u = [0.0]
+    for i in range(1, len(pts)):
+        u.append(u[-1] + _v2_len(_v2_sub(pts[i], pts[i - 1])))
+    total = u[-1]
+    if total <= 1e-12:
+        n = max(1, len(pts) - 1)
+        return [i / float(n) for i in range(len(pts))]
+    return [v / total for v in u]
+
+
+def _generate_cubic_from_tangents(
+    pts: Sequence[tuple[float, float]],
+    u: Sequence[float],
+    t_hat1: tuple[float, float],
+    t_hat2: tuple[float, float],
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]:
+    p0, p3 = pts[0], pts[-1]
+    c00 = c01 = c11 = x0 = x1 = 0.0
+    for pt, t in zip(pts, u):
+        mt = 1.0 - t
+        b0 = mt * mt * mt
+        b1 = 3.0 * mt * mt * t
+        b2 = 3.0 * mt * t * t
+        b3 = t * t * t
+        a1 = _v2_scale(t_hat1, b1)
+        a2 = _v2_scale(t_hat2, b2)
+        c00 += _v2_dot(a1, a1)
+        c01 += _v2_dot(a1, a2)
+        c11 += _v2_dot(a2, a2)
+        base_x = (b0 + b1) * p0[0] + (b2 + b3) * p3[0]
+        base_y = (b0 + b1) * p0[1] + (b2 + b3) * p3[1]
+        tmp = (pt[0] - base_x, pt[1] - base_y)
+        x0 += _v2_dot(a1, tmp)
+        x1 += _v2_dot(a2, tmp)
+    det_c0_c1 = c00 * c11 - c01 * c01
+    det_c0_x = c00 * x1 - c01 * x0
+    det_x_c1 = x0 * c11 - x1 * c01
+    alpha_l = 0.0 if abs(det_c0_c1) < 1e-12 else (det_x_c1 / det_c0_c1)
+    alpha_r = 0.0 if abs(det_c0_c1) < 1e-12 else (det_c0_x / det_c0_c1)
+    seg_len = _v2_len(_v2_sub(p3, p0))
+    eps = 1e-6 * max(1.0, seg_len)
+    if alpha_l < eps or alpha_r < eps:
+        alpha_l = alpha_r = seg_len / 3.0
+    p1 = _v2_add(p0, _v2_scale(t_hat1, alpha_l))
+    p2 = _v2_add(p3, _v2_scale(t_hat2, alpha_r))
+    return (p0, p1, p2, p3)
+
+
+def _fit_cubic_recursive(
+    pts: Sequence[tuple[float, float]],
+    t_hat1: tuple[float, float],
+    t_hat2: tuple[float, float],
+    max_err_sq: float,
+    depth: int = 0,
+) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]]:
+    n = len(pts)
+    if n == 2:
+        dist = _v2_len(_v2_sub(pts[1], pts[0])) / 3.0
+        return [(pts[0], _v2_add(pts[0], _v2_scale(t_hat1, dist)), _v2_add(pts[1], _v2_scale(t_hat2, dist)), pts[1])]
+
+    u = _chord_length_params(pts)
+    bez = _generate_cubic_from_tangents(pts, u, t_hat1, t_hat2)
+
+    def _max_err(cur_bez, cur_u) -> tuple[float, int]:
+        max_d = 0.0
+        split_i = n // 2
+        for i in range(1, n - 1):
+            q = _eval_cubic_pt(cur_bez, cur_u[i])
+            d2 = (q[0] - pts[i][0]) ** 2 + (q[1] - pts[i][1]) ** 2
+            if d2 >= max_d:
+                max_d = d2
+                split_i = i
+        return max_d, split_i
+
+    err_sq, split_idx = _max_err(bez, u)
+    if err_sq <= max_err_sq or depth >= 8:
+        return [bez]
+
+    # Up to 4 Newton-Raphson reparameterization passes when moderately close
+    if err_sq < max(4.0 * max_err_sq, max_err_sq + 4.0):
+        for _ in range(4):
+            u_new = list(u)
+            for i in range(1, n - 1):
+                q = _eval_cubic_pt(bez, u[i])
+                q1 = _eval_cubic_d1(bez, u[i])
+                q2 = _eval_cubic_d2(bez, u[i])
+                diff = _v2_sub(q, pts[i])
+                num = _v2_dot(diff, q1)
+                den = _v2_dot(q1, q1) + _v2_dot(diff, q2)
+                if abs(den) > 1e-12:
+                    u_new[i] = max(0.0, min(1.0, u[i] - num / den))
+            u = u_new
+            bez = _generate_cubic_from_tangents(pts, u, t_hat1, t_hat2)
+            err_sq, split_idx = _max_err(bez, u)
+            if err_sq <= max_err_sq:
+                return [bez]
+
+    # Split at point of worst error
+    split_idx = max(1, min(n - 2, split_idx))
+    v_left = _v2_sub(pts[split_idx - 1], pts[split_idx])
+    v_right = _v2_sub(pts[split_idx], pts[split_idx + 1])
+    t_center = _v2_norm(_v2_add(v_left, v_right))
+    if t_center == (0.0, 0.0):
+        t_center = _v2_norm(_v2_sub(pts[split_idx - 1], pts[split_idx + 1]))
+    t_center_neg = (-t_center[0], -t_center[1])
+    left_c = _fit_cubic_recursive(pts[:split_idx + 1], t_hat1, t_center, max_err_sq, depth + 1)
+    right_c = _fit_cubic_recursive(pts[split_idx:], t_center_neg, t_hat2, max_err_sq, depth + 1)
+    return left_c + right_c
+
+
+def _fit_cubic_bezier_schneider(
+    points: Sequence[Sequence[float]],
+    *,
+    max_err: float = 0.6,
+    cusp_angle_deg: float = 35.0,
+) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]]:
+    """Fit minimal cubic Bezier chain to an ordered 2D polyline (Schneider 1990), splitting at sharp cusps."""
+    pts: list[tuple[float, float]] = []
+    for p in points:
+        pt = (float(p[0]), float(p[1]))
+        if not pts or _v2_len(_v2_sub(pt, pts[-1])) > 1e-6:
+            pts.append(pt)
+    if len(pts) < 2:
+        return []
+    if len(pts) == 2:
+        p0, p1 = pts[0], pts[1]
+        return [(p0, (p0[0] + (p1[0] - p0[0]) / 3.0, p0[1] + (p1[1] - p0[1]) / 3.0),
+                 (p0[0] + 2.0 * (p1[0] - p0[0]) / 3.0, p0[1] + 2.0 * (p1[1] - p0[1]) / 3.0), p1)]
+
+    # Split polyline at sharp turning angles (corners/cusps)
+    cos_thresh = math.cos(math.radians(max(5.0, min(175.0, float(cusp_angle_deg)))))
+    split_indices = [0]
+    for i in range(1, len(pts) - 1):
+        d_prev = _v2_norm(_v2_sub(pts[i], pts[i - 1]))
+        d_next = _v2_norm(_v2_sub(pts[i + 1], pts[i]))
+        if _v2_dot(d_prev, d_next) < cos_thresh:
+            split_indices.append(i)
+    split_indices.append(len(pts) - 1)
+
+    err_sq = max(1e-6, float(max_err) ** 2)
+    curves: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for s0, s1 in zip(split_indices[:-1], split_indices[1:]):
+        seg = pts[s0:s1 + 1]
+        if len(seg) < 2:
+            continue
+        t1 = _v2_norm(_v2_sub(seg[1], seg[0]))
+        t2 = _v2_norm(_v2_sub(seg[-2], seg[-1]))
+        curves.extend(_fit_cubic_recursive(seg, t1, t2, err_sq))
+    return curves
+
+
+def _refit_warped_drawing_commands(
+    cmds: list[dict[str, Any]],
+    *,
+    max_err: float = 0.6,
+    cusp_angle_deg: float = 35.0,
+    scale_f: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Compress densely subdivided warped ASS drawing commands via Schneider cubic Bezier refit.
+
+    Preserves exact subpath boundaries (`m`, `c`) and sharp cusps (`cusp_angle_deg`),
+    and never increases command count on any subpath.
+    """
+    if len(cmds) <= 4:
+        return cmds
+
+    # Group into subpaths starting at 'm'
+    subpaths: list[list[dict[str, Any]]] = []
+    cur_sp: list[dict[str, Any]] = []
+    for c in cmds:
+        if c["cmd"] == "m" and cur_sp:
+            subpaths.append(cur_sp)
+            cur_sp = [c]
+        else:
+            cur_sp.append(c)
+    if cur_sp:
+        subpaths.append(cur_sp)
+
+    err_scaled = max(0.05, float(max_err)) * float(scale_f)
+    out: list[dict[str, Any]] = []
+    for sp in subpaths:
+        if len(sp) <= 5 or sp[0]["cmd"] != "m" or not sp[0]["pts"]:
+            out.extend(sp)
+            continue
+        has_close = (sp[-1]["cmd"] == "c")
+        body = sp[1:-1] if has_close else sp[1:]
+        if len(body) <= 4:
+            out.extend(sp)
+            continue
+        # Sample dense chain of points along the subpath
+        chain: list[tuple[float, float]] = [(float(sp[0]["pts"][0][0]), float(sp[0]["pts"][0][1]))]
+        valid_body = True
+        for seg in body:
+            if seg["cmd"] == "l" and len(seg["pts"]) == 1:
+                chain.append((float(seg["pts"][0][0]), float(seg["pts"][0][1])))
+            elif seg["cmd"] == "b" and len(seg["pts"]) == 3:
+                p0 = chain[-1]
+                p1 = (float(seg["pts"][0][0]), float(seg["pts"][0][1]))
+                p2 = (float(seg["pts"][1][0]), float(seg["pts"][1][1]))
+                p3 = (float(seg["pts"][2][0]), float(seg["pts"][2][1]))
+                bez = (p0, p1, p2, p3)
+                # Sample interior midpoints so refit faithfully tracks curved warped segments
+                for t_s in (0.333333, 0.666667, 1.0):
+                    chain.append(_eval_cubic_pt(bez, t_s))
+            else:
+                valid_body = False
+                break
+        if not valid_body or len(chain) < 4:
+            out.extend(sp)
+            continue
+        fitted = _fit_cubic_bezier_schneider(chain, max_err=err_scaled, cusp_angle_deg=cusp_angle_deg)
+        if not fitted or len(fitted) >= len(body):
+            out.extend(sp)
+            continue
+        refit_sp: list[dict[str, Any]] = [{"cmd": "m", "pts": [[fitted[0][0][0], fitted[0][0][1]]]}]
+        line_tol = max(1e-3, 0.05 * err_scaled)
+        for p0, p1, p2, p3 in fitted:
+            chord = _v2_sub(p3, p0)
+            chord_len = _v2_len(chord)
+            is_straight = chord_len <= 1e-6
+            if not is_straight:
+                ux, uy = chord[0] / chord_len, chord[1] / chord_len
+                d1 = abs((p1[0] - p0[0]) * (-uy) + (p1[1] - p0[1]) * ux)
+                d2 = abs((p2[0] - p0[0]) * (-uy) + (p2[1] - p0[1]) * ux)
+                t1 = (p1[0] - p0[0]) * ux + (p1[1] - p0[1]) * uy
+                t2 = (p2[0] - p0[0]) * ux + (p2[1] - p0[1]) * uy
+                if d1 <= line_tol and d2 <= line_tol and 0.0 <= t1 <= chord_len and 0.0 <= t2 <= chord_len:
+                    is_straight = True
+            if is_straight:
+                refit_sp.append({"cmd": "l", "pts": [[p3[0], p3[1]]]})
+            else:
+                refit_sp.append({"cmd": "b", "pts": [[p1[0], p1[1]], [p2[0], p2[1]], [p3[0], p3[1]]]})
+        if has_close:
+            refit_sp.append({"cmd": "c", "pts": []})
+        out.extend(refit_sp)
+    return out
+
+
 def _apply_carrier_matrix(mat: Sequence[Sequence[float]], x: float, y: float) -> tuple[float, float]:
     w = mat[2][0] * x + mat[2][1] * y + mat[2][2]
     if abs(w) < 1e-10:
@@ -1738,12 +2303,102 @@ def _load_depth_png_frame(
     n_len = np.maximum(1e-9, np.linalg.norm(n_grid, axis=-1, keepdims=True))
     n_grid = n_grid / n_len
     d_grid = cv2.remap(z_map.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR).astype(np.float64)
+    cx_val = 0.5 * (w - 1)
+    cy_val = 0.5 * (h - 1)
+    p3_x = (ug - cx_val) * d_grid / max(1e-6, fx_val)
+    p3_y = (vg - cy_val) * d_grid / max(1e-6, fy_val)
+    pts_3d = np.stack([p3_x, p3_y, d_grid], axis=-1)
     vis_grid = np.ones((nv, nu), dtype=np.float64)
     return {
         "pts_2d": pts_2d,
+        "pts_3d": pts_3d,
         "normals": n_grid,
         "depth_grid": d_grid,
         "visibility": vis_grid,
+    }
+
+
+def _build_depth_geodesic_uv(
+    pts_3d=None,
+    *,
+    pts_2d=None,
+    depth_grid=None,
+    depth_jump_thresh: float = 0.12,
+) -> dict[str, Any]:
+    """Compute cumulative 3D geodesic arc-length UV tables and depth-discontinuity jump mask.
+
+    Eliminates cos(theta) foreshortening squash on steep 3D curves (sleeves, faces, armor)
+    and flags grid cells straddling self-occlusion depth jumps (`|dZ| / min(Z_a, Z_b) > thresh`).
+    """
+    np = _numpy()
+    if pts_3d is not None:
+        p3 = np.asarray(pts_3d, dtype=np.float64)
+        z_arr = p3[..., 2] if depth_grid is None else np.asarray(depth_grid, dtype=np.float64)
+    elif pts_2d is not None and depth_grid is not None:
+        p2 = np.asarray(pts_2d, dtype=np.float64)
+        z_arr = np.asarray(depth_grid, dtype=np.float64)
+        p3 = np.concatenate([p2, z_arr[..., None]], axis=-1)
+    else:
+        return {"u_cum": None, "v_cum": None, "v_profile": None, "jump_quads": None, "jump_mask": None, "jump_quad_ratio": 0.0}
+
+    nv, nu = p3.shape[0], p3.shape[1]
+    u_cum = np.zeros((nv, nu), dtype=np.float64)
+    v_cum = np.zeros((nv, nu), dtype=np.float64)
+
+    thr = float(depth_jump_thresh)
+    jump_u = np.zeros((nv, max(0, nu - 1)), dtype=bool)
+    jump_v = np.zeros((max(0, nv - 1), nu), dtype=bool)
+    jump_mask = np.zeros((nv, nu), dtype=bool)
+    jump_quads = np.zeros((max(0, nv - 1), max(0, nu - 1)), dtype=bool)
+    if thr > 0.0 and z_arr is not None:
+        z_safe = np.maximum(np.abs(z_arr), 1e-6)
+        if nu >= 2:
+            rel_u = np.abs(z_arr[:, 1:] - z_arr[:, :-1]) / np.minimum(z_safe[:, 1:], z_safe[:, :-1])
+            jump_u = rel_u > thr
+            jump_mask[:, :-1] |= jump_u
+            jump_mask[:, 1:] |= jump_u
+        if nv >= 2:
+            rel_v = np.abs(z_arr[1:, :] - z_arr[:-1, :]) / np.minimum(z_safe[1:, :], z_safe[:-1, :])
+            jump_v = rel_v > thr
+            jump_mask[:-1, :] |= jump_v
+            jump_mask[1:, :] |= jump_v
+        if nv >= 2 and nu >= 2:
+            z00 = z_arr[:-1, :-1]
+            z01 = z_arr[:-1, 1:]
+            z10 = z_arr[1:, :-1]
+            z11 = z_arr[1:, 1:]
+            z_qmin = np.minimum(np.minimum(z00, z01), np.minimum(z10, z11))
+            z_qmax = np.maximum(np.maximum(z00, z01), np.maximum(z10, z11))
+            jump_quads = ((z_qmax - z_qmin) / np.maximum(np.abs(z_qmin), 1e-6)) > thr
+
+    if nu >= 2:
+        du = np.linalg.norm(p3[:, 1:, :] - p3[:, :-1, :], axis=-1)
+        # Clamp depth-cliff jumps to local median step so foreground/background cliffs never crush foreground UV
+        if bool(jump_u.any()):
+            valid_du = du[~jump_u]
+            med_du = float(np.median(valid_du)) if valid_du.size else float(np.median(du))
+            du = np.where(jump_u, med_du, du)
+        u_cum[:, 1:] = np.cumsum(du, axis=1)
+        row_tot = np.maximum(u_cum[:, -1:], 1e-9)
+        u_cum = u_cum / row_tot
+    if nv >= 2:
+        dv = np.linalg.norm(p3[1:, :, :] - p3[:-1, :, :], axis=-1)
+        if bool(jump_v.any()):
+            valid_dv = dv[~jump_v]
+            med_dv = float(np.median(valid_dv)) if valid_dv.size else float(np.median(dv))
+            dv = np.where(jump_v, med_dv, dv)
+        v_cum[1:, :] = np.cumsum(dv, axis=0)
+        col_tot = np.maximum(v_cum[-1:, :], 1e-9)
+        v_cum = v_cum / col_tot
+
+    jump_quad_ratio = float(np.mean(jump_quads)) if jump_quads.size else 0.0
+    return {
+        "u_cum": u_cum,
+        "v_cum": v_cum,
+        "v_profile": np.mean(v_cum, axis=1),
+        "jump_quads": jump_quads,
+        "jump_mask": jump_mask,
+        "jump_quad_ratio": round(jump_quad_ratio, 4),
     }
 
 
@@ -1754,20 +2409,40 @@ def _eval_depth_mesh(
     normals,
     visibility=None,
     interp: str = "catmull_rom",
+    *,
+    uv_mode: str = "linear",
+    geodesic_lut: dict[str, Any] | None = None,
+    cull_depth_jumps: bool = True,
 ) -> tuple[float, float, float, float, float, float]:
     """Interpolate `(x, y, nx, ny, nz, vis)` on a dense row-major `(Nv, Nu)` depth surface grid.
 
+    Supports `uv_mode="geodesic"` (reparameterizes uniform `(u01, v01)` by 3D arc-length
+    so steep surfaces avoid cos(theta) foreshortening squash) and exact per-quad depth-jump culling.
     Normals use `"toward_camera_pos_z"` convention (`nz > 0` faces camera) and are renormalized
     to unit length after interpolation.
     """
     np = _numpy()
     u = max(0.0, min(1.0, float(u01)))
     v = max(0.0, min(1.0, float(v01)))
-    sx, sy = _eval_dense_mesh(u, v, pts_2d, interp=interp)
-
     nv, nu = normals.shape[0], normals.shape[1]
-    uf = u * (nu - 1)
-    vf = v * (nv - 1)
+
+    # Map uniform geodesic (u, v) -> parametric grid coordinates (u_param, v_param)
+    u_param, v_param = u, v
+    if uv_mode == "geodesic" and geodesic_lut is not None and geodesic_lut.get("u_cum") is not None:
+        v_prof = geodesic_lut["v_profile"]
+        v_grid_idx = np.linspace(0.0, 1.0, nv)
+        v_param = float(np.interp(v, v_prof, v_grid_idx))
+        vf_tmp = v_param * (nv - 1)
+        r0 = min(nv - 2, max(0, int(math.floor(vf_tmp))))
+        rf = vf_tmp - r0
+        u_row = (1.0 - rf) * geodesic_lut["u_cum"][r0] + rf * geodesic_lut["u_cum"][r0 + 1]
+        u_grid_idx = np.linspace(0.0, 1.0, nu)
+        u_param = float(np.interp(u, u_row, u_grid_idx))
+
+    sx, sy = _eval_dense_mesh(u_param, v_param, pts_2d, interp=interp)
+
+    uf = u_param * (nu - 1)
+    vf = v_param * (nv - 1)
     j0 = min(nu - 2, max(0, int(math.floor(uf))))
     i0 = min(nv - 2, max(0, int(math.floor(vf))))
     fu = uf - j0
@@ -1786,6 +2461,15 @@ def _eval_depth_mesh(
         vt = (1.0 - fu) * float(visibility[i0, j0]) + fu * float(visibility[i0, j0 + 1])
         vb = (1.0 - fu) * float(visibility[i0 + 1, j0]) + fu * float(visibility[i0 + 1, j0 + 1])
         vis = (1.0 - fv) * vt + fv * vb
+    if cull_depth_jumps and geodesic_lut is not None:
+        jq = geodesic_lut.get("jump_quads")
+        if jq is not None and i0 < jq.shape[0] and j0 < jq.shape[1]:
+            if bool(jq[i0, j0]):
+                vis = 0.0
+        elif geodesic_lut.get("jump_mask") is not None:
+            jm = geodesic_lut["jump_mask"]
+            if bool(jm[i0, j0] and jm[i0, j0 + 1] and jm[i0 + 1, j0] and jm[i0 + 1, j0 + 1]):
+                vis = 0.0
     return sx, sy, float(n_vec[0]), float(n_vec[1]), float(n_vec[2]), float(vis)
 
 
@@ -1814,9 +2498,16 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     max_depth = int(spec.get("max_depth", 5))
     max_cmds = int(spec.get("max_cmds_per_frame", 600))
     auto_chunk = bool(spec.get("auto_chunk", True))
+    refit_bezier = bool(spec.get("refit_bezier", False))
+    refit_max_err = float(spec.get("refit_max_err", max(0.5, max_curve_err)))
+    refit_cusp_deg = float(spec.get("refit_cusp_deg", 35.0))
     camera_dist = float(spec.get("camera_dist", CAMERA_DIST_DEFAULT))
     cull_cos = float(spec.get("cull_nz_threshold", -0.05))  # cylinder/sphere: nz < 0 faces camera; cull when nz > cull_cos
     normal_cull_cos = float(spec.get("normal_cull_cos", 0.10))  # depth_mesh: nz > 0 faces camera; cull when nz < normal_cull_cos
+    dm_uv_mode = str(spec.get("uv_mode", "auto")).lower()
+    if dm_uv_mode not in ("auto", "geodesic", "linear"):
+        raise ValueError(f"Unsupported uv_mode {dm_uv_mode!r} (choose auto, geodesic, or linear)")
+    depth_jump_thresh = float(spec.get("depth_jump_thresh", 0.12))
     enable_shading = bool(spec.get("shading", spec.get("lambert_shading", False)))
     ambient = float(spec.get("ambient", 0.45))
     base_rgb = [float(c) for c in spec.get("base_color_rgb", [255, 255, 255])]
@@ -1848,6 +2539,28 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     loaded_depth_doc: dict[str, Any] | None = None
     depth_kfs: list[dict[str, Any]] = []
     if surface == "depth_mesh":
+        def _pack_depth_kf(df: dict[str, Any]) -> dict[str, Any]:
+            pts2 = np.asarray(df["pts_2d"], dtype=float)
+            nrm = np.asarray(df["normals"], dtype=float)
+            if pts2.ndim != 3 or pts2.shape[2] != 2 or pts2.shape[0] < 2 or pts2.shape[1] < 2:
+                raise ValueError(f"depth_mesh pts_2d must have shape (Nv>=2, Nu>=2, 2), got {pts2.shape}")
+            if nrm.shape != (pts2.shape[0], pts2.shape[1], 3):
+                raise ValueError(f"depth_mesh normals must have shape {(pts2.shape[0], pts2.shape[1], 3)}, got {nrm.shape}")
+            n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
+            vis = np.asarray(df["visibility"], dtype=float) if df.get("visibility") is not None else np.ones(pts2.shape[:2], dtype=float)
+            pts3 = np.asarray(df["pts_3d"], dtype=float) if df.get("pts_3d") is not None else None
+            d_grid = np.asarray(df["depth_grid"], dtype=float) if df.get("depth_grid") is not None else None
+            geod = _build_depth_geodesic_uv(pts3, pts_2d=pts2, depth_grid=d_grid, depth_jump_thresh=depth_jump_thresh)
+            return {
+                "time_ms": float(df.get("time_ms", 0)),
+                "pts_2d": pts2,
+                "pts_3d": pts3,
+                "depth_grid": d_grid,
+                "normals": nrm / n_len,
+                "visibility": vis,
+                "geodesic_lut": geod,
+            }
+
         if spec.get("depth_json"):
             dj_path = Path(str(spec["depth_json"])).resolve()
             loaded_depth_doc = json.loads(dj_path.read_text(encoding="utf-8"))
@@ -1867,21 +2580,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     }
                     for i, df in enumerate(raw_dkfs)
                 ]
-            for i, df in enumerate(raw_dkfs):
-                pts2 = np.asarray(df["pts_2d"], dtype=float)
-                nrm = np.asarray(df["normals"], dtype=float)
-                if pts2.ndim != 3 or pts2.shape[2] != 2 or pts2.shape[0] < 2 or pts2.shape[1] < 2:
-                    raise ValueError(f"depth_mesh pts_2d must have shape (Nv>=2, Nu>=2, 2), got {pts2.shape}")
-                if nrm.shape != (pts2.shape[0], pts2.shape[1], 3):
-                    raise ValueError(f"depth_mesh normals must have shape {(pts2.shape[0], pts2.shape[1], 3)}, got {nrm.shape}")
-                n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
-                vis = np.asarray(df["visibility"], dtype=float) if df.get("visibility") is not None else np.ones(pts2.shape[:2], dtype=float)
-                depth_kfs.append({
-                    "time_ms": float(df.get("time_ms", 0)),
-                    "pts_2d": pts2,
-                    "normals": nrm / n_len,
-                    "visibility": vis,
-                })
+            for df in raw_dkfs:
+                depth_kfs.append(_pack_depth_kf(df))
         elif spec.get("depth_frames"):
             raw_dkfs = spec["depth_frames"]
             if not spec.get("frames"):
@@ -1894,21 +2594,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     }
                     for i, df in enumerate(raw_dkfs)
                 ]
-            for i, df in enumerate(raw_dkfs):
-                pts2 = np.asarray(df["pts_2d"], dtype=float)
-                nrm = np.asarray(df["normals"], dtype=float)
-                if pts2.ndim != 3 or pts2.shape[2] != 2 or pts2.shape[0] < 2 or pts2.shape[1] < 2:
-                    raise ValueError(f"depth_mesh pts_2d must have shape (Nv>=2, Nu>=2, 2), got {pts2.shape}")
-                if nrm.shape != (pts2.shape[0], pts2.shape[1], 3):
-                    raise ValueError(f"depth_mesh normals must have shape {(pts2.shape[0], pts2.shape[1], 3)}, got {nrm.shape}")
-                n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
-                vis = np.asarray(df["visibility"], dtype=float) if df.get("visibility") is not None else np.ones(pts2.shape[:2], dtype=float)
-                depth_kfs.append({
-                    "time_ms": float(df.get("time_ms", 0)),
-                    "pts_2d": pts2,
-                    "normals": nrm / n_len,
-                    "visibility": vis,
-                })
+            for df in raw_dkfs:
+                depth_kfs.append(_pack_depth_kf(df))
         elif spec.get("depth_png"):
             dp_raw = spec["depth_png"]
             d_grid_raw = spec.get("depth_grid_size", [24, 24])
@@ -1926,7 +2613,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     dp_raw, roi=d_roi, fx=d_fx, fy=d_fy, grid_shape=d_grid_shape,
                     smooth_sigma=d_sigma, depth_scale=d_scale, invert_depth=d_invert, play_res=d_play_res,
                 )
-                depth_kfs.append({"time_ms": float(tmp_sched[0]["time_ms"]), **loaded})
+                loaded["time_ms"] = float(tmp_sched[0]["time_ms"])
+                depth_kfs.append(_pack_depth_kf(loaded))
             elif isinstance(dp_raw, list):
                 if not dp_raw:
                     raise ValueError("depth_png list must not be empty")
@@ -1946,7 +2634,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                         ep, roi=d_roi, fx=d_fx, fy=d_fy, grid_shape=d_grid_shape,
                         smooth_sigma=d_sigma, depth_scale=d_scale, invert_depth=d_invert, play_res=d_play_res,
                     )
-                    depth_kfs.append({"time_ms": float(t0), **loaded})
+                    loaded["time_ms"] = float(t0)
+                    depth_kfs.append(_pack_depth_kf(loaded))
                     synth_frames.append({"frame_index": fidx, "time_ms": t0, "end_ms": t1})
                 if not spec.get("frames"):
                     spec = dict(spec)
@@ -1956,6 +2645,11 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         else:
             raise ValueError("depth_mesh requires 'depth_json', 'depth_frames', or 'depth_png'")
         depth_kfs.sort(key=lambda k: float(k["time_ms"]))
+
+    eff_dm_uv_mode = dm_uv_mode
+    if surface == "depth_mesh" and eff_dm_uv_mode == "auto":
+        has_3d = bool(depth_kfs and depth_kfs[0].get("pts_3d") is not None)
+        eff_dm_uv_mode = "geodesic" if has_3d else "linear"
 
     frames = _resolve_frame_schedule(spec)
     carrier_map = _load_carrier_track(spec.get("carrier_track_json"))
@@ -1995,7 +2689,21 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     nrm = a["normals"] + u * (b["normals"] - a["normals"])
                     n_len = np.maximum(1e-9, np.linalg.norm(nrm, axis=-1, keepdims=True))
                     vis = a["visibility"] + u * (b["visibility"] - a["visibility"])
-                    return {"pts_2d": pts2, "normals": nrm / n_len, "visibility": vis}
+                    pts3 = None
+                    if a.get("pts_3d") is not None and b.get("pts_3d") is not None:
+                        pts3 = a["pts_3d"] + u * (b["pts_3d"] - a["pts_3d"])
+                    d_grid = None
+                    if a.get("depth_grid") is not None and b.get("depth_grid") is not None:
+                        d_grid = a["depth_grid"] + u * (b["depth_grid"] - a["depth_grid"])
+                    geod = _build_depth_geodesic_uv(pts3, pts_2d=pts2, depth_grid=d_grid, depth_jump_thresh=depth_jump_thresh)
+                    return {
+                        "pts_2d": pts2,
+                        "pts_3d": pts3,
+                        "depth_grid": d_grid,
+                        "normals": nrm / n_len,
+                        "visibility": vis,
+                        "geodesic_lut": geod,
+                    }
                 return a if u < 0.5 else b
         return depth_kfs[-1]
 
@@ -2121,6 +2829,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     chunked_frame_count = 0
     max_chunk_count = 1
     culled_count = 0
+    refit_cmd_before = 0
+    refit_cmd_after = 0
 
     if render_mode == "per-char":
         if surface in ("bicubic_fbf", "dense_mesh", "ribbon_fbf"):
@@ -2167,6 +2877,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     sx, sy, nx, ny, nz, vis = _eval_depth_mesh(
                         u01, v01, cur_depth["pts_2d"], cur_depth["normals"],
                         cur_depth["visibility"], interp=dense_interp,
+                        uv_mode=eff_dm_uv_mode, geodesic_lut=cur_depth.get("geodesic_lut"),
+                        cull_depth_jumps=(depth_jump_thresh > 0.0),
                     )
                     if cmat is not None:
                         sx, sy = _apply_carrier_matrix(cmat, sx, sy)
@@ -2321,6 +3033,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     sx, sy, _, _, _, _ = _eval_depth_mesh(
                         u01, v01, cur_depth["pts_2d"], cur_depth["normals"],
                         cur_depth["visibility"], interp=dense_interp,
+                        uv_mode=eff_dm_uv_mode, geodesic_lut=cur_depth.get("geodesic_lut"),
+                        cull_depth_jumps=(depth_jump_thresh > 0.0),
                     )
                     if cmat is not None:
                         sx, sy = _apply_carrier_matrix(cmat, sx, sy)
@@ -2345,6 +3059,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     _, _, nx, ny, nz, vis = _eval_depth_mesh(
                         u01, v01, cur_depth["pts_2d"], cur_depth["normals"],
                         cur_depth["visibility"], interp=dense_interp,
+                        uv_mode=eff_dm_uv_mode, geodesic_lut=cur_depth.get("geodesic_lut"),
+                        cull_depth_jumps=(depth_jump_thresh > 0.0),
                     )
                     if vis < 0.5 or nz < normal_cull_cos:
                         culled_count += 1
@@ -2364,6 +3080,12 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                         p_scale=p_scale, max_total_cmds=max_cmds,
                     )
                     warped_cmds = _warp_cmd_list_dm(c_sub)
+                    if refit_bezier:
+                        refit_cmd_before += len(warped_cmds)
+                        warped_cmds = _refit_warped_drawing_commands(
+                            warped_cmds, max_err=refit_max_err, cusp_angle_deg=refit_cusp_deg, scale_f=scale_f
+                        )
+                        refit_cmd_after += len(warped_cmds)
                     warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
                     cmd_count = len(warped_cmds)
                     max_cmd_seen = max(max_cmd_seen, cmd_count)
@@ -2471,7 +3193,14 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                         max_curve_err=max_curve_err, max_depth=max_depth,
                         p_scale=p_scale, max_total_cmds=max_cmds,
                     )
-                    comp_warped_lists.append(_warp_cmd_list(c_sub))
+                    w_comp = _warp_cmd_list(c_sub)
+                    if refit_bezier:
+                        refit_cmd_before += len(w_comp)
+                        w_comp = _refit_warped_drawing_commands(
+                            w_comp, max_err=refit_max_err, cusp_angle_deg=refit_cusp_deg, scale_f=scale_f
+                        )
+                        refit_cmd_after += len(w_comp)
+                    comp_warped_lists.append(w_comp)
                 chunks = _pack_balanced_chunks(comp_warped_lists, max_cmds=max_cmds)
                 if len(chunks) > 1:
                     chunked_frame_count += 1
@@ -2505,6 +3234,12 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     })
             else:
                 warped_cmds = _warp_cmd_list(cmds)
+                if refit_bezier:
+                    refit_cmd_before += len(warped_cmds)
+                    warped_cmds = _refit_warped_drawing_commands(
+                        warped_cmds, max_err=refit_max_err, cusp_angle_deg=refit_cusp_deg, scale_f=scale_f
+                    )
+                    refit_cmd_after += len(warped_cmds)
                 warped_str = ms._format_drawing_commands(warped_cmds, precision=precision)
                 cmd_count = len(warped_cmds)
                 max_cmd_seen = max(max_cmd_seen, cmd_count)
@@ -2524,7 +3259,26 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                     "ass_line": line,
                 })
 
-    return {
+    budget_exceeded = any(w.get("issue") == "cmd_budget_cap_reached" for w in warnings)
+    proj_gate_metrics: dict[str, Any] = {
+        "max_cmd_count": max_cmd_seen,
+        "max_cmds_per_frame": max_cmds,
+        "budget_exceeded": budget_exceeded,
+        "culled_count": culled_count,
+        "event_count": len(events),
+    }
+    depth_jump_ratio_max: float | None = None
+    if surface == "depth_mesh" and depth_kfs:
+        ratios = [
+            float(kf["geodesic_lut"].get("jump_quad_ratio", 0.0))
+            for kf in depth_kfs
+            if isinstance(kf.get("geodesic_lut"), dict)
+        ]
+        if ratios:
+            depth_jump_ratio_max = round(max(ratios), 4)
+            proj_gate_metrics["culled_depth_jump_ratio"] = depth_jump_ratio_max
+
+    out_proj: dict[str, Any] = {
         "schema": "ass-studio.surface-project.v1",
         "surface": surface,
         "render_mode": render_mode,
@@ -2537,18 +3291,217 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         "culled_count": culled_count,
         "max_cmd_count": max_cmd_seen,
         "max_cmds_per_frame": max_cmds,
+        "budget_exceeded": budget_exceeded,
         "warnings": warnings,
+        "quality_gate": evaluate_surface_quality_gate(proj_gate_metrics),
         "events": events,
         "lines": [e["ass_line"] for e in events],
     }
+    if surface == "depth_mesh":
+        out_proj["uv_mode"] = eff_dm_uv_mode
+        out_proj["depth_jump_thresh"] = depth_jump_thresh
+        if depth_jump_ratio_max is not None:
+            out_proj["culled_depth_jump_ratio"] = depth_jump_ratio_max
+    if refit_bezier:
+        comp_ratio = round(refit_cmd_after / max(1, refit_cmd_before), 4) if refit_cmd_before else 1.0
+        out_proj["refit_stats"] = {
+            "enabled": True,
+            "max_err_px": refit_max_err,
+            "cusp_angle_deg": refit_cusp_deg,
+            "cmds_before": refit_cmd_before,
+            "cmds_after": refit_cmd_after,
+            "compression_ratio": comp_ratio,
+            "reduction_ratio": round(1.0 - comp_ratio, 4) if refit_cmd_before else 0.0,
+        }
+    return out_proj
 
 
 # ---------------------------------------------------------------------------
 # 3. FBF Fold Shading Generator (Multi-Frame OKLab Strip / Shadow Layer)
 # ---------------------------------------------------------------------------
 
+def _generate_cel_shadow_frame(
+    frame_png: str | Path,
+    *,
+    roi: Sequence[float] | None,
+    start_ms: int,
+    end_ms: int,
+    actor: str,
+    style: str = "Default",
+    layer: int = 1,
+    cel_levels: int = 2,
+    base_color_rgb: Sequence[float] | None = None,
+    shadow_alpha: float = 110.0,
+    blur: float = 0.4,
+    min_area_px: int = 24,
+    approx_eps: float = 2.0,
+    warped_drawing: str | None = None,
+    prefix_tags: str = "",
+) -> dict[str, Any]:
+    """Extract discrete 2- or 3-level anime cel-shadow bands inside ROI (hard-edge OKLab tones).
+
+    Unlike smooth Lambertian gradients or 1D strips, anime shading uses flat hard-edged
+    shadow regions. This clusters ROI luminance into `cel_levels` (2 or 3) deterministic
+    bins via 1D k-means, extracts clean polygon contours for each darker shadow band,
+    optionally clips/intersects them against `warped_drawing` via `shape_ops`, and emits
+    crisp cel-shaded ASS `\p1` overlays.
+    """
+    cv2 = _cv2()
+    np = _numpy()
+    img = cv2.imread(str(frame_png))
+    if img is None:
+        raise ValueError(f"Failed to read frame for cel-shadow: {frame_png}")
+    ih, iw = img.shape[:2]
+    if roi is not None:
+        rx_f, ry_f, rw_f, rh_f = _parse_roi(roi)
+        rx = max(0, min(iw - 2, int(round(rx_f))))
+        ry = max(0, min(ih - 2, int(round(ry_f))))
+        rw = max(2, min(iw - rx, int(round(rw_f))))
+        rh = max(2, min(ih - ry, int(round(rh_f))))
+    else:
+        rx, ry, rw, rh = 0, 0, iw, ih
+
+    sub_bgr = img[ry:ry + rh, rx:rx + rw]
+    # Perceptual luminance Y (Rec.709) in [0, 1]
+    y_lum = (
+        0.0722 * sub_bgr[:, :, 0].astype(np.float32)
+        + 0.7152 * sub_bgr[:, :, 1].astype(np.float32)
+        + 0.2126 * sub_bgr[:, :, 2].astype(np.float32)
+    ) / 255.0
+    # Slight bilateral/median smooth to suppress JPEG/compression speckles while keeping crisp cel edges
+    y_clean = cv2.medianBlur((y_lum * 255.0).astype(np.uint8), 3).astype(np.float32) / 255.0
+    k = max(2, min(3, int(cel_levels)))
+
+    flat = y_clean.reshape(-1)
+    # Deterministic quantile initialization for 1D k-means
+    qs = np.linspace(0.15, 0.85, k)
+    centers = np.quantile(flat, qs).astype(np.float64)
+    for _ in range(12):
+        dists = np.abs(flat[:, None] - centers[None, :])
+        labels_1d = np.argmin(dists, axis=1)
+        new_c = centers.copy()
+        for ci in range(k):
+            pts_c = flat[labels_1d == ci]
+            if pts_c.size > 0:
+                new_c[ci] = float(np.mean(pts_c))
+        if np.max(np.abs(new_c - centers)) < 1e-4:
+            centers = new_c
+            break
+        centers = new_c
+
+    order = np.argsort(centers)  # 0 = darkest shadow, k-1 = lit highlight
+    sorted_centers = centers[order]
+    # Skip if ROI is completely flat (contrast < 0.04)
+    if float(sorted_centers[-1] - sorted_centers[0]) < 0.04:
+        return {"lines": [], "levels": [round(float(v), 4) for v in sorted_centers], "band_count": 0}
+
+    label_map = np.argmin(np.abs(y_clean[:, :, None] - sorted_centers[None, None, :]), axis=-1)
+    lit_l = max(0.05, float(sorted_centers[-1]))
+    lines_out: list[str] = []
+
+    shape_ops_mod = None
+    if warped_drawing:
+        try:
+            import shape_ops as _so  # type: ignore
+            shape_ops_mod = _so
+        except ImportError:
+            shape_ops_mod = None
+
+    # Emit shadow bands from lightest (k-2) on layer+0 to darkest core (0) on layer+(k-2)
+    # so core shadow stacks cleanly ON TOP of outer mid-shadow with zero anti-aliasing seam cracks.
+    for stack_idx, band_idx in enumerate(range(k - 2, -1, -1)):
+        band_mask = (label_map <= band_idx).astype(np.uint8) * 255
+        band_mask = cv2.morphologyEx(band_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        band_mask = cv2.morphologyEx(band_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        cnts, _ = cv2.findContours(band_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        parts: list[str] = []
+        for cnt in cnts:
+            if cv2.contourArea(cnt) < float(min_area_px):
+                continue
+            approx = cv2.approxPolyDP(cnt, float(approx_eps), True)
+            if len(approx) < 3:
+                continue
+            pts = approx.reshape(-1, 2)
+            p0 = pts[0]
+            seg = [f"m {int(p0[0] + rx)} {int(p0[1] + ry)} l"]
+            for p in pts[1:]:
+                seg.append(f"{int(p[0] + rx)} {int(p[1] + ry)}")
+            parts.append(" ".join(seg))
+        if not parts:
+            continue
+        shadow_draw = " ".join(parts)
+
+        # Intersect shadow band cleanly with warped glyph drawing if available
+        final_draw = shadow_draw
+        clip_tag = ""
+        if warped_drawing:
+            if shape_ops_mod is not None and hasattr(shape_ops_mod, "boolean_op"):
+                try:
+                    inter = shape_ops_mod.boolean_op(
+                        warped_drawing, shadow_draw, op="intersection", fallback_raster=True
+                    )
+                    if inter and inter.get("empty"):
+                        continue
+                    if inter and inter.get("drawing"):
+                        final_draw = str(inter["drawing"])
+                except Exception:
+                    clip_tag = f"\\clip({shadow_draw})"
+                    final_draw = warped_drawing
+            else:
+                clip_tag = f"\\clip({shadow_draw})"
+                final_draw = warped_drawing
+
+        gain = max(0.35, min(0.95, float(sorted_centers[band_idx]) / lit_l))
+        if base_color_rgb is not None:
+            col_tag = f"\\1c{_format_ass_bgr(_shade_oklab_rgb(base_color_rgb, gain))}"
+            alpha_tag = ""
+        else:
+            # ASS alpha: 0=opaque, 255=transparent. Core shadow (band 0) is darker/more opaque;
+            # outer mid-shadow (band > 0) is lighter/more transparent.
+            base_a = max(25.0, min(240.0, float(shadow_alpha)))
+            alpha_val = base_a if band_idx == 0 else min(245.0, base_a + 0.35 * (255.0 - base_a))
+            col_tag = "\\1c&H141010&"
+            alpha_tag = f"\\alpha{_format_ass_alpha(alpha_val)}"
+        blur_tag = f"\\blur{_fmt_num(blur, 2)}" if float(blur) > 0.0 else ""
+        tags = f"\\an7\\pos(0,0)\\bord0\\shad0{col_tag}{alpha_tag}{blur_tag}{clip_tag}{prefix_tags}\\p1"
+        line = (
+            f"Dialogue: {layer + stack_idx},{_format_ass_time(start_ms)},{_format_ass_time(end_ms)},"
+            f"{style},{actor},0,0,0,,{{{tags}}}{final_draw}{{\\p0}}"
+        )
+        lines_out.append(line)
+
+    return {
+        "lines": lines_out,
+        "levels": [round(float(v), 4) for v in sorted_centers],
+        "band_count": len(lines_out),
+    }
+
+
+def _resolve_cel_shadow_params(spec: dict[str, Any]) -> dict[str, Any]:
+    """Normalize canonical `cel_*` schema keys and legacy aliases for `shade-fbf --mode cel-shadow`."""
+    cel_levels = max(2, min(3, int(spec.get("cel_levels", 2))))
+    if spec.get("cel_shadow_opacity") is not None:
+        opacity = max(0.0, min(1.0, float(spec["cel_shadow_opacity"])))
+        shadow_alpha = (1.0 - opacity) * 255.0
+    elif spec.get("shadow_alpha") is not None:
+        shadow_alpha = max(0.0, min(255.0, float(spec["shadow_alpha"])))
+    else:
+        # Default matches COMMAND_SCHEMAS["shade-fbf"]: cel_shadow_opacity=0.38 -> ASS alpha ~158
+        shadow_alpha = (1.0 - 0.38) * 255.0
+    blur = float(spec.get("cel_blur", spec.get("blur", 0.6)))
+    min_area_px = int(spec.get("cel_min_area", spec.get("min_area_px", 24)))
+    approx_eps = float(spec.get("cel_contour_epsilon", spec.get("approx_eps", 1.5)))
+    return {
+        "cel_levels": cel_levels,
+        "shadow_alpha": round(shadow_alpha, 3),
+        "blur": blur,
+        "min_area_px": min_area_px,
+        "approx_eps": approx_eps,
+    }
+
+
 def generate_fold_shading_fbf(spec: dict[str, Any]) -> dict[str, Any]:
-    """Generate multi-frame FBF fold luminance strip or shadow-layer ASS lines."""
+    """Generate multi-frame FBF fold luminance strip, shadow-layer, or quantized cel-shadow ASS lines."""
     ms = _motion_studio()
     frames = _resolve_frame_schedule(spec)
     if not any("file" in fr for fr in frames):
@@ -2564,8 +3517,10 @@ def generate_fold_shading_fbf(spec: dict[str, Any]) -> dict[str, Any]:
             mesh_by_frame[int(mf.get("frame_index", len(mesh_by_frame)))] = mf
 
     mode = str(spec.get("mode", "strip")).lower()
+    if mode not in ("strip", "shadow-layer", "cel-shadow"):
+        raise ValueError(f"Unsupported shade-fbf mode {mode!r} (choose strip, shadow-layer, or cel-shadow)")
     slug = _sanitize_slug(spec.get("slug") or spec.get("id") or "fold")
-    actor_shade = _resolve_actor(spec.get("actor"), slug, role="shadow" if mode == "shadow-layer" else "shade")
+    actor_shade = _resolve_actor(spec.get("actor"), slug, role="shadow" if mode in ("shadow-layer", "cel-shadow") else "shade")
 
     all_lines: list[str] = []
     frame_reports: list[dict[str, Any]] = []
@@ -2588,6 +3543,37 @@ def generate_fold_shading_fbf(spec: dict[str, Any]) -> dict[str, Any]:
                 if len(kept) >= 4:
                     pts = kept
             roi_cur = _points_bbox_roi(pts)
+
+        if mode == "cel-shadow":
+            cel_cfg = _resolve_cel_shadow_params(spec)
+            cel_rep = _generate_cel_shadow_frame(
+                fp,
+                roi=roi_cur,
+                start_ms=int(fr["time_ms"]),
+                end_ms=int(fr["end_ms"]),
+                actor=actor_shade,
+                style=str(spec.get("style", "Default")),
+                layer=int(spec.get("layer", 1)),
+                cel_levels=cel_cfg["cel_levels"],
+                base_color_rgb=spec.get("base_color_rgb"),
+                shadow_alpha=cel_cfg["shadow_alpha"],
+                blur=cel_cfg["blur"],
+                min_area_px=cel_cfg["min_area_px"],
+                approx_eps=cel_cfg["approx_eps"],
+                warped_drawing=warped_by_time.get(int(fr["time_ms"])),
+                prefix_tags=str(spec.get("prefix_tags", "")),
+            )
+            all_lines.extend(cel_rep["lines"])
+            frame_reports.append({
+                "frame_index": fidx,
+                "time_ms": fr["time_ms"],
+                "end_ms": fr["end_ms"],
+                "line_count": len(cel_rep["lines"]),
+                "cel_levels": cel_rep["levels"],
+                "band_count": cel_rep["band_count"],
+                "inpaint_method": "cel_kmeans",
+            })
+            continue
 
         sub_spec = dict(spec)
         sub_spec["frame_png"] = fp
@@ -2958,6 +3944,11 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
 
     alignment_info: dict[str, Any] | None = None
     delaunay_stats: dict[str, Any] | None = None
+    refit_bezier = bool(spec.get("refit_bezier", False))
+    refit_max_err = float(spec.get("refit_max_err", 0.6))
+    refit_cusp_deg = float(spec.get("refit_cusp_deg", 35.0))
+    refit_cmds_before = 0
+    refit_cmds_after = 0
     if mode == "tps":
         if spec.get("drawing"):
             base_drawing = str(spec["drawing"])
@@ -2992,6 +3983,32 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         tps_spec["p_scale"] = p_scale
         tps_spec["precision"] = precision
         warp_res = ms.generate_tps_warp_sequence(tps_spec)
+        if refit_bezier and warp_res.get("events"):
+            scale_f_tps = float(1 << (max(1, p_scale) - 1))
+            new_lines_tps: list[str] = []
+            max_cmd_tps = 0
+            for ev in warp_res["events"]:
+                line_s = str(ev.get("ass_line", ""))
+                m_draw = re.search(r"(\{\\[^}]*\\p\d+[^}]*\})([^{]+)(\{\\p0\})", line_s)
+                if m_draw:
+                    parsed_cmds = ms._parse_drawing_commands(m_draw.group(2).strip())
+                    refit_cmds_before += len(parsed_cmds)
+                    fitted = _refit_warped_drawing_commands(
+                        parsed_cmds,
+                        max_err=refit_max_err,
+                        cusp_angle_deg=refit_cusp_deg,
+                        scale_f=scale_f_tps,
+                    )
+                    refit_cmds_after += len(fitted)
+                    new_draw = ms._format_drawing_commands(fitted, precision=precision)
+                    line_s = line_s[:m_draw.start(2)] + new_draw + line_s[m_draw.end(2):]
+                    ev["ass_line"] = line_s
+                    ev["cmd_count"] = len(fitted)
+                    max_cmd_tps = max(max_cmd_tps, len(fitted))
+                new_lines_tps.append(line_s)
+            warp_res["lines"] = new_lines_tps
+            if max_cmd_tps > 0:
+                warp_res["max_cmd_count"] = max_cmd_tps
     elif mode in ("mls_rigid", "mls_similarity"):
         np = _numpy()
         if spec.get("drawing"):
@@ -3067,6 +4084,15 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 }
                 for c in cmds
             ]
+            if refit_bezier:
+                refit_cmds_before += len(warped_cmds)
+                warped_cmds = _refit_warped_drawing_commands(
+                    warped_cmds,
+                    max_err=refit_max_err,
+                    cusp_angle_deg=refit_cusp_deg,
+                    scale_f=scale_f,
+                )
+                refit_cmds_after += len(warped_cmds)
             cmd_count = len(warped_cmds)
             max_cmd_seen = max(max_cmd_seen, cmd_count)
             if cmd_count >= max_cmds:
@@ -3191,6 +4217,15 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 warped_cmds.append({"cmd": c["cmd"], "pts": new_pts})
             total_queries += frame_q
             total_occluded += frame_occ
+            if refit_bezier:
+                refit_cmds_before += len(warped_cmds)
+                warped_cmds = _refit_warped_drawing_commands(
+                    warped_cmds,
+                    max_err=refit_max_err,
+                    cusp_angle_deg=refit_cusp_deg,
+                    scale_f=scale_f,
+                )
+                refit_cmds_after += len(warped_cmds)
             cmd_count = len(warped_cmds)
             max_cmd_seen = max(max_cmd_seen, cmd_count)
             if cmd_count >= max_cmds:
@@ -3280,6 +4315,15 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         shading_rep = generate_fold_shading_fbf(fs_spec)
         lines.extend(shading_rep.get("lines", []))
 
+    gate_metrics: dict[str, Any] = {}
+    if isinstance(mesh_doc.get("quality"), dict):
+        gate_metrics.update(mesh_doc["quality"])
+    if delaunay_stats is not None:
+        gate_metrics["occluded_vertex_ratio"] = delaunay_stats["occluded_vertex_ratio"]
+    if warp_res.get("max_cmd_count") is not None:
+        gate_metrics["max_cmd_count"] = warp_res.get("max_cmd_count")
+    gate_metrics["budget_exceeded"] = bool(warp_res.get("budget_exceeded", False))
+
     out_doc = {
         "schema": "ass-studio.surface-adhere.v1",
         "mode": mode,
@@ -3293,10 +4337,22 @@ def adhere_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         "event_count": len(lines),
         "max_cmd_count": warp_res.get("max_cmd_count"),
         "budget_exceeded": warp_res.get("budget_exceeded", False),
+        "quality_gate": evaluate_surface_quality_gate(gate_metrics),
         "warnings": warp_res.get("warnings", []),
         "events": warp_res.get("events", []),
         "lines": lines,
     }
+    if refit_bezier:
+        comp_ratio = round(refit_cmds_after / max(1, refit_cmds_before), 4) if refit_cmds_before else 1.0
+        out_doc["refit_stats"] = {
+            "enabled": True,
+            "max_err_px": refit_max_err,
+            "cusp_angle_deg": refit_cusp_deg,
+            "cmds_before": refit_cmds_before,
+            "cmds_after": refit_cmds_after,
+            "compression_ratio": comp_ratio,
+            "reduction_ratio": round(1.0 - comp_ratio, 4) if refit_cmds_before else 0.0,
+        }
     if delaunay_stats is not None:
         out_doc["delaunay_stats"] = delaunay_stats
     return out_doc
@@ -3429,6 +4485,154 @@ def _extract_ink_band_mask(
             clean[labels == lbl] = 1
     fill_ratio = float(clean.sum()) / max(1.0, float(rw * rh))
     return clean, {"fill_ratio": round(fill_ratio, 4), "component_count": max(0, int(num_lbl - 1))}
+
+
+def _extract_source_text_mask(
+    img_bgr,
+    roi_xywh: tuple[int, int, int, int],
+    *,
+    min_comp_area: int = 18,
+):
+    """Extract curved source-text band mask on ANY background color/pattern via multi-scale top-hat/black-hat."""
+    cv2 = _cv2()
+    np = _numpy()
+    rx, ry, rw, rh = roi_xywh
+    sub = img_bgr[ry:ry + rh, rx:rx + rw]
+    lab = cv2.cvtColor(sub, cv2.COLOR_BGR2LAB)
+    l_ch = lab[:, :, 0]
+    a_ch = lab[:, :, 1]
+    b_ch = lab[:, :, 2]
+
+    # Multi-scale black-hat (dark text on bright/colored cloth) + top-hat (bright text on dark/colored cloth)
+    bh_resp = np.zeros_like(l_ch, dtype=np.uint8)
+    th_resp = np.zeros_like(l_ch, dtype=np.uint8)
+    chroma_resp = np.zeros_like(l_ch, dtype=np.uint8)
+    for ksz in (11, 21):
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksz, ksz))
+        bh_resp = np.maximum(bh_resp, cv2.morphologyEx(l_ch, cv2.MORPH_BLACKHAT, kern))
+        th_resp = np.maximum(th_resp, cv2.morphologyEx(l_ch, cv2.MORPH_TOPHAT, kern))
+        ca = np.maximum(
+            cv2.morphologyEx(a_ch, cv2.MORPH_TOPHAT, kern),
+            cv2.morphologyEx(a_ch, cv2.MORPH_BLACKHAT, kern),
+        )
+        cb = np.maximum(
+            cv2.morphologyEx(b_ch, cv2.MORPH_TOPHAT, kern),
+            cv2.morphologyEx(b_ch, cv2.MORPH_BLACKHAT, kern),
+        )
+        chroma_resp = np.maximum(chroma_resp, np.maximum(ca, cb))
+
+    bh_score = float(np.percentile(bh_resp, 98.5))
+    th_score = float(np.percentile(th_resp, 98.5))
+    if bh_score >= th_score:
+        resp = np.maximum(bh_resp, (chroma_resp * 0.7).astype(np.uint8))
+        polarity = "dark_on_light"
+    else:
+        resp = np.maximum(th_resp, (chroma_resp * 0.7).astype(np.uint8))
+        polarity = "light_on_dark"
+
+    if int(resp.max()) < 16:
+        return np.zeros((rh, rw), dtype=np.uint8), {
+            "fill_ratio": 0.0,
+            "component_count": 0,
+            "stroke_polarity": polarity,
+        }
+
+    otsu_t, _ = cv2.threshold(resp, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    eff_t = max(18.0, float(otsu_t))
+    raw = (resp >= eff_t).astype(np.uint8)
+
+    roi_area = float(max(1, rw * rh))
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw, connectivity=8)
+    strokes = np.zeros((rh, rw), dtype=np.uint8)
+    kept = 0
+    for lbl in range(1, num_lbl):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < int(min_comp_area) or area > int(0.45 * roi_area):
+            continue
+        strokes[labels == lbl] = 1
+        kept += 1
+
+    if kept == 0:
+        return strokes, {"fill_ratio": 0.0, "component_count": 0, "stroke_polarity": polarity}
+
+    # Bridge inter-character gaps into a single coherent curved text ribbon
+    k_close = max(9, min(31, int(round(min(rw, rh) * 0.08)) | 1))
+    band = cv2.morphologyEx(
+        strokes,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close)),
+    )
+    cnts, _ = cv2.findContours(band, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros((rh, rw), dtype=np.uint8)
+    if cnts:
+        largest = max(cnts, key=cv2.contourArea)
+        cv2.drawContours(filled, [largest], -1, 1, thickness=cv2.FILLED)
+    fill_ratio = float(filled.sum()) / roi_area
+    return filled, {
+        "fill_ratio": round(fill_ratio, 4),
+        "component_count": kept,
+        "stroke_polarity": polarity,
+    }
+
+
+def _load_external_mask_roi(
+    mask_path: str | Path,
+    img_shape: tuple[int, int],
+    roi_xywh: tuple[int, int, int, int],
+):
+    """Load an external binary/alpha mask PNG (SAM2 / MatAnyone / user roto) cropped to ROI."""
+    cv2 = _cv2()
+    np = _numpy()
+    h, w = img_shape
+    rx, ry, rw, rh = roi_xywh
+    raw = cv2.imread(str(mask_path), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise ValueError(f"Failed to read external mask: {mask_path}")
+    if raw.ndim == 3:
+        gray = raw[:, :, 3] if raw.shape[2] == 4 else cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = raw
+    if gray.shape[:2] != (h, w):
+        gray = cv2.resize(gray, (w, h), interpolation=cv2.INTER_NEAREST)
+    sub = (gray[ry:ry + rh, rx:rx + rw] >= 128).astype(np.uint8)
+    fill_ratio = float(sub.sum()) / max(1.0, float(rw * rh))
+    return sub, {
+        "fill_ratio": round(fill_ratio, 4),
+        "mask_file": str(mask_path),
+    }
+
+
+def _index_external_masks(mask_dir: str | Path, records: list[dict[str, Any]]) -> dict[int, Path]:
+    """Resolve external masks from a directory of PNGs or a `roto_manifest.json` keyed by frame_index."""
+    p = Path(mask_dir).resolve()
+    by_idx: dict[int, Path] = {}
+    if p.is_file() and p.suffix.lower() == ".json":
+        data = json.loads(p.read_text(encoding="utf-8"))
+        entries = data.get("masks") or data.get("frames") or []
+        for idx, ent in enumerate(entries):
+            mp_str = ent.get("mask_png") or ent.get("file") or ent.get("path")
+            if not mp_str:
+                continue
+            mp = Path(mp_str)
+            if not mp.is_absolute():
+                mp = (p.parent / mp).resolve()
+            f_idx = int(ent.get("frame_index", ent.get("frame_index_0based", idx)))
+            by_idx[f_idx] = mp
+        return by_idx
+    if not p.is_dir():
+        raise ValueError(f"External mask_dir does not exist: {p}")
+    manifest = p / "roto_manifest.json"
+    if manifest.is_file():
+        return _index_external_masks(manifest, records)
+    files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"})
+    for f in files:
+        m = re.search(r"(\d+)(?=\.[^.]+$)", f.name)
+        if m:
+            by_idx[int(m.group(1))] = f.resolve()
+    if len(files) == len(records) and not any(int(r["frame_index"]) in by_idx for r in records):
+        for r, f in zip(records, files):
+            by_idx[int(r["frame_index"])] = f.resolve()
+    return by_idx
 
 
 def _zhang_suen_thin(binary_mask):
@@ -4136,6 +5340,7 @@ def _render_auto_ribbon_qa_sheet(
     *,
     tile_w: int = 320,
     max_cols: int = 6,
+    distortion_heatmap: bool = False,
 ) -> dict[str, Any]:
     """Render an all-unique-frames QA contact sheet PNG showing extracted ribbon curves & metrics."""
     cv2 = _cv2()
@@ -4179,11 +5384,33 @@ def _render_auto_ribbon_qa_sheet(
             top_pts = np.round(np.asarray(uf["top"], dtype=float) * np.array([sx, sy])).astype(np.int32)
             bot_pts = np.round(np.asarray(uf["bottom"], dtype=float) * np.array([sx, sy])).astype(np.int32)
             ctr_pts = np.round(np.asarray(uf["centerline"], dtype=float) * np.array([sx, sy])).astype(np.int32)
-            cv2.polylines(tile, [top_pts], False, (0, 230, 80), 2, cv2.LINE_AA)
-            cv2.polylines(tile, [bot_pts], False, (255, 200, 0), 2, cv2.LINE_AA)
-            cv2.polylines(tile, [ctr_pts], False, (0, 240, 255), 1, cv2.LINE_AA)
-            for k in range(0, len(ctr_pts), max(1, len(ctr_pts) // 6)):
-                cv2.circle(tile, tuple(int(v) for v in ctr_pts[k]), 2, (0, 240, 255), -1)
+            if distortion_heatmap and len(ctr_pts) >= 2 and uf.get("height"):
+                h_vals = np.asarray(uf["height"], dtype=float)
+                h_med = max(1e-6, float(np.median(h_vals)))
+                for k in range(len(ctr_pts) - 1):
+                    dev = abs(0.5 * (h_vals[k] + h_vals[k + 1]) / h_med - 1.0)
+                    t_err = max(0.0, min(1.0, dev / 0.25))
+                    # Green -> Yellow -> Red BGR
+                    if t_err <= 0.5:
+                        g_c = 230
+                        r_c = int(round(460.0 * t_err))
+                    else:
+                        r_c = 240
+                        g_c = int(round(230.0 * (1.0 - (t_err - 0.5) * 2.0)))
+                    seg_col = (30, g_c, r_c)
+                    cv2.line(tile, tuple(int(v) for v in top_pts[k]), tuple(int(v) for v in top_pts[k + 1]), seg_col, 2, cv2.LINE_AA)
+                    cv2.line(tile, tuple(int(v) for v in bot_pts[k]), tuple(int(v) for v in bot_pts[k + 1]), seg_col, 2, cv2.LINE_AA)
+                    cv2.line(tile, tuple(int(v) for v in ctr_pts[k]), tuple(int(v) for v in ctr_pts[k + 1]), seg_col, 1, cv2.LINE_AA)
+                # Canonical UV tick marks at u = 0, 0.25, 0.5, 0.75, 1.0
+                for u_tick in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    ki = min(len(ctr_pts) - 1, max(0, int(round(u_tick * (len(ctr_pts) - 1)))))
+                    cv2.line(tile, tuple(int(v) for v in top_pts[ki]), tuple(int(v) for v in bot_pts[ki]), (255, 255, 255), 1, cv2.LINE_AA)
+            else:
+                cv2.polylines(tile, [top_pts], False, (0, 230, 80), 2, cv2.LINE_AA)
+                cv2.polylines(tile, [bot_pts], False, (255, 200, 0), 2, cv2.LINE_AA)
+                cv2.polylines(tile, [ctr_pts], False, (0, 240, 255), 1, cv2.LINE_AA)
+                for k in range(0, len(ctr_pts), max(1, len(ctr_pts) // 6)):
+                    cv2.circle(tile, tuple(int(v) for v in ctr_pts[k]), 2, (0, 240, 255), -1)
 
         header = np.full((hdr_h, tw, 3), (12, 12, 16), dtype=np.uint8)
         label = f"f{uf['frame_index']} [{uf['time_ms']}ms +{uf['hold_frames']}f]"
@@ -4210,6 +5437,7 @@ def _render_auto_ribbon_qa_sheet(
         "tiles": n,
         "grid": [nrows, ncols],
         "header_height_px": hdr_h,
+        "distortion_heatmap": bool(distortion_heatmap),
         "size_px": [ncols * tw, nrows * row_h],
     }
 
@@ -4221,6 +5449,7 @@ def run_auto_ribbon(
     frame_range: tuple[int, int] | None = None,
     roi: str | Sequence[float] | None = None,
     mask_mode: str = "auto",
+    mask_dir: str | Path | None = None,
     extract_mode: str = "medial",
     trim_ends: float = 0.06,
     bridge_open_px: int = 5,
@@ -4245,6 +5474,7 @@ def run_auto_ribbon(
     slug: str = "ribbon",
     paint_over_ass: str | Path | None = None,
     qa_sheet: str | Path | None = None,
+    distortion_heatmap: bool = False,
     out_json: str | Path | None = None,
     template_ass: str | Path | None = None,
     fold_title: str | None = None,
@@ -4255,8 +5485,12 @@ def run_auto_ribbon(
     """Run deterministic auto-ribbon extraction: cadence dedup + dense ribbon + metrics + optional paint-over/QA."""
     cv2 = _cv2()
     np = _numpy()
-    if mask_mode not in ("auto", "bright-cloth", "ink-band"):
-        raise ValueError(f"Unsupported mask_mode {mask_mode!r} (choose auto, bright-cloth, ink-band)")
+    if mask_mode not in ("auto", "bright-cloth", "ink-band", "source-text", "external"):
+        raise ValueError(
+            f"Unsupported mask_mode {mask_mode!r} (choose auto, bright-cloth, ink-band, source-text, external)"
+        )
+    if mask_mode == "external" and not mask_dir:
+        raise ValueError("mask_mode='external' requires --mask-dir (directory of PNGs or roto_manifest.json)")
     if extract_mode not in ("medial", "columns"):
         raise ValueError(f"Unsupported extract_mode {extract_mode!r} (choose medial, columns)")
     if timing_mode not in ("midpoint", "raw"):
@@ -4363,6 +5597,8 @@ def run_auto_ribbon(
     total_paint_polys = 0
     prev_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None
 
+    ext_mask_map: dict[int, Path] = _index_external_masks(mask_dir, all_records) if mask_dir else {}
+
     for u_idx, pos in enumerate(unique_pos):
         rec = records[pos]
         raw_pts_ms = int(rec["time_ms"])
@@ -4385,8 +5621,23 @@ def run_auto_ribbon(
         mask_roi = None
         diag: dict[str, Any] = {}
         cloth_mask_for_paint = None
+        f_idx_cur = int(rec["frame_index"])
 
-        if mask_mode in ("auto", "bright-cloth"):
+        if (mask_mode == "external" or (mask_mode == "auto" and ext_mask_map)) and f_idx_cur in ext_mask_map:
+            em, e_diag = _load_external_mask_roi(ext_mask_map[f_idx_cur], (img_h, img_w), roi_xywh)
+            if mask_mode == "external" or int(em.sum()) >= 40:
+                mask_roi = em
+                diag = e_diag
+                mode_used = "external"
+                cloth_mask_for_paint = em
+
+        if mask_roi is None and mask_mode == "source-text":
+            stm, st_diag = _extract_source_text_mask(img, roi_xywh)
+            mask_roi = stm
+            diag = st_diag
+            mode_used = "source-text"
+
+        if mask_roi is None and mask_mode in ("auto", "bright-cloth"):
             cm, c_diag = _extract_bright_cloth_mask(
                 img, roi_xywh, lum_min=cloth_lum_min, sat_max=cloth_sat_max
             )
@@ -4409,47 +5660,42 @@ def run_auto_ribbon(
             diag = i_diag
             mode_used = "ink-band"
 
-        q_lo, q_hi = (2.0, 98.0) if mode_used == "bright-cloth" else (1.0, 99.0)
+        q_lo, q_hi = (2.0, 98.0) if mode_used in ("bright-cloth", "external") else (1.0, 99.0)
         med_jitter_raw: float | None = None
         new_endpoints = prev_endpoints
-        if extract_mode == "medial":
-            m_res = _extract_ribbon_medial(
-                mask_roi, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
-                trim_ends=trim_f, prev_endpoints=prev_endpoints, bridge_open_px=bridge_open_px,
-            )
-            if m_res is not None:
-                sampled = (m_res[0], m_res[1], m_res[2])
-                new_endpoints = m_res[3]
-                med_jitter_raw = m_res[4]
-            else:
-                sampled = None
-        else:
-            sampled = _sample_dense_ribbon_from_mask(
-                mask_roi, roi_xywh, cols=n_cols, q_low=q_lo, q_high=q_hi, spatial_smooth=spatial_smooth
-            )
 
-        # Fallback from bright-cloth -> ink-band in auto mode if sampling failed
-        if sampled is None and mask_mode == "auto" and mode_used == "bright-cloth":
-            im, i_diag = _extract_ink_band_mask(
-                img, roi_xywh, lum_max=ink_lum_max, sat_max=ink_sat_max
-            )
+        def _try_sample_mask(cand_mask, ql: float, qh: float):
             if extract_mode == "medial":
                 m_res = _extract_ribbon_medial(
-                    im, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
+                    cand_mask, roi_xywh, cols=n_cols, spatial_smooth=spatial_smooth,
                     trim_ends=trim_f, prev_endpoints=prev_endpoints, bridge_open_px=bridge_open_px,
                 )
                 if m_res is not None:
-                    sampled = (m_res[0], m_res[1], m_res[2])
-                    new_endpoints = m_res[3]
-                    med_jitter_raw = m_res[4]
-            else:
-                sampled = _sample_dense_ribbon_from_mask(
-                    im, roi_xywh, cols=n_cols, q_low=1.0, q_high=99.0, spatial_smooth=spatial_smooth
-                )
-            if sampled is not None:
-                mask_roi = im
-                diag = i_diag
-                mode_used = "ink-band"
+                    return (m_res[0], m_res[1], m_res[2]), m_res[3], m_res[4]
+                return None, prev_endpoints, None
+            s_res = _sample_dense_ribbon_from_mask(
+                cand_mask, roi_xywh, cols=n_cols, q_low=ql, q_high=qh, spatial_smooth=spatial_smooth
+            )
+            return s_res, prev_endpoints, None
+
+        sampled, new_endpoints, med_jitter_raw = _try_sample_mask(mask_roi, q_lo, q_hi)
+
+        # Fallback cascade in auto mode: bright-cloth -> ink-band -> source-text
+        if sampled is None and mask_mode == "auto" and mode_used in ("bright-cloth", "external"):
+            im, i_diag = _extract_ink_band_mask(
+                img, roi_xywh, lum_max=ink_lum_max, sat_max=ink_sat_max
+            )
+            s_try, ep_try, mj_try = _try_sample_mask(im, 1.0, 99.0)
+            if s_try is not None:
+                sampled, new_endpoints, med_jitter_raw = s_try, ep_try, mj_try
+                mask_roi, diag, mode_used = im, i_diag, "ink-band"
+
+        if sampled is None and mask_mode == "auto" and mode_used != "source-text":
+            stm, st_diag = _extract_source_text_mask(img, roi_xywh)
+            s_try, ep_try, mj_try = _try_sample_mask(stm, 1.0, 99.0)
+            if s_try is not None:
+                sampled, new_endpoints, med_jitter_raw = s_try, ep_try, mj_try
+                mask_roi, diag, mode_used = stm, st_diag, "source-text"
 
         if sampled is None:
             empty_indices.append(int(rec["frame_index"]))
@@ -4521,7 +5767,7 @@ def run_auto_ribbon(
         paint_poly_count = 0
         if paint_over:
             p_lines, paint_poly_count, paint_polys_scr = _make_crease_preserving_paint_over(
-                img, roi_xywh, cloth_mask_for_paint if mode_used == "bright-cloth" else None,
+                img, roi_xywh, cloth_mask_for_paint if mode_used in ("bright-cloth", "external") else None,
                 t0=t0, t1=t1, actor=patch_actor, style=paint_style, layer=paint_layer,
                 ink_lum_max=max(ink_lum_max, 145.0), ink_sat_max=ink_sat_max,
                 dilate_px=paint_dilate, blur=paint_blur,
@@ -4628,7 +5874,7 @@ def run_auto_ribbon(
 
             # Step 2: clean fallback to `columns` ONLY if strictly better than best so far
             if chosen is None:
-                q_lo_i, q_hi_i = (2.0, 98.0) if uf["mask_mode_used"] == "bright-cloth" else (1.0, 99.0)
+                q_lo_i, q_hi_i = (2.0, 98.0) if uf["mask_mode_used"] in ("bright-cloth", "external") else (1.0, 99.0)
                 col_fb = _sample_dense_ribbon_from_mask(
                     m_roi_i, roi_xywh, cols=n_cols, q_low=q_lo_i, q_high=q_hi_i, spatial_smooth=spatial_smooth
                 )
@@ -4709,7 +5955,11 @@ def run_auto_ribbon(
     qa_info = None
     if qa_sheet:
         qa_p = _preflight_write(qa_sheet, [frames_json, template_ass], force=force)
-        qa_info = _render_auto_ribbon_qa_sheet(unique_frames, qa_p)
+        qa_info = _render_auto_ribbon_qa_sheet(
+            unique_frames,
+            qa_p,
+            distortion_heatmap=distortion_heatmap,
+        )
 
     paint_ass_info = None
     if paint_over and paint_over_ass:
@@ -4746,6 +5996,7 @@ def run_auto_ribbon(
         "image_size": [img_w, img_h],
         "roi": [rx, ry, rw, rh],
         "mask_mode": mask_mode,
+        "mask_dir": str(Path(mask_dir).resolve()) if mask_dir else None,
         "extract_mode": extract_mode,
         "trim_ends": round(trim_f, 4),
         "bridge_open_px": int(bridge_open_px),
@@ -4758,6 +6009,7 @@ def run_auto_ribbon(
         "spatial_smooth": float(spatial_smooth),
         "temporal_smooth": ts_win,
         "metrics": metrics,
+        "quality_gate": evaluate_surface_quality_gate(metrics),
         "outlier_fallback_frames": outlier_fallback_frames,
         "frames": clean_frames,
     }
@@ -4781,29 +6033,526 @@ def run_auto_ribbon(
 
 
 # ---------------------------------------------------------------------------
-# 6. CLI Entry Point & Self-Describing Schemas
+# 6. Deterministic Surface Quality Gate & Stage-0 Surface Diagnosis (P2)
+# ---------------------------------------------------------------------------
+
+def evaluate_surface_quality_gate(metrics: dict[str, Any] | None) -> dict[str, Any]:
+    """Deterministic PASS/WARN/FAIL quality gate with actionable agent hints.
+
+    Pure Python (0 optional deps) so it works identically across CPU/Colab/minimal envs.
+    """
+    m = dict(metrics or {})
+    status = "PASS"
+    issues: list[dict[str, Any]] = []
+    hints: list[str] = []
+    checked: list[str] = []
+
+    def _raise(level: str, code: str, value: Any, threshold: Any, hint: str) -> None:
+        nonlocal status
+        if level == "FAIL" or (level == "WARN" and status == "PASS"):
+            status = level
+        issues.append({
+            "severity": level,
+            "code": code,
+            "value": value,
+            "threshold": threshold,
+        })
+        if hint not in hints:
+            hints.append(hint)
+
+    if "jacobian_inversions_total" in m and m["jacobian_inversions_total"] is not None:
+        checked.append("jacobian_inversions_total")
+        inv = int(m["jacobian_inversions_total"])
+        if inv > 0:
+            _raise(
+                "FAIL",
+                "mesh_jacobian_inversion",
+                inv,
+                0,
+                "Enable `--arap-iters 8 --arap-weight 0.4` on mesh-track, raise `--smooth-window`, or offload to Colab AllTracker/CoTracker3.",
+            )
+
+    if "min_visible_ratio" in m and m["min_visible_ratio"] is not None:
+        checked.append("min_visible_ratio")
+        vis = float(m["min_visible_ratio"])
+        if vis < 0.50:
+            _raise(
+                "FAIL",
+                "low_mesh_visibility",
+                round(vis, 4),
+                0.50,
+                "Severe occlusion/loss: switch to Colab `--tracker-backend alltracker` (or `cotracker3`) and adhere with `mode: 'delaunay'`.",
+            )
+        elif vis < 0.65:
+            _raise(
+                "WARN",
+                "moderate_mesh_visibility",
+                round(vis, 4),
+                0.65,
+                "Use `adhere` with `mode: 'delaunay'` to skip occluded triangles, or refine tracks with Colab CoTracker3/AllTracker.",
+            )
+
+    if "uv_stretch_p95" in m and m["uv_stretch_p95"] is not None:
+        checked.append("uv_stretch_p95")
+        st = float(m["uv_stretch_p95"])
+        if st > 1.65:
+            _raise(
+                "FAIL",
+                "excessive_uv_stretch",
+                round(st, 4),
+                1.65,
+                "Severe UV distortion: enable `--arap-iters 8` on mesh-track, use `adhere` `mode: 'mls_rigid'`, or enable `uv_mode: 'geodesic'` on depth_mesh.",
+            )
+        elif st > 1.35:
+            _raise(
+                "WARN",
+                "elevated_uv_stretch",
+                round(st, 4),
+                1.35,
+                "Inspect `--qa-sheet` distortion heatmap and consider `--arap-iters 6` or `mls_rigid`.",
+            )
+
+    if "temporal_jitter_rms_px" in m and m["temporal_jitter_rms_px"] is not None:
+        checked.append("temporal_jitter_rms_px")
+        jit = float(m["temporal_jitter_rms_px"])
+        if jit > 3.5:
+            _raise(
+                "FAIL",
+                "high_temporal_jitter",
+                round(jit, 4),
+                3.5,
+                "Increase `--smooth-window 5`, enable `--arap-iters 6`, or lock `--cadence` to footage animation cadence (2s/3s).",
+            )
+        elif jit > 1.8:
+            _raise(
+                "WARN",
+                "moderate_temporal_jitter",
+                round(jit, 4),
+                1.8,
+                "Consider `--smooth-window 3` or cadence-aligned sampling.",
+            )
+
+    if "max_height_ratio_reg" in m and m["max_height_ratio_reg"] is not None:
+        checked.append("max_height_ratio_reg")
+        hr = float(m["max_height_ratio_reg"])
+        if hr > 1.35:
+            _raise(
+                "FAIL",
+                "ribbon_height_ballooning",
+                round(hr, 4),
+                1.35,
+                "Tighten `--max-height-ratio 1.18` or supply a clean SAM2/MatAnyone `--mask-dir`.",
+            )
+        elif hr > 1.25:
+            _raise(
+                "WARN",
+                "ribbon_height_variance",
+                round(hr, 4),
+                1.25,
+                "Inspect `--qa-sheet --distortion-heatmap` and consider `--height-mode regularized --max-height-ratio 1.18`.",
+            )
+
+    if "empty_frame_count" in m and m["empty_frame_count"] is not None:
+        checked.append("empty_frame_count")
+        emp = int(m["empty_frame_count"])
+        uniq = max(1, int(m.get("unique_frame_count", 1)))
+        if emp > 0:
+            lvl = "FAIL" if (emp / float(uniq)) >= 0.20 else "WARN"
+            _raise(
+                lvl,
+                "empty_ribbon_frames",
+                emp,
+                0,
+                "Try `--mask-mode source-text` for colored/patterned surfaces, or pass Colab SAM2/MatAnyone masks via `--mask-dir`.",
+            )
+
+    if "occluded_vertex_ratio" in m and m["occluded_vertex_ratio"] is not None:
+        checked.append("occluded_vertex_ratio")
+        occ = float(m["occluded_vertex_ratio"])
+        if occ > 0.35:
+            _raise(
+                "WARN",
+                "high_occluded_vertex_ratio",
+                round(occ, 4),
+                0.35,
+                "Pair with `scripts/object_clip.py` (`--mode iclip`) for foreground occluders.",
+            )
+
+    if "culled_depth_jump_ratio" in m and m["culled_depth_jump_ratio"] is not None:
+        checked.append("culled_depth_jump_ratio")
+        dj = float(m["culled_depth_jump_ratio"])
+        if dj > 0.25:
+            _raise(
+                "WARN",
+                "high_depth_jump_culling",
+                round(dj, 4),
+                0.25,
+                "Tighten surface ROI around foreground object or provide `--mask-dir` to `surface_depth_worker.py`.",
+            )
+
+    if m.get("budget_exceeded") or (m.get("max_cmd_count") is not None and int(m["max_cmd_count"]) > 600):
+        checked.append("max_cmd_count")
+        _raise(
+            "WARN",
+            "libass_cmd_budget_exceeded",
+            int(m.get("max_cmd_count") or 0),
+            600,
+            "Enable `\"refit_bezier\": true`, `\"auto_chunk\": true`, or raise `max_curve_err` (0.8-1.2px) to keep libass fast.",
+        )
+
+    return {
+        "schema": "ass-studio.surface-quality-gate.v1",
+        "status": status,
+        "issues": issues,
+        "hints": hints,
+        "metrics_checked": checked,
+    }
+
+
+def _recommend_surface_strategy(
+    metrics: dict[str, Any],
+    *,
+    surface_hint: str | None = None,
+    roi: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Deterministic Stage-0 surface routing table from surface hint + image/motion signals."""
+    hint = (surface_hint or "auto").strip().lower()
+    flat_cel = float(metrics.get("flat_cel_ratio", 0.0) or 0.0)
+    tex = float(metrics.get("texture_density", 0.0) or 0.0)
+    med_motion = float(metrics.get("median_motion_px", 0.0) or 0.0)
+    max_motion = float(metrics.get("max_motion_px", 0.0) or 0.0)
+    nonrigid = float(metrics.get("nonrigid_residual_px", 0.0) or 0.0)
+    bright_cloth = float(metrics.get("bright_cloth_ratio", 0.0) or 0.0)
+    cadence_med = float(metrics.get("detected_cadence_median", 1.0) or 1.0)
+    cadence_rec = max(1, min(4, int(round(cadence_med))))
+    roi_str = (
+        f"{int(round(roi[0]))},{int(round(roi[1]))},{int(round(roi[2]))},{int(round(roi[3]))}"
+        if roi and len(roi) == 4
+        else "X,Y,W,H"
+    )
+    low_tex_cel = (flat_cel >= 0.65) or (tex > 0.0 and tex < 0.04)
+    rationale: list[str] = []
+
+    if hint in ("flat", "planar", "wall", "board", "screen"):
+        tier = "planar_3d"
+        backend = "local_cpu"
+        pipeline = ["motion_track.py --model homography", "motion_studio.py quad-to-ass3d"]
+        shading = "none"
+        cmd = f"python3 scripts/motion_track.py --frames-dir <frames> --roi {roi_str} --model homography --output track.json --compact"
+        rationale.append("Planar 4-corner perspective surface; native ASS \\frx/\\fry/\\fax is lightest and sharpest.")
+    elif hint in ("cylinder", "bottle", "can", "cup", "mug", "sleeve", "pipe", "arm"):
+        tier = "cylindrical_3d"
+        backend = "local_cpu"
+        pipeline = ["surface_warp.py project (surface=cylinder, refit_bezier=true)"]
+        shading = "cel-shadow" if low_tex_cel else "lambert_oklab"
+        cmd = "python3 scripts/surface_warp.py project spec_cylinder.json --output-ass candidate.ass --compact"
+        rationale.append("Parametric cylinder projection preserves d=312.5 perspective and limb culling.")
+    elif hint in ("sphere", "ball", "helmet", "balloon", "cheek", "dome"):
+        tier = "spherical_3d"
+        backend = "local_cpu"
+        pipeline = ["surface_warp.py project (surface=sphere, refit_bezier=true)"]
+        shading = "cel-shadow" if low_tex_cel else "lambert_oklab"
+        cmd = "python3 scripts/surface_warp.py project spec_sphere.json --output-ass candidate.ass --compact"
+        rationale.append("Parametric 2-axis sphere/ellipsoid projection with limb alpha fade.")
+    elif hint in ("ribbon", "banner", "towel", "scarf", "flag", "sash") or (
+        hint == "auto" and bright_cloth >= 0.08 and bright_cloth <= 0.72 and nonrigid >= 2.0
+    ):
+        tier = "ribbon_fbf"
+        use_source_text = bright_cloth < 0.04 and hint != "auto"
+        mask_flag = "--mask-mode source-text" if use_source_text else "--mask-mode auto"
+        backend = "matanyone_colab" if (low_tex_cel and max_motion >= 30.0) else "local_cpu"
+        pipeline = [
+            f"surface_warp.py auto-ribbon ({mask_flag}, --extract-mode medial, --distortion-heatmap)",
+            "surface_warp.py project (surface=ribbon_fbf, refit_bezier=true)",
+        ]
+        shading = "cel-shadow" if low_tex_cel else "strip"
+        cmd = (
+            f"python3 scripts/surface_warp.py auto-ribbon --frames-dir <frames> --roi {roi_str} "
+            f"{mask_flag} --extract-mode medial --cols 24 --qa-sheet qa.png --distortion-heatmap --output auto_ribbon.json --compact"
+        )
+        rationale.append("Ribbon/banner geometry detected; arc-length medial spine + height regularization avoids letter ballooning.")
+        if use_source_text:
+            rationale.append("Low bright-cloth ratio -> use `--mask-mode source-text` (or MatAnyone/SAM2 `--mask-dir`).")
+    elif hint in ("3d", "armor", "face", "terrain", "depth", "complex3d", "sculpture"):
+        tier = "depth_mesh"
+        backend = "moge2_colab"
+        pipeline = [
+            "colab_workers/surface_depth_worker.py --backend moge2 --temporal-stabilize global_roi",
+            "surface_warp.py project (surface=depth_mesh, uv_mode=geodesic, refit_bezier=true)",
+        ]
+        shading = "cel-shadow" if low_tex_cel else "lambert_oklab"
+        cmd = (
+            f"python3 scripts/colab_workers/surface_depth_worker.py --backend moge2 --frames-dir <frames> "
+            f"--roi {roi_str} --grid 12x8 --temporal-stabilize global_roi --out-json surface_depth.json --compact"
+        )
+        rationale.append("Complex 3D geometry benefits from MoGe-2 (auto-FOV + metric 3D points) + geodesic 3D UV + depth-jump culling.")
+    elif hint in ("cloth", "shirt", "fabric", "curtain", "skin", "nonrigid") or nonrigid >= 3.0 or max_motion >= 22.0:
+        severe = hint in ("cloth", "shirt", "fabric", "curtain") or nonrigid >= 4.0 or max_motion >= 28.0
+        tier = "severe_nonrigid" if severe else "mild_nonrigid"
+        if low_tex_cel and (max_motion >= 18.0 or nonrigid >= 3.0):
+            backend = "alltracker_colab"
+            rationale.append("Flat cel-shaded region with large/non-rigid motion -> local PyrLK will drift; prefer Colab AllTracker/CoTracker3.")
+        elif max_motion >= 32.0:
+            backend = "cotracker3_colab"
+            rationale.append("Large inter-frame motion -> prefer Colab CoTracker3/AllTracker for long-range occlusion stability.")
+        else:
+            backend = "local_cpu"
+            rationale.append("Moderate motion/texture -> local CPU `mesh-track --arap-iters 6` is fast and self-contained.")
+        adhere_mode = "delaunay" if severe else "mls_rigid"
+        pipeline = [
+            (
+                "colab_workers/mesh_track_roto_worker.py --task mesh-track --tracker-backend alltracker"
+                if backend == "alltracker_colab"
+                else (
+                    "colab_workers/mesh_track_roto_worker.py --task mesh-track --tracker-backend cotracker3"
+                    if backend == "cotracker3_colab"
+                    else f"surface_warp.py mesh-track --backend auto --arap-iters 6 --cadence {cadence_rec} --qa-sheet mesh_qa.png"
+                )
+            ),
+            f"surface_warp.py adhere (mode={adhere_mode}, refit_bezier=true)",
+        ]
+        shading = "cel-shadow" if low_tex_cel else "strip"
+        if backend == "local_cpu":
+            cmd = (
+                f"python3 scripts/surface_warp.py mesh-track --frames-dir <frames> --roi {roi_str} "
+                f"--grid 6x6 --backend auto --arap-iters 6 --cadence {cadence_rec} --qa-sheet mesh_qa.png --output mesh_track.json --compact"
+            )
+        else:
+            tb = "alltracker" if backend == "alltracker_colab" else "cotracker3"
+            cmd = (
+                f"python3 scripts/colab_workers/mesh_track_roto_worker.py --task mesh-track --tracker-backend {tb} "
+                f"--frames-dir <frames> --roi {roi_str} --grid 6x6 --out-dir mesh_out/ --compact"
+            )
+    else:
+        tier = "mild_nonrigid" if med_motion >= 2.0 else "planar_3d"
+        backend = "local_cpu"
+        shading = "cel-shadow" if low_tex_cel else "none"
+        if tier == "planar_3d":
+            pipeline = ["motion_track.py --model homography", "motion_studio.py quad-to-ass3d"]
+            cmd = f"python3 scripts/motion_track.py --frames-dir <frames> --roi {roi_str} --model homography --output track.json --compact"
+            rationale.append("Low non-rigid residual -> start with planar homography; escalate to mesh-track if curvature appears.")
+        else:
+            pipeline = [
+                f"surface_warp.py mesh-track --backend auto --arap-iters 6 --cadence {cadence_rec}",
+                "surface_warp.py adhere (mode=mls_rigid, refit_bezier=true)",
+            ]
+            cmd = (
+                f"python3 scripts/surface_warp.py mesh-track --frames-dir <frames> --roi {roi_str} "
+                f"--grid 6x6 --backend auto --arap-iters 6 --cadence {cadence_rec} --output mesh_track.json --compact"
+            )
+            rationale.append("Mild non-rigid motion -> `mesh-track` with ARAP regularization + `mls_rigid` + Bézier refit.")
+
+    if shading == "cel-shadow":
+        rationale.append("Flat anime cel shading detected -> prefer `shade-fbf --mode cel-shadow` over smooth gradient strips.")
+
+    return {
+        "tier": tier,
+        "recommended_backend": backend,
+        "recommended_cadence": cadence_rec,
+        "shading_recommendation": shading,
+        "recommended_pipeline": pipeline,
+        "command_template": cmd,
+        "rationale": rationale,
+    }
+
+
+def run_diagnose_surface(
+    *,
+    frames_dir: str | Path | None = None,
+    frames_json: str | Path | None = None,
+    roi: str | Sequence[float] | None = None,
+    frame_range: tuple[int, int] | None = None,
+    surface_hint: str | None = None,
+    fps: float = 24000.0 / 1001.0,
+    max_samples: int = 9,
+    out_json: str | Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Stage-0 surface diagnostic: inspect texture, cel flatness, cadence, and motion to route pipeline."""
+    roi_parsed = list(_parse_roi(roi)) if roi is not None else None
+    records: list[dict[str, Any]] = []
+    source_manifest = frames_json if frames_json is not None else frames_dir
+    if source_manifest is not None:
+        records = _load_frame_records(source_manifest, fps=fps)
+        if frame_range is not None:
+            r0, r1 = int(frame_range[0]), int(frame_range[1])
+            records = [r for r in records if r0 <= int(r["frame_index"]) <= r1]
+            if not records:
+                raise ValueError(f"No frames matched inclusive range [{r0}..{r1}]")
+
+    metrics: dict[str, Any] = {
+        "frame_count": len(records),
+    }
+    pixel_status = "UNKNOWN"
+    missing_deps: list[str] = []
+
+    if records:
+        has_cv2 = importlib.util.find_spec("cv2") is not None
+        has_np = importlib.util.find_spec("numpy") is not None
+        if not has_cv2:
+            missing_deps.append("cv2")
+        if not has_np:
+            missing_deps.append("numpy")
+        if has_cv2 and has_np:
+            cv2 = _cv2()
+            np = _numpy()
+            first = cv2.imread(records[0]["file"])
+            if first is None:
+                raise ValueError(f"Failed to read frame image: {records[0]['file']}")
+            img_h, img_w = first.shape[:2]
+            if roi_parsed is not None:
+                rx = max(0, min(img_w - 2, int(round(roi_parsed[0]))))
+                ry = max(0, min(img_h - 2, int(round(roi_parsed[1]))))
+                rw = max(2, min(img_w - rx, int(round(roi_parsed[2]))))
+                rh = max(2, min(img_h - ry, int(round(roi_parsed[3]))))
+            else:
+                rx, ry, rw, rh = 0, 0, img_w, img_h
+            roi_xywh = (rx, ry, rw, rh)
+            roi_parsed = [float(rx), float(ry), float(rw), float(rh)]
+
+            # Cadence probe over up to 48 frames
+            cad_step = max(1, len(records) // 48)
+            cad_recs = records[::cad_step]
+            grays_cad = []
+            for rec in cad_recs:
+                g = cv2.imread(rec["file"], cv2.IMREAD_GRAYSCALE)
+                if g is not None:
+                    grays_cad.append(g[ry:ry + rh, rx:rx + rw])
+            if len(grays_cad) >= 2:
+                uniq_pos, _ = _detect_cadence_unique_indices(grays_cad, diff_thresh=2.5)
+                holds = [
+                    (uniq_pos[k + 1] - uniq_pos[k]) if (k + 1 < len(uniq_pos)) else (len(grays_cad) - uniq_pos[k])
+                    for k in range(len(uniq_pos))
+                ]
+                metrics["detected_cadence_median"] = round(float(np.median(holds)) * cad_step, 2) if holds else 1.0
+                metrics["unique_sample_ratio"] = round(len(uniq_pos) / float(len(grays_cad)), 4)
+
+            # Evenly sample up to `max_samples` frames for texture, cel flatness, cloth ratio & flow
+            n_samp = max(1, min(int(max_samples), len(records)))
+            samp_idx = sorted(set(int(round(i * (len(records) - 1) / max(1, n_samp - 1))) for i in range(n_samp)))
+            tex_vals: list[float] = []
+            flat_vals: list[float] = []
+            cloth_vals: list[float] = []
+            samp_grays: list[Any] = []
+            for si in samp_idx:
+                bgr = cv2.imread(records[si]["file"])
+                if bgr is None:
+                    continue
+                sub = bgr[ry:ry + rh, rx:rx + rw]
+                gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+                samp_grays.append(gray)
+                gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+                gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+                gmag = np.hypot(gx, gy)
+                flat_vals.append(float(np.mean(gmag < 12.0)))
+                edges = cv2.Canny(gray, 50, 150)
+                tex_vals.append(float(np.mean(edges > 0)))
+                _, c_diag = _extract_bright_cloth_mask(bgr, roi_xywh)
+                cloth_vals.append(float(c_diag.get("fill_ratio", 0.0)))
+
+            motion_meds: list[float] = []
+            motion_maxs: list[float] = []
+            nonrigid_res: list[float] = []
+            for k in range(len(samp_grays) - 1):
+                g0, g1 = samp_grays[k], samp_grays[k + 1]
+                flow = cv2.calcOpticalFlowFarneback(g0, g1, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+                mag = np.hypot(flow[..., 0], flow[..., 1])
+                motion_meds.append(float(np.median(mag)))
+                motion_maxs.append(float(np.percentile(mag, 95.0)))
+                # Non-rigid residual: deviation from best-fit linear (affine) flow field inside ROI
+                ys_g, xs_g = np.mgrid[0:rh:max(1, rh // 12), 0:rw:max(1, rw // 12)]
+                fx_s = flow[ys_g, xs_g, 0].ravel()
+                fy_s = flow[ys_g, xs_g, 1].ravel()
+                A_lin = np.column_stack([xs_g.ravel().astype(float), ys_g.ravel().astype(float), np.ones(fx_s.size)])
+                if A_lin.shape[0] >= 4:
+                    cx_f, *_ = np.linalg.lstsq(A_lin, fx_s, rcond=None)
+                    cy_f, *_ = np.linalg.lstsq(A_lin, fy_s, rcond=None)
+                    res_m = np.hypot(fx_s - A_lin @ cx_f, fy_s - A_lin @ cy_f)
+                    nonrigid_res.append(float(np.percentile(res_m, 90.0)))
+
+            metrics.update({
+                "image_size": [img_w, img_h],
+                "roi": [rx, ry, rw, rh],
+                "sampled_frames": len(samp_grays),
+                "texture_density": round(float(np.mean(tex_vals)), 4) if tex_vals else 0.0,
+                "flat_cel_ratio": round(float(np.mean(flat_vals)), 4) if flat_vals else 0.0,
+                "bright_cloth_ratio": round(float(np.mean(cloth_vals)), 4) if cloth_vals else 0.0,
+                "median_motion_px": round(float(np.median(motion_meds)), 3) if motion_meds else 0.0,
+                "max_motion_px": round(float(max(motion_maxs)), 3) if motion_maxs else 0.0,
+                "nonrigid_residual_px": round(float(np.median(nonrigid_res)), 3) if nonrigid_res else 0.0,
+            })
+            pixel_status = "PASS"
+
+    routing = _recommend_surface_strategy(metrics, surface_hint=surface_hint, roi=roi_parsed)
+    doc: dict[str, Any] = {
+        "schema": "ass-studio.surface-diagnose.v1",
+        "pixel_analysis_status": pixel_status,
+        "surface_hint": surface_hint or "auto",
+        "roi": roi_parsed,
+        "metrics": metrics,
+        "routing": routing,
+    }
+    if missing_deps:
+        doc["missing_deps"] = missing_deps
+    if out_json:
+        out_p = _preflight_write(out_json, [frames_json], force=force)
+        out_p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        doc["output"] = str(out_p)
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# 7. CLI Entry Point & Self-Describing Schemas
 # ---------------------------------------------------------------------------
 
 COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
+    "diagnose": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "surface_warp.py diagnose",
+        "output_schema": "ass-studio.surface-diagnose.v1",
+        "required_args": [],
+        "optional_flags": [
+            "--frames-dir", "--frames-json", "--roi", "--range", "--surface-hint",
+            "--fps", "--max-samples", "--output", "--force", "--compact",
+        ],
+        "minimal_example": {
+            "frames_dir": "frames/",
+            "roi": "100,80,320,180",
+            "surface_hint": "cloth",
+            "output": "surface_diagnose.json",
+        },
+        "notes": {
+            "surface_hint": "Optional hint: auto | planar | cylinder | sphere | ribbon | cloth | skin | 3d | armor | face.",
+            "routing": "Emits recommended tier, backend (local_cpu / alltracker_colab / cotracker3_colab / moge2_colab / matanyone_colab), cadence, shading mode, and ready-to-run command template.",
+        },
+    },
     "mesh-track": {
         "schema": "ass-studio.cli-schema.v1",
         "command": "surface_warp.py mesh-track",
         "output_schema": "ass-studio.mesh-track.v1",
         "required_args": ["--frames-dir", "--roi"],
-        "optional_flags": ["--grid", "--ref-frame", "--backend", "--fb-thresh", "--smooth-window", "--cadence", "--range", "--fps", "--output", "--force", "--compact"],
+        "optional_flags": [
+            "--grid", "--ref-frame", "--backend", "--fb-thresh", "--smooth-window",
+            "--arap-iters", "--arap-weight", "--qa-sheet", "--cadence", "--range",
+            "--fps", "--output", "--force", "--compact",
+        ],
         "minimal_example": {
             "frames_dir": "frames/",
             "roi": "100,80,240,120",
             "grid": "6x6",
             "backend": "auto",
             "smooth_window": 3,
+            "arap_iters": 6,
+            "arap_weight": 0.35,
             "cadence": 2,
             "range": [0, 30],
+            "qa_sheet": "mesh_qa.png",
             "output": "mesh_track.json",
         },
         "notes": {
             "range": "Inclusive START END frame_index range for multi-shot clips; ref_frame is 0-based within the filtered range.",
             "cadence": "Tracks all consecutive frames internally for flow stability, then emits every Nth frame with end_ms stretched to next emitted frame or clip end.",
+            "arap_iters": "Jacobi isometric/ARAP mesh regularization iterations (0=off, 4-10 recommended for non-rigid cloth to reduce UV stretch & inversions).",
         },
     },
     "auto-ribbon": {
@@ -4812,12 +6561,12 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.auto-ribbon.v1",
         "required_args": ["--frames-dir"],
         "optional_flags": [
-            "--frames-json", "--range", "--roi", "--mask-mode", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--diff-thresh",
+            "--frames-json", "--range", "--roi", "--mask-mode", "--mask-dir", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--diff-thresh",
             "--height-mode", "--height-smooth", "--max-height-ratio", "--spatial-smooth",
             "--temporal-smooth", "--max-temporal-disp", "--cloth-lum-min", "--cloth-sat-max",
             "--ink-lum-max", "--ink-sat-max", "--paint-over", "--paint-over-ass",
             "--paint-dilate", "--paint-blur", "--paint-layer", "--paint-style",
-            "--slug", "--template-ass", "--fold-title", "--expanded", "--qa-sheet",
+            "--slug", "--template-ass", "--fold-title", "--expanded", "--qa-sheet", "--distortion-heatmap",
             "--fps", "--output", "--force", "--compact",
         ],
         "minimal_example": {
@@ -4835,9 +6584,11 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "paint_over": True,
             "paint_over_ass": "patch.ass",
             "qa_sheet": "auto_ribbon_qa.png",
+            "distortion_heatmap": True,
             "output": "auto_ribbon.json",
         },
         "notes": {
+            "mask_mode": "auto | bright-cloth | ink-band | source-text (multi-scale stroke morphology for colored/patterned surfaces) | external (uses --mask-dir from SAM2/MatAnyone).",
             "extract_mode": "Default 'medial' extracts the intrinsic curved skeleton spine (Zhang-Suen + weighted geodesic path + corner-Y pruning + perpendicular ray-cast) for U-shaped/tilted ribbons; 'columns' keeps legacy vertical x-slicing for axis-aligned horizontal banners.",
             "bridge_open_px": "Default 5 (adaptive for thick ribbons; 0 disables). Applies morphological opening + core-CC retention before skeletonization to sever thin sparkle bridges to bright sky blobs, plus temporal continuity outlier guard.",
             "timing_mode": "Default 'midpoint' snaps interior frame transitions to round(0.5*(prev_pts+cur_pts)/10)*10 ms so 23.976fps transitions never land 10ms late on libass (pass 'raw' for exact integer PTS).",
@@ -4856,10 +6607,15 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf | depth_mesh",
             "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector; depth_mesh supports both)",
             "depth_json": "depth_mesh: path to ass-studio.surface-depth.v1 JSON (normal_convention: toward_camera_pos_z)",
-            "depth_frames": "depth_mesh: inline list of {frame_index, time_ms, end_ms, pts_2d, normals, visibility?}",
+            "depth_frames": "depth_mesh: inline list of {frame_index, time_ms, end_ms, pts_2d, normals, pts_3d?, visibility?}",
             "depth_png": "depth_mesh: local CPU mode — path (or list) to 8/16-bit depth PNG (+ roi, fx, fy, depth_scale, invert_depth)",
+            "uv_mode": "depth_mesh: auto (default: geodesic if pts_3d present else linear) | geodesic (3D arc-length parameterization) | linear",
+            "depth_jump_thresh": "depth_mesh: relative depth discontinuity threshold for culling foreground/background bridge quads (default 0.12)",
             "normal_cull_cos": "depth_mesh: cull contours/chars where interpolated nz < normal_cull_cos (default 0.10)",
             "shading": "Alias for lambert_shading; enables normal-driven OKLab shading on cylinder/sphere/depth_mesh",
+            "refit_bezier": "Boolean (default false); Schneider 1990 post-warp cubic Bezier refitter to shrink command count while preserving cusps",
+            "refit_max_err": "Schneider refit max pixel tolerance (default 0.6)",
+            "refit_cusp_deg": "Schneider refit corner/cusp preservation threshold in degrees (default 35.0)",
             "drawing": "ASS drawing string (alternative to text+font)",
             "text": "UTF-8 sign text (used with font)",
             "font": "Path to .ttf/.otf/.ttc font",
@@ -4903,6 +6659,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "ambient": 0.45,
             "light_dir": [0.0, -0.25, -1.0],
             "prefix_tags": "\\blur0.5",
+            "refit_bezier": True,
             "max_curve_err": 0.5,
             "max_cmds_per_frame": 600,
             "layer": 0,
@@ -4923,6 +6680,9 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "mode": "tps | mls_rigid | mls_similarity | delaunay | per-char",
             "use_scipy": "delaunay: use scipy.spatial.Delaunay if installed (default true; false forces pure-NumPy Bowyer-Watson)",
             "mls_alpha": "Weight exponent for mls_rigid/mls_similarity (Schaefer 2006, default 1.0)",
+            "refit_bezier": "Boolean (default false); Schneider 1990 post-warp cubic Bezier refitter to shrink command count while preserving cusps",
+            "refit_max_err": "Schneider refit max pixel tolerance (default 0.6)",
+            "refit_cusp_deg": "Schneider refit corner/cusp preservation threshold in degrees (default 35.0)",
             "mesh_track_json": "Path to ass-studio.mesh-track.v1 JSON",
             "fit_mode": "fit | center | stretch | none (default fit)",
             "grid_keyframes": "N/A (use mesh_track_json or src_points+frames)",
@@ -4936,12 +6696,13 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "style": "ASS Style name (default 'Default')",
         },
         "minimal_example": {
-            "mode": "tps",
+            "mode": "mls_rigid",
             "text": "ÁO",
             "font": "font.ttf",
             "fontsize": 64,
             "mesh_track_json": "mesh_track.json",
             "fit_mode": "fit",
+            "refit_bezier": True,
             "cadence": 2,
             "layer": 0,
             "style": "Default",
@@ -4957,9 +6718,14 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "frames_manifest": "Path to frames.json manifest",
             "mesh_track_json": "Optional mesh_track.json for per-frame ROI",
             "roi": "[x, y, w, h] target region",
-            "mode": "strip | shadow-layer",
+            "mode": "strip | shadow-layer | cel-shadow",
             "axis": "x | y",
             "bands": "Number of luminance strips (default 8)",
+            "cel_levels": "cel-shadow: number of quantized anime cel shadow tones (2 or 3, default 2)",
+            "cel_shadow_opacity": "cel-shadow: max alpha opacity 0..1 (default 0.38)",
+            "cel_blur": "cel-shadow: edge blur in px (default 0.6 for crisp anime cel shadows)",
+            "cel_min_area": "cel-shadow: min contour area in px^2 (default 24)",
+            "cel_contour_epsilon": "cel-shadow: polygon simplification epsilon in px (default 1.5)",
             "base_color_rgb": "[R, G, B] 0..255 base color modulated in OKLab",
             "ambient": "Ambient floor in [0, 1]",
             "light_dir": "[lx, ly, lz] light direction",
@@ -4971,9 +6737,9 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "minimal_example": {
             "frames_manifest": "frames/frames.json",
             "roi": [100, 80, 240, 80],
-            "mode": "strip",
-            "axis": "x",
-            "bands": 8,
+            "mode": "cel-shadow",
+            "cel_levels": 2,
+            "cel_blur": 0.6,
             "base_color_rgb": [240, 240, 240],
             "text": "SIGN",
             "layer": 0,
@@ -4987,7 +6753,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_mt = sub.add_parser("mesh-track", help="Track non-rigid grid locally (PyrLK + dense DIS fallback)")
+    p_dg = sub.add_parser("diagnose", help="Stage-0 surface diagnosis & deterministic pipeline routing")
+    p_dg.add_argument("--frames-dir", default=None, help="Directory of PNG frames or frames.json manifest")
+    p_dg.add_argument("--frames-json", default=None, help="Optional explicit frames.json manifest override")
+    p_dg.add_argument("--roi", default=None, help="Target ROI as x,y,w,h")
+    p_dg.add_argument("--range", nargs=2, type=int, metavar=("START", "END"), default=None, help="Inclusive frame_index range START END")
+    p_dg.add_argument("--surface-hint", default="auto", help="Surface hint: auto|planar|cylinder|sphere|ribbon|cloth|skin|3d|armor|face")
+    p_dg.add_argument("--fps", type=float, default=24000.0 / 1001.0)
+    p_dg.add_argument("--max-samples", type=int, default=9, help="Max evenly sampled frames for texture/motion probing")
+    p_dg.add_argument("--output", default=None, help="Output surface_diagnose.json path")
+    p_dg.add_argument("--force", action="store_true")
+
+    p_mt = sub.add_parser("mesh-track", help="Track non-rigid grid locally (PyrLK + dense DIS fallback + ARAP)")
     p_mt.add_argument("--frames-dir", help="Directory of PNG frames or frames.json manifest")
     p_mt.add_argument("--roi", help="Target ROI as x,y,w,h")
     p_mt.add_argument("--grid", default="6x6", help="Seed grid NxM (default: 6x6)")
@@ -4995,6 +6772,9 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--backend", choices=("auto", "pyrlk", "dis"), default="auto")
     p_mt.add_argument("--fb-thresh", type=float, default=1.5)
     p_mt.add_argument("--smooth-window", type=int, default=3)
+    p_mt.add_argument("--arap-iters", type=int, default=0, help="Jacobi isometric/ARAP regularization iterations (default: 0; try 4-10 for cloth)")
+    p_mt.add_argument("--arap-weight", type=float, default=0.35, help="ARAP edge-length stiffness blend weight in (0, 1] (default: 0.35)")
+    p_mt.add_argument("--qa-sheet", default=None, help="Optional PNG contact sheet showing mesh UV distortion/stretch heatmap")
     p_mt.add_argument("--cadence", type=int, default=1)
     p_mt.add_argument("--range", nargs=2, type=int, metavar=("START", "END"), default=None, help="Inclusive frame_index range START END for multi-shot clips (ref-frame is 0-based within range)")
     p_mt.add_argument("--fps", type=float, default=24000.0 / 1001.0)
@@ -5006,7 +6786,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--frames-json", default=None, help="Optional explicit frames.json manifest override")
     p_ar.add_argument("--range", nargs=2, type=int, metavar=("START", "END"), default=None, help="Inclusive frame_index range START END")
     p_ar.add_argument("--roi", default=None, help="Target ROI as x,y,w,h (default: full frame)")
-    p_ar.add_argument("--mask-mode", choices=("auto", "bright-cloth", "ink-band"), default="auto")
+    p_ar.add_argument("--mask-mode", choices=("auto", "bright-cloth", "ink-band", "source-text", "external"), default="auto")
+    p_ar.add_argument("--mask-dir", default=None, help="Optional external binary/alpha mask PNG dir or roto_manifest.json (SAM2/MatAnyone)")
     p_ar.add_argument("--extract-mode", choices=("medial", "columns"), default="medial", help="Ribbon extraction geometry: intrinsic medial-axis spine (default) or vertical columns")
     p_ar.add_argument("--trim-ends", type=float, default=0.06, help="Fraction of arc-length trimmed from each end in medial mode (default: 0.06)")
     p_ar.add_argument("--bridge-open-px", type=int, default=5, help="Morphological opening px before skeletonization to sever sparkle bridges (default: 5; 0 disables)")
@@ -5034,14 +6815,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--fold-title", "--fold", dest="fold_title", default=None)
     p_ar.add_argument("--expanded", action="store_true")
     p_ar.add_argument("--qa-sheet", default=None, help="Output PNG contact sheet showing ALL unique frames with ribbon overlays")
+    p_ar.add_argument("--distortion-heatmap", action="store_true", help="Color QA sheet ribbon segments green->yellow->red by local height distortion + UV ticks")
     p_ar.add_argument("--fps", type=float, default=24000.0 / 1001.0)
     p_ar.add_argument("--output", default=None, help="Output auto_ribbon.json path")
     p_ar.add_argument("--force", action="store_true")
 
     for cname, chelp in (
-        ("project", "Project text/vector onto FBF surface (cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf)"),
+        ("project", "Project text/vector onto FBF surface (cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, depth_mesh)"),
         ("adhere", "End-to-end non-rigid mesh adhesion with ROI/UV glyph alignment"),
-        ("shade-fbf", "Generate multi-frame FBF OKLab fold luminance strips or shadow-layer"),
+        ("shade-fbf", "Generate multi-frame FBF OKLab fold luminance strips, shadow-layer, or anime cel-shadow"),
     ):
         pc = sub.add_parser(cname, help=chelp)
         pc.add_argument("spec_json", nargs="?", help=f"{cname} specification JSON")
@@ -5063,6 +6845,21 @@ def main(argv: list[str] | None = None) -> int:
         return agent_io.emit_schema(COMMAND_SCHEMAS[cmd], compact=args.compact)
 
     try:
+        if cmd == "diagnose":
+            res = run_diagnose_surface(
+                frames_dir=args.frames_dir,
+                frames_json=args.frames_json,
+                roi=args.roi,
+                frame_range=tuple(args.range) if args.range is not None else None,
+                surface_hint=args.surface_hint,
+                fps=args.fps,
+                max_samples=args.max_samples,
+                out_json=args.output,
+                force=args.force,
+            )
+            agent_io.emit_json(res, compact=args.compact, report_path=args.output)
+            return 0
+
         if cmd == "mesh-track":
             if not args.frames_dir or not args.roi:
                 return agent_io.emit_error(
@@ -5080,6 +6877,9 @@ def main(argv: list[str] | None = None) -> int:
                 backend=args.backend,
                 fb_thresh=args.fb_thresh,
                 smooth_window=args.smooth_window,
+                arap_iters=args.arap_iters,
+                arap_weight=args.arap_weight,
+                qa_sheet=args.qa_sheet,
                 cadence=args.cadence,
                 frame_range=tuple(args.range) if args.range is not None else None,
                 fps=args.fps,
@@ -5091,6 +6891,8 @@ def main(argv: list[str] | None = None) -> int:
                 "grid": res["grid"],
                 "frame_count": len(res["frames"]),
                 "quality": res["quality"],
+                "quality_gate": res.get("quality_gate"),
+                "qa_sheet": res.get("qa_sheet"),
                 "output": res.get("output"),
             }
             agent_io.emit_json(summary if args.output else res, compact=args.compact, report_path=args.output)
@@ -5110,6 +6912,7 @@ def main(argv: list[str] | None = None) -> int:
                 frame_range=tuple(args.range) if args.range is not None else None,
                 roi=args.roi,
                 mask_mode=args.mask_mode,
+                mask_dir=args.mask_dir,
                 extract_mode=args.extract_mode,
                 trim_ends=args.trim_ends,
                 bridge_open_px=args.bridge_open_px,
@@ -5134,6 +6937,7 @@ def main(argv: list[str] | None = None) -> int:
                 slug=args.slug,
                 paint_over_ass=args.paint_over_ass,
                 qa_sheet=args.qa_sheet,
+                distortion_heatmap=args.distortion_heatmap,
                 out_json=args.output,
                 template_ass=args.template_ass,
                 fold_title=args.fold_title,
@@ -5146,6 +6950,7 @@ def main(argv: list[str] | None = None) -> int:
                     "schema": res["schema"],
                     "slug": res["slug"],
                     "roi": res["roi"],
+                    "mask_mode": res["mask_mode"],
                     "extract_mode": res["extract_mode"],
                     "trim_ends": res["trim_ends"],
                     "bridge_open_px": res["bridge_open_px"],
@@ -5153,6 +6958,7 @@ def main(argv: list[str] | None = None) -> int:
                     "cols": res["cols"],
                     "height_mode": res["height_mode"],
                     "metrics": res["metrics"],
+                    "quality_gate": res.get("quality_gate"),
                     "outlier_fallback_frames": res["outlier_fallback_frames"],
                     "output": res.get("output"),
                 }

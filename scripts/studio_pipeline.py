@@ -92,7 +92,7 @@ _PIPELINE_SCHEMAS: dict[str, dict[str, Any]] = {
         "command": "studio_pipeline.py series-qc",
         "description": "Multi-episode consistency audit + per-episode technical QC.",
         "required_args": ["ass_files"],
-        "optional_flags": ["--font-dir", "--styles", "--out-dir", "--fail-on-style-conflict", "--compact"],
+        "optional_flags": ["--font-dir", "--styles", "--out-dir", "--with-overflow", "--fail-on-style-conflict", "--compact"],
         "minimal_example": "python3 scripts/studio_pipeline.py series-qc ep01.ass ep02.ass --out-dir series_qc/ --compact",
     },
     "organize": {
@@ -252,7 +252,7 @@ def run_qc(
 
             ov_items, ov_prx, ov_pry = scan_layout_overflow.scan_overflows(
                 str(src),
-                font_dir=(font_dirs[0] if font_dirs else None),
+                font_dir=(font_dirs if font_dirs else None),
                 style_prefix=style_prefix,
             )
             overflow_full = {
@@ -295,11 +295,22 @@ def run_qc(
     if overflow_status in ("FAIL", "WARN"):
         statuses.append(overflow_status)
 
+    unknown_checks = [
+        name
+        for name, st in (
+            ("lint_tags", lint_status),
+            ("timing_qc", timing_status),
+            ("font_audit", font_status),
+            ("layout_overflow", overflow_status),
+            *( [("compare_baseline", compare_status)] if compare_status is not None else [] ),
+        )
+        if st == "UNKNOWN"
+    ]
     if "FAIL" in statuses:
         verdict = "FAIL"
     elif "WARN" in statuses:
         verdict = "WARN"
-    elif "UNKNOWN" in statuses or overflow_status == "UNKNOWN":
+    elif unknown_checks:
         verdict = "PASS_WITH_UNKNOWN"
     else:
         verdict = "PASS"
@@ -369,6 +380,7 @@ def run_qc(
         "ass": str(src),
         "sha256": doc.sha256,
         "verdict": verdict,
+        **({"unknown_checks": unknown_checks} if unknown_checks else {}),
         "checks": {
             "lint_tags": {
                 "status": lint_status,
@@ -404,6 +416,7 @@ def run_qc(
         "ass": str(src),
         "sha256": doc.sha256,
         "verdict": verdict,
+        **({"unknown_checks": unknown_checks} if unknown_checks else {}),
         "checks": {
             "lint_tags": {
                 "status": lint_status,
@@ -573,6 +586,7 @@ def run_visual_qa(
     sheet_info: dict[str, Any] = {"status": "UNKNOWN", "reason": render_reason or "not run"}
     readability_info: dict[str, Any] | None = None
 
+    readability_full: dict[str, Any] | None = None
     if render_status != "UNKNOWN":
         try:
             import visual_evidence
@@ -598,20 +612,54 @@ def run_visual_qa(
             try:
                 import visual_evidence
 
-                rd = visual_evidence.readability_check(
-                    samples[0]["png"],
-                    selected_records[0]["file"],
-                    roi=roi,
-                    ring_px=ring_px,
-                )
-                readability_info = {
-                    "status": "PASS" if rd.get("passed") else "WARN",
-                    "effective_delta_l": rd.get("effective_delta_l"),
-                    "worst_ring_delta_l": rd.get("worst_ring_delta_l"),
-                    "warnings": rd.get("warnings", []),
-                }
+                sample_by_ts = {int(s.get("time_ms", -1)): s for s in samples if s.get("png")}
+                per_frame_rd: list[dict[str, Any]] = []
+                for idx_rec, rec in enumerate(selected_records):
+                    ts_rec = int(rec["pts_ms_rounded"])
+                    smp = sample_by_ts.get(ts_rec) or (samples[idx_rec] if idx_rec < len(samples) else None)
+                    if not smp or not smp.get("png"):
+                        continue
+                    rd = visual_evidence.readability_check(
+                        smp["png"],
+                        rec["file"],
+                        roi=roi,
+                        ring_px=ring_px,
+                    )
+                    per_frame_rd.append({
+                        "frame_index_0based": int(rec["frame_index_0based"]),
+                        "passed": bool(rd.get("passed")),
+                        "effective_delta_l": rd.get("effective_delta_l"),
+                        "worst_ring_delta_l": rd.get("worst_ring_delta_l"),
+                        "warnings": rd.get("warnings", []),
+                    })
+                if per_frame_rd:
+                    all_passed = all(item["passed"] for item in per_frame_rd)
+                    eff_vals = [float(item["effective_delta_l"]) for item in per_frame_rd if item["effective_delta_l"] is not None]
+                    ring_vals = [float(item["worst_ring_delta_l"]) for item in per_frame_rd if item["worst_ring_delta_l"] is not None]
+                    worst_item = min(
+                        per_frame_rd,
+                        key=lambda x: (
+                            x["effective_delta_l"] if x["effective_delta_l"] is not None else float("inf"),
+                            x["worst_ring_delta_l"] if x["worst_ring_delta_l"] is not None else float("inf"),
+                        ),
+                    )
+                    merged_warnings: list[str] = []
+                    for item in per_frame_rd:
+                        for w in item["warnings"]:
+                            if w not in merged_warnings:
+                                merged_warnings.append(w)
+                    readability_info = {
+                        "status": "PASS" if all_passed else "WARN",
+                        "frames_checked": len(per_frame_rd),
+                        "worst_frame_index": worst_item["frame_index_0based"],
+                        "effective_delta_l": min(eff_vals) if eff_vals else None,
+                        "worst_ring_delta_l": min(ring_vals) if ring_vals else None,
+                        "warnings": merged_warnings,
+                    }
+                    readability_full = {**readability_info, "per_frame": per_frame_rd}
             except Exception as exc:
                 readability_info = {"status": "UNKNOWN", "reason": f"readability_check failed: {exc}"}
+                readability_full = dict(readability_info)
 
     if render_status == "FAIL" or layoutres_guard.get("status") == "FAIL":
         verdict = "FAIL"
@@ -643,7 +691,7 @@ def run_visual_qa(
             "diagnostics": diagnostics,
         },
         "evidence": sheet_info,
-        **({"readability": readability_info} if readability_info is not None else {}),
+        **({"readability": readability_full} if readability_full is not None else {}),
     }
     report_path = out_p / "visual_qa_report.json"
     report_path.write_text(json.dumps(full_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -712,12 +760,18 @@ def run_series_qc(
     if len(series_audit.get("ycbcr_matrix_distribution", {})) > 1:
         header_mismatches.append("ycbcr_matrix_mismatch")
 
+    series_unknown_checks: list[str] = []
+    for e in per_ep_summaries:
+        for chk in e.get("unknown_checks", []):
+            if chk not in series_unknown_checks:
+                series_unknown_checks.append(chk)
+
     has_ep_fail = any(e["verdict"] == "FAIL" for e in per_ep_summaries)
     if has_ep_fail or style_divs:
         verdict = "FAIL"
     elif header_mismatches or failing_eps:
         verdict = "WARN"
-    elif any(e["verdict"] == "PASS_WITH_UNKNOWN" for e in per_ep_summaries):
+    elif series_unknown_checks or any(e["verdict"] == "PASS_WITH_UNKNOWN" for e in per_ep_summaries):
         verdict = "PASS_WITH_UNKNOWN"
     else:
         verdict = "PASS"
@@ -726,6 +780,7 @@ def run_series_qc(
         "schema": "ass-studio.pipeline-series-qc.v1",
         "episode_count": len(resolved),
         "verdict": verdict,
+        **({"unknown_checks": series_unknown_checks} if series_unknown_checks else {}),
         "series_audit": series_audit,
         "episodes": per_ep_summaries,
     }
@@ -740,6 +795,7 @@ def run_series_qc(
         "schema": "ass-studio.pipeline-series-qc.v1",
         "episode_count": len(resolved),
         "verdict": verdict,
+        **({"unknown_checks": series_unknown_checks} if series_unknown_checks else {}),
         "style_conflicts": len(style_divs),
         "conflicting_styles": sorted(style_divs.keys()),
         "header_mismatches": header_mismatches,
@@ -837,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ser.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
     p_ser.add_argument("--styles", help="Comma-separated style names for timing-qc")
     p_ser.add_argument("--out-dir", help="Directory to write full JSON reports")
+    p_ser.add_argument("--with-overflow", action="store_true", help="Also run libass layout overflow scan per episode")
     p_ser.add_argument("--fail-on-style-conflict", action="store_true", help="Exit 3 when conflicts or FAIL detected")
     agent_io.add_compact_arg(p_ser)
     agent_io.add_schema_arg(p_ser)
@@ -937,6 +994,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.ass_files,
                 font_dirs=args.font_dir,
                 styles=styles,
+                skip_overflow=not args.with_overflow,
                 out_dir=args.out_dir,
             )
             payload = summary if agent_io.is_compact(args.compact) else full

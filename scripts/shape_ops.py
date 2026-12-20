@@ -506,6 +506,465 @@ def mask_to_ass(
     }
 
 
+# ---------------------------------------------------------------------------
+# 2b. Pure-Python Subpixel Marching Squares + Schneider Cubic Bezier Mask-to-ASS
+# ---------------------------------------------------------------------------
+
+def _point_in_ring(pt: tuple[float, float], ring: Sequence[tuple[float, float]]) -> bool:
+    """Ray-casting point-in-polygon test for outer/hole nesting parity."""
+    x, y = float(pt[0]), float(pt[1])
+    inside = False
+    n = len(ring)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(ring[i][0]), float(ring[i][1])
+        xj, yj = float(ring[j][0]), float(ring[j][1])
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) if abs(yj - yi) > 1e-12 else 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _point_seg_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return math.hypot(pt[0] - ax, pt[1] - ay)
+    t = max(0.0, min(1.0, ((pt[0] - ax) * dx + (pt[1] - ay) * dy) / denom))
+    px, py = ax + t * dx, ay + t * dy
+    return math.hypot(pt[0] - px, pt[1] - py)
+
+
+def _rdp_simplify_open(pts: Sequence[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) <= 2 or eps <= 0.0:
+        return list(pts)
+    stack = [(0, len(pts) - 1)]
+    keep = [False] * len(pts)
+    keep[0] = True
+    keep[-1] = True
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 - i0 <= 1:
+            continue
+        max_d = -1.0
+        max_i = -1
+        a, b = pts[i0], pts[i1]
+        for k in range(i0 + 1, i1):
+            d = _point_seg_dist(pts[k], a, b)
+            if d > max_d:
+                max_d = d
+                max_i = k
+        if max_d > eps and max_i > i0:
+            keep[max_i] = True
+            stack.append((i0, max_i))
+            stack.append((max_i, i1))
+    return [pts[i] for i in range(len(pts)) if keep[i]]
+
+
+def adaptive_simplify_ring(
+    ring: Sequence[tuple[float, float]],
+    *,
+    fine_epsilon: float = 0.6,
+    coarse_epsilon: float | None = None,
+    sign_roi: Sequence[float] | None = None,
+    margin_px: float = 8.0,
+) -> list[tuple[float, float]]:
+    """Simplify a closed ring with tight accuracy inside `sign_roi` and coarse simplification outside."""
+    pts = _dedup_ring([(float(p[0]), float(p[1])) for p in ring])
+    if len(pts) < 4:
+        return pts
+    coarse = float(coarse_epsilon) if coarse_epsilon is not None else max(float(fine_epsilon) * 3.5, 3.0)
+    if sign_roi is None or len(sign_roi) != 4:
+        simp = _rdp_simplify_open(pts + [pts[0]], float(fine_epsilon))
+        return _dedup_ring(simp[:-1] if len(simp) > 1 else simp)
+
+    rx, ry, rw, rh = [float(v) for v in sign_roi]
+    x0, y0 = rx - float(margin_px), ry - float(margin_px)
+    x1, y1 = rx + rw + float(margin_px), ry + rh + float(margin_px)
+
+    def _in_focus(p: tuple[float, float]) -> bool:
+        return (x0 <= p[0] <= x1) and (y0 <= p[1] <= y1)
+
+    flags = [_in_focus(p) for p in pts]
+    if all(flags):
+        simp = _rdp_simplify_open(pts + [pts[0]], float(fine_epsilon))
+        return _dedup_ring(simp[:-1] if len(simp) > 1 else simp)
+    if not any(flags):
+        simp = _rdp_simplify_open(pts + [pts[0]], coarse)
+        return _dedup_ring(simp[:-1] if len(simp) > 1 else simp)
+
+    # Rotate ring so index 0 sits at a focus/non-focus transition boundary
+    start = 0
+    for i in range(len(pts)):
+        if flags[i] != flags[i - 1]:
+            start = i
+            break
+    rot_pts = pts[start:] + pts[:start]
+    rot_flags = flags[start:] + flags[:start]
+
+    out: list[tuple[float, float]] = []
+    i = 0
+    n = len(rot_pts)
+    while i < n:
+        cur_flag = rot_flags[i]
+        j = i
+        while j < n and rot_flags[j] == cur_flag:
+            j += 1
+        # Include the following boundary vertex so runs stitch cleanly
+        seg = rot_pts[i:j] + [rot_pts[j % n]]
+        eps_use = float(fine_epsilon) if cur_flag else coarse
+        simp = _rdp_simplify_open(seg, eps_use)
+        out.extend(simp[:-1])
+        i = j
+    return _dedup_ring(out)
+
+
+def marching_squares_contours(
+    grid: Sequence[Sequence[float]],
+    *,
+    level: float = 0.5,
+) -> list[list[tuple[float, float]]]:
+    """Pure-Python subpixel Marching Squares iso-contour extractor.
+
+    Accepts a 2D list or NumPy array of floats/uint8. Pads by 1 zero pixel on all
+    sides so shapes touching image edges close cleanly into closed loops, returning
+    closed polylines in pixel coordinates `(x, y)`.
+    """
+    h = len(grid)
+    if h == 0:
+        return []
+    w = len(grid[0])
+    if w == 0:
+        return []
+
+    # Build padded float grid of size (h + 2) x (w + 2) with 0.0 border
+    # Pixel (x, y) in original coordinates sits at padded cell (y + 1, x + 1).
+    pad: list[list[float]] = [[0.0] * (w + 2)]
+    for y in range(h):
+        row_in = grid[y]
+        pad.append([0.0] + [float(row_in[x]) for x in range(w)] + [0.0])
+    pad.append([0.0] * (w + 2))
+
+    # Lookup table of cell edge pairs: edges 0=top, 1=right, 2=bottom, 3=left
+    # Bits: b0=TL(x,y), b1=TR(x+1,y), b2=BR(x+1,y+1), b3=BL(x,y+1)
+    _MS_CASES: dict[int, tuple[tuple[int, int], ...]] = {
+        1: ((3, 0),),
+        2: ((0, 1),),
+        3: ((3, 1),),
+        4: ((1, 2),),
+        5: ((3, 2), (1, 0)),
+        6: ((0, 2),),
+        7: ((3, 2),),
+        8: ((2, 3),),
+        9: ((2, 0),),
+        10: ((0, 3), (2, 1)),
+        11: ((2, 1),),
+        12: ((1, 3),),
+        13: ((1, 0),),
+        14: ((0, 3),),
+    }
+
+    def _interp(v0: float, v1: float) -> float:
+        d = v1 - v0
+        if abs(d) < 1e-9:
+            return 0.5
+        return max(0.0, min(1.0, (level - v0) / d))
+
+    # Quantized endpoint key for O(1) segment stitching
+    def _ekey(pt: tuple[float, float]) -> tuple[int, int]:
+        return (int(round(pt[0] * 1000.0)), int(round(pt[1] * 1000.0)))
+
+    adj: dict[tuple[int, int], list[tuple[tuple[int, int], tuple[float, float]]]] = {}
+    pts_by_key: dict[tuple[int, int], tuple[float, float]] = {}
+
+    ph = h + 2
+    pw = w + 2
+    for py in range(ph - 1):
+        row0 = pad[py]
+        row1 = pad[py + 1]
+        for px in range(pw - 1):
+            v0 = row0[px]      # TL
+            v1 = row0[px + 1]  # TR
+            v2 = row1[px + 1]  # BR
+            v3 = row1[px]      # BL
+            idx = (1 if v0 >= level else 0) | (2 if v1 >= level else 0) | (4 if v2 >= level else 0) | (8 if v3 >= level else 0)
+            if idx == 0 or idx == 15:
+                continue
+            # Map padded cell top-left to pixel-center coordinates so image pixel (x,y)
+            # sits at (x+0.5, y+0.5) and transitions align cleanly to integer pixel edges [0..w, 0..h].
+            ox = float(px) - 0.5
+            oy = float(py) - 0.5
+            edges: dict[int, tuple[float, float]] = {
+                0: (ox + _interp(v0, v1), oy),
+                1: (ox + 1.0, oy + _interp(v1, v2)),
+                2: (ox + _interp(v3, v2), oy + 1.0),
+                3: (ox, oy + _interp(v0, v3)),
+            }
+            # Disambiguate saddle cases 5 & 10 using cell center average
+            pairs = _MS_CASES[idx]
+            if idx == 5 and 0.25 * (v0 + v1 + v2 + v3) >= level:
+                pairs = ((3, 0), (1, 2))
+            elif idx == 10 and 0.25 * (v0 + v1 + v2 + v3) >= level:
+                pairs = ((0, 1), (2, 3))
+            for e_a, e_b in pairs:
+                pa = (max(0.0, min(float(w), edges[e_a][0])), max(0.0, min(float(h), edges[e_a][1])))
+                pb = (max(0.0, min(float(w), edges[e_b][0])), max(0.0, min(float(h), edges[e_b][1])))
+                ka, kb = _ekey(pa), _ekey(pb)
+                if ka == kb:
+                    continue
+                pts_by_key[ka] = pa
+                pts_by_key[kb] = pb
+                adj.setdefault(ka, []).append((kb, pb))
+                adj.setdefault(kb, []).append((ka, pa))
+
+    visited_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    loops: list[list[tuple[float, float]]] = []
+    for start_k in list(adj.keys()):
+        for nxt_k, _ in adj[start_k]:
+            ek = (start_k, nxt_k) if start_k <= nxt_k else (nxt_k, start_k)
+            if ek in visited_edges:
+                continue
+            visited_edges.add(ek)
+            chain = [pts_by_key[start_k], pts_by_key[nxt_k]]
+            prev_k = start_k
+            cur_k = nxt_k
+            while cur_k != start_k:
+                moved = False
+                for cand_k, cand_pt in adj.get(cur_k, ()):
+                    if cand_k == prev_k and len(adj.get(cur_k, ())) > 1:
+                        continue
+                    cek = (cur_k, cand_k) if cur_k <= cand_k else (cand_k, cur_k)
+                    if cek in visited_edges:
+                        continue
+                    visited_edges.add(cek)
+                    prev_k = cur_k
+                    cur_k = cand_k
+                    if cur_k != start_k:
+                        chain.append(cand_pt)
+                    moved = True
+                    break
+                if not moved:
+                    break
+            cleaned = _dedup_ring(chain, tol=1e-4)
+            if len(cleaned) >= 3:
+                loops.append(cleaned)
+    return loops
+
+
+def _rings_to_ass_bezier(
+    rings: Sequence[Sequence[tuple[float, float]]],
+    *,
+    scale: int = 2,
+    precision: int = 0,
+    max_err: float = 0.75,
+    cusp_angle_deg: float = 38.0,
+) -> str:
+    """Serialize closed rings into smooth ASS cubic Bezier `m ... b ...` paths via Schneider (1990)."""
+    from surface_warp import _fit_cubic_bezier_schneider
+
+    factor = _scale_factor(scale)
+    parts: list[str] = []
+    for ring in rings:
+        pts = _dedup_ring([(float(x), float(y)) for x, y in ring], tol=1e-4)
+        if len(pts) < 3:
+            continue
+        closed = pts + [pts[0]]
+        curves = _fit_cubic_bezier_schneider(
+            closed,
+            max_err=max(0.15, float(max_err)),
+            cusp_angle_deg=float(cusp_angle_deg),
+        )
+        if not curves:
+            continue
+        p_start = curves[0][0]
+        parts.extend(["m", fmt_num(p_start[0] * factor, precision), fmt_num(p_start[1] * factor, precision)])
+        # Emit compact runs of `l` (collinear/short) and `b` (curved) segments
+        cur_cmd = ""
+        for p0, p1, p2, p3 in curves:
+            # Check if cubic is nearly straight (< 0.25 px deviation) -> emit cheaper `l`
+            d1 = _point_seg_dist(p1, p0, p3)
+            d2 = _point_seg_dist(p2, p0, p3)
+            if max(d1, d2) < 0.25:
+                if cur_cmd != "l":
+                    parts.append("l")
+                    cur_cmd = "l"
+                parts.extend([fmt_num(p3[0] * factor, precision), fmt_num(p3[1] * factor, precision)])
+            else:
+                if cur_cmd != "b":
+                    parts.append("b")
+                    cur_cmd = "b"
+                parts.extend([
+                    fmt_num(p1[0] * factor, precision), fmt_num(p1[1] * factor, precision),
+                    fmt_num(p2[0] * factor, precision), fmt_num(p2[1] * factor, precision),
+                    fmt_num(p3[0] * factor, precision), fmt_num(p3[1] * factor, precision),
+                ])
+    return " ".join(parts)
+
+
+def mask_to_ass_bezier(
+    mask,
+    *,
+    epsilon: float = 0.8,
+    scale: int = 2,
+    threshold: int = 127,
+    invert: bool = False,
+    min_area: float = 1.0,
+    precision: int = 0,
+    channel: str = "auto",
+    sign_roi: Sequence[float] | None = None,
+    outside_epsilon: float | None = None,
+    cusp_angle_deg: float = 38.0,
+) -> dict:
+    """Pure-Python/NumPy subpixel Marching Squares + Schneider cubic Bezier mask vectorizer.
+
+    Extracts subpixel iso-contours at `threshold` directly from continuous alpha/probability
+    maps (eliminating 1px integer stair-stepping), assigns outer/hole winding via nesting
+    parity, optionally applies sign-ROI adaptive precision, and fits cubic Bezier `b` paths.
+    """
+    scale_int = int(scale)
+    if scale_int not in (1, 2, 3, 4):
+        raise ValueError(f"mask-to-ass --scale must be 1..4, got {scale!r}")
+
+    # Convert either NumPy array or plain nested Python sequence into 2D float grid in [0..255]
+    if hasattr(mask, "ndim"):
+        np = _numpy()
+        arr = np.asarray(mask)
+        if arr.ndim == 0 or arr.size == 0:
+            return {
+                "schema": "ass-studio.mask-to-ass.v1",
+                "backend": "bezier",
+                "drawing": "",
+                "scale": scale_int,
+                "contour_count": 0,
+                "outer_count": 0,
+                "hole_count": 0,
+                "width": 0,
+                "height": 0,
+                "empty": True,
+            }
+        if arr.ndim == 2:
+            gray = arr
+        elif arr.ndim == 3:
+            if channel == "alpha" and arr.shape[2] >= 4:
+                gray = arr[:, :, 3]
+            elif channel == "auto" and arr.shape[2] == 4 and int(arr[:, :, 3].min()) != int(arr[:, :, 3].max()):
+                gray = arr[:, :, 3]
+            else:
+                gray = arr[:, :, 0] if arr.shape[2] == 1 else (
+                    0.114 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.299 * arr[:, :, 2]
+                )
+        else:
+            raise ValueError(f"Unsupported mask array dimensions: {arr.ndim}")
+        height, width = int(gray.shape[0]), int(gray.shape[1])
+        gmax = float(gray.max()) if gray.size else 0.0
+        if gray.dtype == np.bool_:
+            grid_arr = gray.astype(np.float32) * 255.0
+        elif gmax <= 1.0 and str(gray.dtype).startswith("float"):
+            grid_arr = np.clip(gray.astype(np.float32) * 255.0, 0.0, 255.0)
+        else:
+            grid_arr = np.clip(gray.astype(np.float32), 0.0, 255.0)
+        if invert:
+            grid_arr = 255.0 - grid_arr
+        grid_2d = grid_arr.tolist()
+    else:
+        rows = list(mask)
+        height = len(rows)
+        width = len(rows[0]) if height > 0 else 0
+        if height == 0 or width == 0:
+            return {
+                "schema": "ass-studio.mask-to-ass.v1",
+                "backend": "bezier",
+                "drawing": "",
+                "scale": scale_int,
+                "contour_count": 0,
+                "outer_count": 0,
+                "hole_count": 0,
+                "width": 0,
+                "height": 0,
+                "empty": True,
+            }
+        gmax = max(float(v) for row in rows for v in row)
+        mult = 255.0 if gmax <= 1.0 else 1.0
+        grid_2d = [
+            [(255.0 - float(v) * mult) if invert else (float(v) * mult) for v in row]
+            for row in rows
+        ]
+
+    level = float(threshold) + 0.5
+    raw_loops = marching_squares_contours(grid_2d, level=level)
+    kept_loops: list[tuple[list[tuple[float, float]], float]] = []
+    for lp in raw_loops:
+        area = abs(signed_area(lp))
+        if area < float(min_area):
+            continue
+        kept_loops.append((lp, area))
+
+    if not kept_loops:
+        return {
+            "schema": "ass-studio.mask-to-ass.v1",
+            "backend": "bezier",
+            "drawing": "",
+            "scale": scale_int,
+            "contour_count": 0,
+            "outer_count": 0,
+            "hole_count": 0,
+            "width": width,
+            "height": height,
+            "empty": True,
+        }
+
+    # Sort largest area first and assign outer/hole winding by containment depth parity
+    kept_loops.sort(key=lambda item: item[1], reverse=True)
+    oriented_rings: list[list[tuple[float, float]]] = []
+    outer_count = 0
+    hole_count = 0
+    for idx, (lp, _area) in enumerate(kept_loops):
+        probe_pt = lp[0]
+        depth = 0
+        for j in range(idx):
+            if _point_in_ring(probe_pt, kept_loops[j][0]):
+                depth += 1
+        is_outer = (depth % 2 == 0)
+        simp = adaptive_simplify_ring(
+            lp,
+            fine_epsilon=max(0.2, float(epsilon) * 0.5),
+            coarse_epsilon=outside_epsilon,
+            sign_roi=sign_roi,
+        )
+        if len(simp) < 3 or abs(signed_area(simp)) < float(min_area):
+            continue
+        oriented = orient_ring(simp, positive=is_outer)
+        oriented_rings.append(oriented)
+        if is_outer:
+            outer_count += 1
+        else:
+            hole_count += 1
+
+    drawing = _rings_to_ass_bezier(
+        oriented_rings,
+        scale=scale_int,
+        precision=int(precision),
+        max_err=max(0.25, float(epsilon)),
+        cusp_angle_deg=float(cusp_angle_deg),
+    )
+    return {
+        "schema": "ass-studio.mask-to-ass.v1",
+        "backend": "bezier",
+        "drawing": drawing,
+        "scale": scale_int,
+        "contour_count": outer_count + hole_count,
+        "outer_count": outer_count,
+        "hole_count": hole_count,
+        "width": width,
+        "height": height,
+        "empty": drawing == "",
+    }
+
+
 def _vtracer_file_to_ass(
     path: str | Path,
     scale: int = 1,
@@ -569,8 +1028,10 @@ def _vtracer_file_to_ass(
 
 
 def mask_file_to_ass(path: str | Path, backend: str = "opencv", **kwargs) -> dict:
-    if backend not in ("opencv", "vtracer", "auto"):
-        raise ValueError(f"Unsupported mask-to-ass backend: {backend!r} (choose opencv, vtracer, or auto)")
+    if backend not in ("opencv", "bezier", "vtracer", "auto"):
+        raise ValueError(
+            f"Unsupported mask-to-ass backend: {backend!r} (choose opencv, bezier, vtracer, or auto)"
+        )
     if backend in ("vtracer", "auto"):
         try:
             return _vtracer_file_to_ass(
@@ -585,7 +1046,13 @@ def mask_file_to_ass(path: str | Path, backend: str = "opencv", **kwargs) -> dic
     img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if img is None:
         raise ValueError(f"Could not read mask image: {path}")
-    res = mask_to_ass(img, **kwargs)
+    if backend == "bezier":
+        return mask_to_ass_bezier(img, **kwargs)
+    opencv_kwargs = {
+        k: v for k, v in kwargs.items()
+        if k not in ("sign_roi", "outside_epsilon", "cusp_angle_deg")
+    }
+    res = mask_to_ass(img, **opencv_kwargs)
     res["backend"] = "opencv"
     return res
 
@@ -1569,14 +2036,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_mask = sub.add_parser("mask-to-ass", help="Convert raster mask image to ASS drawing")
     p_mask.add_argument("--input", required=True, help="Path to mask image (PNG/BMP/etc.)")
-    p_mask.add_argument("--backend", choices=["opencv", "vtracer", "auto"], default="opencv", help="Vectorization backend (default: opencv)")
-    p_mask.add_argument("--epsilon", type=float, default=1.0, help="approxPolyDP epsilon in pixels")
+    p_mask.add_argument(
+        "--backend",
+        choices=["opencv", "bezier", "vtracer", "auto"],
+        default="opencv",
+        help="Vectorization backend (default: opencv; bezier uses pure-Python subpixel Marching Squares + Schneider Bezier)",
+    )
+    p_mask.add_argument("--epsilon", type=float, default=1.0, help="approxPolyDP / Bezier max error in pixels")
     p_mask.add_argument("--scale", type=int, default=1, choices=[1, 2, 3], help="ASS \\p scale (1|2|3)")
-    p_mask.add_argument("--threshold", type=int, default=127, help="Binarization threshold 0..255")
+    p_mask.add_argument("--threshold", type=int, default=127, help="Binarization / iso-level threshold 0..255")
     p_mask.add_argument("--invert", action="store_true", help="Invert mask before extracting contours")
     p_mask.add_argument("--min-area", type=float, default=1.0, help="Minimum contour area in px^2")
     p_mask.add_argument("--precision", type=int, default=0, help="Decimal precision after scaling")
     p_mask.add_argument("--channel", choices=["auto", "gray", "alpha"], default="auto")
+    p_mask.add_argument("--sign-roi", nargs=4, type=float, metavar=("X", "Y", "W", "H"), help="Optional sign ROI for adaptive precision (bezier backend)")
     p_mask.add_argument("--output", help="Optional output JSON path")
 
     p_clip = sub.add_parser("clip-halfplane", help="Clip ASS drawing against a*x + b*y + c >= 0")
@@ -1665,6 +2138,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.drawing, p_scale=args.p_scale, precision=args.precision
             )
         elif args.command == "mask-to-ass":
+            extra_kw = {}
+            if args.backend == "bezier" and args.sign_roi is not None:
+                extra_kw["sign_roi"] = tuple(args.sign_roi)
             result = mask_file_to_ass(
                 args.input,
                 backend=args.backend,
@@ -1675,6 +2151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_area=args.min_area,
                 precision=args.precision,
                 channel=args.channel,
+                **extra_kw,
             )
         elif args.command == "clip-halfplane":
             result = clip_drawing_halfplane(

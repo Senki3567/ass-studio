@@ -69,13 +69,42 @@ class TestAssStudioMCP(unittest.TestCase):
             qc_res = json.loads(ass_studio_mcp.dispatch_ass_qc("qc", ass_path=str(ass_p), skip_overflow=True))
             self.assertEqual(qc_res["schema"], "ass-studio.pipeline-qc.v1")
 
-            # 3. ass_edit inspect
+            # 3. ass_edit inspect + organize_wrap E2E happy path
             ins_res = json.loads(ass_studio_mcp.dispatch_ass_edit("inspect", ass_path=str(ass_p)))
             self.assertIn("sha256", ins_res)
 
-        # 4. ass_motion quad3d
+            wrapped_p = td_p / "wrapped.ass"
+            wrap_ok = json.loads(ass_studio_mcp.dispatch_ass_edit(
+                "organize_wrap",
+                ass_path=str(ass_p),
+                output_path=str(wrapped_p),
+                group="03_SURFACE",
+                title="Wrap Test",
+                lines="12:12",
+                collapsed=False,
+            ))
+            self.assertEqual(wrap_ok["schema"], "ass-studio.wrap-fold.v1")
+            self.assertTrue(wrapped_p.is_file())
+            self.assertIn("Wrap Test", wrapped_p.read_text(encoding="utf-8"))
+
+            ser_res = json.loads(ass_studio_mcp.dispatch_ass_qc("series_qc", ass_files=[str(ass_p)], with_overflow=True))
+            self.assertEqual(ser_res["schema"], "ass-studio.pipeline-series-qc.v1")
+
+        # 4. ass_motion quad3d + surface_warp auto-ribbon schema
         quad_res = json.loads(ass_studio_mcp.dispatch_ass_motion("quad3d", quad=[100, 100, 300, 100, 320, 220, 90, 210]))
-        self.assertIn("ass_tag_block", quad_res)
+        if importlib.util.find_spec("numpy") is not None:
+            self.assertIn("ass_tag_block", quad_res)
+        else:
+            self.assertFalse(quad_res["ok"])
+            self.assertEqual(quad_res["error"]["code"], "motion_studio_error")
+
+        ar_schema = json.loads(ass_studio_mcp.dispatch_ass_motion("surface_warp", subcmd="auto-ribbon", extra_args=["--schema"]))
+        self.assertEqual(ar_schema["schema"], "ass-studio.cli-schema.v1")
+        self.assertEqual(ar_schema["command"], "surface_warp.py auto-ribbon")
+
+        wrap_err = json.loads(ass_studio_mcp.dispatch_ass_edit("organize_wrap"))
+        self.assertFalse(wrap_err["ok"])
+        self.assertEqual(wrap_err["error"]["code"], "missing_arg")
 
         # 5. ass_visual missing args returns structured error
         vis_err = json.loads(ass_studio_mcp.dispatch_ass_visual("compare"))
@@ -90,10 +119,25 @@ class TestAssStudioMCP(unittest.TestCase):
         self.assertTrue(col_res["dry_run"])
         self.assertEqual(col_res["worker"], "mesh-track")
 
+        col_depth = json.loads(ass_studio_mcp.dispatch_ass_colab("run_depth_surface", dry_run=True))
+        self.assertTrue(col_depth["dry_run"])
+        self.assertEqual(col_depth["worker"], "depth-surface")
+
         col_embed = json.loads(ass_studio_mcp.dispatch_ass_colab("run_embed", worker_args=["specimens.zip", "emb.npz"], dry_run=True, compact=True))
         self.assertTrue(col_embed["dry_run"])
         self.assertEqual(col_embed["forwarded_args"], ["specimens.zip", "emb.npz"])
         self.assertNotIn("--compact", col_embed["forwarded_args"])
+
+        # 8. Colab workers must prioritize ASS_WORKER_ARGS over Colab IPython kernel sys.argv (-f kernel.json)
+        import colab_embed_worker
+        import colab_vector_worker
+        with mock.patch.object(sys, "argv", ["colab_kernel_launcher.py", "-f", "/root/kernel.json"]), \
+             mock.patch.dict("os.environ", {"ASS_WORKER_ARGS": json.dumps(["--help"])}):
+            self.assertEqual(colab_embed_worker._resolve_argv(None), ["--help"])
+            self.assertEqual(colab_embed_worker.main(None), 0)
+            with self.assertRaises(SystemExit) as cm:
+                colab_vector_worker.main(None)
+            self.assertEqual(cm.exception.code, 0)
 
     def test_mcp_server_registration_when_mcp_installed(self):
         if importlib.util.find_spec("mcp") is None:

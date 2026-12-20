@@ -8,11 +8,11 @@ Skill đa nền tảng (**Claude Code**, **Codex**, **OpenCode v2**, **Antigravi
 
 | Trụ cột năng lực | Chức năng chính |
 |---|---|
-| **1. Typeset Sign, Motion & DepCtrl Craft** | Dịch ngược chuyển động từ raw (`probe`, `fit-curve`), track phẳng PyrLK + ECC + `--occlusion-guard` + `--color-track` (`motion_track.py`), giải phối cảnh 3D `quad-to-ass3d` ($d=312.5$), 11 primitive fansub thuần Python (`depctrl_craft.py`), xử lý vector `\p1` (`shape_ops.py`: `vtracer`/OpenCV, `skia-pathops`/Shapely/raster boolean, `offset`, `stroke-to-outline`, `feathered-wipe`, `merge-drawings`, `flip-mask`), `occlusion_clip.py` (ONNX tùy chọn), `cel_font.py`, cầu nối **VectorCraft** / **EffectCraft** (`craft_bridge.py`). |
+| **1. Typeset Sign, Motion & DepCtrl Craft** | Dịch ngược chuyển động từ raw (`probe`, `fit-curve`), track phẳng PyrLK + ECC + `--occlusion-guard` + `--color-track` (`motion_track.py`), giải phối cảnh 3D `quad-to-ass3d` ($d=312.5$), uốn bề mặt cong/cầu/ribbon/depth FBF (`surface_warp.py`: `mesh-track`, `auto-ribbon`, `project`, `adhere`, `shade-fbf`), che vật thể FBF `\clip`/`\iclip` (`object_clip.py`), 11 primitive fansub thuần Python (`depctrl_craft.py`), xử lý vector `\p1` (`shape_ops.py`: `vtracer`/OpenCV, `skia-pathops`/Shapely/raster boolean, `offset`, `stroke-to-outline`, `feathered-wipe`, `merge-drawings`, `flip-mask`), `occlusion_clip.py` (ONNX tùy chọn), `cel_font.py`, cầu nối **VectorCraft** / **EffectCraft** (`craft_bridge.py`) & GPU offload Colab (`colab_bridge.py`, `colab_workers/`). |
 | **2. Karaoke & KFX** | Kiểm kê component/dialect/clock `\k` (`kfx_inspect.py`), tương thích Aegisub Automation (`Templater`, `karaOK`, `The0x539`), `aegisub-cli`, kiểm toán palette màu và chuyển layout lyric. |
 | **3. Ba Workflow Ngôn ngữ** | **(a) OCR hardsub** (`ocr_worker.py`), **(b) Căn EN–VI & hiệu đính theo JP** (`alignment/sub_align.py`), **(c) Trực dịch JP** kèm `trans note`. |
 | **4. Font Intelligence & Việt hóa 2 Tầng** | DB cục bộ `font_intel.sqlite` + **FontDNA-V2** (`models/fontdna-v2/glyphdna.onnx`), tra cứu song song `fonts.typesetting.cc`, bù `cap_scale`, **Tầng 1 Việt hóa M7.1** (11 profile, `recipe.json`, QA `\bord4`) và **Tầng 2 tinh chỉnh tương tác**, kèm `font_pack.py` (`font-subset`, `ass2ttf`). |
-| **5. Kiểm toán, Tối ưu & Series Full-Scale** | Pipeline 1-lệnh (`studio_pipeline.py`: `qc`, `visual-qa`, `series-qc`) + cờ `--compact` (`agent_io.py`), kiểm cú pháp tag & `\fay` dấu Việt (`lint-tags`), timing (`timing-qc` + `shot_detect.py`), `font-audit`, `scan_layout_overflow.py`, `ass_optimize.py` (5 guard Dual-Clock + `--prune-invisible` + `--coalesce-gradients`), `series_bible.json`, kho phụ đề `subs.typesetting.cc`. |
+| **5. Kiểm toán, Tổ chức, Tối ưu & Series Full-Scale** | Pipeline 1-lệnh (`studio_pipeline.py`: `qc`, `visual-qa`, `series-qc`, `organize`) + cờ `--compact` (`agent_io.py`), gom 6 Mega-Tool MCP (`ass_studio_mcp.py`), chuẩn hóa Actor & Aegisub fold (`ass_organize.py`), kiểm cú pháp tag & `\fay` dấu Việt (`lint-tags`), timing (`timing-qc` + `shot_detect.py`), `font-audit`, `scan_layout_overflow.py`, `ass_optimize.py` (5 guard Dual-Clock + `--prune-invisible` + `--coalesce-gradients`), `series_bible.json`, kho phụ đề `subs.typesetting.cc`. |
 | **6. Render & Kiểm chứng Thị giác** | Render RGBA `libass.so.9` (`libass_render.py` + bắt font fallback im lặng `--fail-on-font-fallback`), khung nhìn VLM (`visual_evidence.py`: `--ruler-grid`, `--motion-trail`, `--auto-roi`, `--overlay-bbox`, `readability-check` OKLab 2 lớp, `seam-check`, `blur-calib`, `preview-burn --tonemap auto`), HDR PQ/HLG tone-map (`video_frames.py`). |
 
 ---
@@ -68,16 +68,18 @@ Chi tiết adapter từng harness xem tại [references/core/harness-compatibili
   - `agents/roles/` — 3 đặc tả vai trò chuẩn đọc-only (`ass-verifier`, `perceptual-critic`, `dialogue-auditor`).
   - `agents/openai.yaml` — Metadata giao diện Codex.
   - `agents/claude/` & `agents/opencode/` — Manifest đọc-only tương thích Claude Code và OpenCode v2.
-- **Công cụ thực thi (`scripts/`)**: Bao gồm bộ chạy liên hoàn [`studio_pipeline.py`](scripts/studio_pipeline.py), helper output gọn [`agent_io.py`](scripts/agent_io.py), các công cụ ASS/Motion/Font/Visual/OCR/Alignment và script đồng bộ [`sync_skill.sh`](scripts/sync_skill.sh).
+- **Công cụ thực thi (`scripts/`)**: Bao gồm bộ chạy liên hoàn [`studio_pipeline.py`](scripts/studio_pipeline.py), MCP server 6 Mega-Tool [`ass_studio_mcp.py`](scripts/ass_studio_mcp.py), helper output gọn [`agent_io.py`](scripts/agent_io.py), các công cụ ASS/Organize/Motion/Surface-Warp/Object-Clip/Font/Visual/OCR/Alignment/Colab (`colab_bridge.py`, `colab_workers/`) và script đồng bộ [`sync_skill.sh`](scripts/sync_skill.sh).
+- **Bộ eval hồi quy (`evals/`)**: [`evals/run_evals.py`](evals/run_evals.py) chạy kiểm thử đầu-cuối trên fixture [`evals/fixtures/golden_ep.ass`](evals/fixtures/golden_ep.ass) (chỉ dùng trong repo nguồn, không copy sang bản sync).
 
 ---
 
 ## 4. Kiểm thử & Quy trình Phát triển
 
 ```bash
-# Kiểm tra toàn bộ suite vệ sinh skill, Wave 1-4, ASS, Craft, KFX & Alignment
-python3 -m py_compile scripts/*.py scripts/alignment/*.py tests/*.py
-python3 -m unittest tests/test_skill_hygiene.py tests/test_wave_upgrades.py tests/test_ass_tools.py tests/test_craft_bridge.py tests/test_kfx_inspect.py tests/test_typesetting_subs.py scripts/alignment/test_sub_align.py
+# Kiểm tra cú pháp và bộ test không phụ thuộc thư viện ngoài
+python3 -m py_compile scripts/*.py scripts/alignment/*.py scripts/colab_workers/*.py tests/*.py evals/*.py
+python3 -m unittest tests/test_skill_hygiene.py tests/test_wave_upgrades.py tests/test_ass_tools.py tests/test_ass_optimize.py tests/test_ass_organize.py tests/test_ass_studio_mcp.py tests/test_craft_bridge.py tests/test_kfx_inspect.py tests/test_typesetting_subs.py tests/test_cross_track_integration.py scripts/alignment/test_sub_align.py
+python3 evals/run_evals.py --compact
 
 # Trên máy có đủ dependency (libass, PIL, cv2, fontTools, FontForge):
 python3 -m unittest discover -s tests -p "test_*.py" -v

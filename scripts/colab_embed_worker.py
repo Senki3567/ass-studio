@@ -10,18 +10,19 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import time
 import zipfile
 from pathlib import Path
-
-import numpy as np
-from PIL import Image
+from typing import Any, Sequence
 
 DNA_CAT_LABELS = ("serif", "sans-serif", "display", "handwriting", "monospace")
 
 
-def _pil_to_dna_tensor(im: Image.Image, real_w: int) -> tuple[np.ndarray, int]:
+def _pil_to_dna_tensor(im: Any, real_w: int) -> tuple[Any, int]:
+    import numpy as np
+
     h = 40
     w_pad = min(320, ((real_w + 7) // 8) * 8)
     canvas = np.full((h, w_pad), 255.0, dtype=np.float32)
@@ -33,13 +34,35 @@ def _pil_to_dna_tensor(im: Image.Image, real_w: int) -> tuple[np.ndarray, int]:
     return x, max(1, w_copy // 8)
 
 
-def main() -> int:
-    zip_path = Path(sys.argv[1])
-    out_npz = Path(sys.argv[2])
+def _resolve_argv(argv: Sequence[str] | None = None) -> list[str]:
+    if argv is not None:
+        return list(argv)
+    raw = os.environ.get("ASS_WORKER_ARGS", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except json.JSONDecodeError:
+            pass
+    if len(sys.argv) > 1:
+        return list(sys.argv[1:])
+    return []
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    cli_args = _resolve_argv(argv)
+    if len(cli_args) < 2 or cli_args[0] in ("-h", "--help"):
+        print("Usage: python3 colab_embed_worker.py <specimens.zip> <embeddings.npz>", file=sys.stderr)
+        return 0 if (cli_args and cli_args[0] in ("-h", "--help")) else 2
+    zip_path = Path(cli_args[0])
+    out_npz = Path(cli_args[1])
     t0 = time.perf_counter()
 
+    import numpy as np
     import onnxruntime as ort
     import torch
+    from PIL import Image
     from huggingface_hub import hf_hub_download
     from transformers import AutoImageProcessor, AutoModel
 

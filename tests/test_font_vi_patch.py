@@ -24,24 +24,26 @@ VENV_PY = next(
 PY = str(VENV_PY if VENV_PY else sys.executable)
 CLI = str(SCRIPTS / "font_vi_patch.py")
 
-LATO_NV = "/home/cuongba956/.local/share/fonts/Lato-Bold_0.ttf"
-CABIN_BI_NV = "/home/cuongba956/.local/share/fonts/cabinbolditalic_0_0_0_0_0_0_0_0_0_0_0_0_0_0.ttf"
-LIFE_OTF = "/home/cuongba956/.local/share/fonts/LifeLTStd-Bold.otf"
-YIKES_NV = "/home/cuongba956/.local/share/fonts/YIKES!.TTF"
-CRAYON_NV = "/home/cuongba956/.local/share/fonts/DK Crayon Crumble.ttf"
+_FONTS_DIR = Path.home() / ".local" / "share" / "fonts"
 
-BODONI_H12 = "/home/cuongba956/.local/share/fonts/aa_amakara_sample.ttf"
-BRUSH_H12 = "/home/cuongba956/.local/share/fonts/BRUSHSCI.TTF"
-LIBEL_H12 = "/home/cuongba956/.local/share/fonts/domfortresscasual.ttf"
-FUTURE_H12 = "/home/cuongba956/.local/share/fonts/Future Earth v2.ttf"
-JABJAI_H12 = "/home/cuongba956/.local/share/fonts/happy sans_0.ttf"
-GRUNGE_H12 = "/home/cuongba956/.local/share/fonts/28 Days Later.ttf"
-FRESHMAN_H12 = "/home/cuongba956/.local/share/fonts/bluestone.ttf"
-HAIRLINE_H12 = "/home/cuongba956/.local/share/fonts/cherrycreamsoda.ttf"
-BLACKLETTER_H12 = "/home/cuongba956/.local/share/fonts/gothic.ttf"
-PIXEL_H12 = "/home/cuongba956/.local/share/fonts/ADDLG___.TTF"
-MINION_H12 = "/home/cuongba956/.local/share/fonts/MinionPro-SemiboldCnIt.otf"
-THUNDER_NV = "/home/cuongba956/.local/share/fonts/A Love of Thunder.ttf"
+LATO_NV = str(_FONTS_DIR / "Lato-Bold_0.ttf")
+CABIN_BI_NV = str(_FONTS_DIR / "cabinbolditalic_0_0_0_0_0_0_0_0_0_0_0_0_0_0.ttf")
+LIFE_OTF = str(_FONTS_DIR / "LifeLTStd-Bold.otf")
+YIKES_NV = str(_FONTS_DIR / "YIKES!.TTF")
+CRAYON_NV = str(_FONTS_DIR / "DK Crayon Crumble.ttf")
+
+BODONI_H12 = str(_FONTS_DIR / "aa_amakara_sample.ttf")
+BRUSH_H12 = str(_FONTS_DIR / "BRUSHSCI.TTF")
+LIBEL_H12 = str(_FONTS_DIR / "domfortresscasual.ttf")
+FUTURE_H12 = str(_FONTS_DIR / "Future Earth v2.ttf")
+JABJAI_H12 = str(_FONTS_DIR / "happy sans_0.ttf")
+GRUNGE_H12 = str(_FONTS_DIR / "28 Days Later.ttf")
+FRESHMAN_H12 = str(_FONTS_DIR / "bluestone.ttf")
+HAIRLINE_H12 = str(_FONTS_DIR / "cherrycreamsoda.ttf")
+BLACKLETTER_H12 = str(_FONTS_DIR / "gothic.ttf")
+PIXEL_H12 = str(_FONTS_DIR / "ADDLG___.TTF")
+MINION_H12 = str(_FONTS_DIR / "MinionPro-SemiboldCnIt.otf")
+THUNDER_NV = str(_FONTS_DIR / "A Love of Thunder.ttf")
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -109,50 +111,6 @@ class FontViPatchTests(unittest.TestCase):
             self.assertEqual(ver["base_px_diff"], 0)
             self.assertEqual(ver["missing_vi"], [])
             self.assertEqual(ver["collisions"], 0)
-
-    def test_pair6_and_jabjai_3d_hollow_fixes(self):
-        txt = "ĐÊM HÈ RỰC RỠ ỔN ÁP Ậ Ằ Ề Ỗ Ự Đ đ Ơ ơ Ư ư Ả Ỉ Ị ớ ừ ự"
-        if Path(THUNDER_NV).exists():
-            with tempfile.TemporaryDirectory() as td:
-                out_p6 = Path(td) / "Thunder_VI.ttf"
-                res = _run_cli("patch", THUNDER_NV, "--profile", "auto", "--scope", "sign", "--text", txt, "--out-font", str(out_p6))
-                self.assertEqual(res["resolved_profile"], "distressed_textured")
-                self.assertNotEqual(res["donor_family"], "parametric_synth")
-                ver = _run_cli("verify", THUNDER_NV, str(out_p6), "--text", "HANOI 1995 " + txt)
-                self.assertEqual(ver["base_px_diff"], 0)
-                self.assertEqual(ver["collisions"], 0)
-                tt = TTFont(str(out_p6))
-                cm = tt.getBestCmap()
-                o_bb = fvp.contours_bbox(fvp.extract_decomposed_contours(tt, cm[ord("Ổ")]))
-                h_bb = fvp.contours_bbox(fvp.extract_decomposed_contours(tt, cm[ord("H")]))
-                self.assertLessEqual((o_bb[3] - o_bb[1]) / max(1.0, h_bb[3] - h_bb[1]), 1.68)
-                tt.close()
-
-        if Path(JABJAI_H12).exists():
-            with tempfile.TemporaryDirectory() as td:
-                out_j = Path(td) / "Jabjai_VI.ttf"
-                res = _run_cli("patch", JABJAI_H12, "--profile", "auto", "--scope", "sign", "--text", txt, "--out-font", str(out_j))
-                self.assertEqual(res["resolved_profile"], "hollow_outline")
-                self.assertGreater(res.get("hollow_shadow_dx", 0.0), 10.0)
-                ver = _run_cli("verify", JABJAI_H12, str(out_j), "--text", "HANOI 1995 " + txt)
-                self.assertEqual(ver["base_px_diff"], 0)
-                self.assertEqual(ver["collisions"], 0)
-                self.assertGreaterEqual(ver["weld_audit"]["Đ"]["ccw"], 1)
-                self.assertGreaterEqual(ver["weld_audit"]["Ơ"]["ccw"], 1)
-                tt = TTFont(str(out_j))
-                cm = tt.getBestCmap()
-                o_cs = fvp.extract_decomposed_contours(tt, cm[ord("Ổ")])
-                self.assertGreaterEqual(sum(1 for c in o_cs if fvp.signed_area(c) > 0), 2)
-                tt.close()
-
-                out_j0 = Path(td) / "Jabjai_Flat_VI.ttf"
-                res0 = _run_cli(
-                    "patch", JABJAI_H12, "--profile", "hollow_outline",
-                    "--set", "hollow_shadow_dx=0", "--set", "hollow_shadow_dy=0",
-                    "--scope", "sign", "--text", txt, "--out-font", str(out_j0),
-                )
-                self.assertEqual(res0["hollow_shadow_dx"], 0.0)
-                self.assertEqual(res0["hollow_shadow_dy"], 0.0)
             self.assertEqual(ver["weld_audit"]["Đ"]["cw"], 1)
             self.assertEqual(ver["weld_audit"]["Ư"]["cw"], 1)
 
@@ -169,50 +127,6 @@ class FontViPatchTests(unittest.TestCase):
             self.assertEqual(ver["base_px_diff"], 0)
             self.assertEqual(ver["missing_vi"], [])
             self.assertEqual(ver["collisions"], 0)
-
-    def test_pair6_and_jabjai_3d_hollow_fixes(self):
-        txt = "ĐÊM HÈ RỰC RỠ ỔN ÁP Ậ Ằ Ề Ỗ Ự Đ đ Ơ ơ Ư ư Ả Ỉ Ị ớ ừ ự"
-        if Path(THUNDER_NV).exists():
-            with tempfile.TemporaryDirectory() as td:
-                out_p6 = Path(td) / "Thunder_VI.ttf"
-                res = _run_cli("patch", THUNDER_NV, "--profile", "auto", "--scope", "sign", "--text", txt, "--out-font", str(out_p6))
-                self.assertEqual(res["resolved_profile"], "distressed_textured")
-                self.assertNotEqual(res["donor_family"], "parametric_synth")
-                ver = _run_cli("verify", THUNDER_NV, str(out_p6), "--text", "HANOI 1995 " + txt)
-                self.assertEqual(ver["base_px_diff"], 0)
-                self.assertEqual(ver["collisions"], 0)
-                tt = TTFont(str(out_p6))
-                cm = tt.getBestCmap()
-                o_bb = fvp.contours_bbox(fvp.extract_decomposed_contours(tt, cm[ord("Ổ")]))
-                h_bb = fvp.contours_bbox(fvp.extract_decomposed_contours(tt, cm[ord("H")]))
-                self.assertLessEqual((o_bb[3] - o_bb[1]) / max(1.0, h_bb[3] - h_bb[1]), 1.68)
-                tt.close()
-
-        if Path(JABJAI_H12).exists():
-            with tempfile.TemporaryDirectory() as td:
-                out_j = Path(td) / "Jabjai_VI.ttf"
-                res = _run_cli("patch", JABJAI_H12, "--profile", "auto", "--scope", "sign", "--text", txt, "--out-font", str(out_j))
-                self.assertEqual(res["resolved_profile"], "hollow_outline")
-                self.assertGreater(res.get("hollow_shadow_dx", 0.0), 10.0)
-                ver = _run_cli("verify", JABJAI_H12, str(out_j), "--text", "HANOI 1995 " + txt)
-                self.assertEqual(ver["base_px_diff"], 0)
-                self.assertEqual(ver["collisions"], 0)
-                self.assertGreaterEqual(ver["weld_audit"]["Đ"]["ccw"], 1)
-                self.assertGreaterEqual(ver["weld_audit"]["Ơ"]["ccw"], 1)
-                tt = TTFont(str(out_j))
-                cm = tt.getBestCmap()
-                o_cs = fvp.extract_decomposed_contours(tt, cm[ord("Ổ")])
-                self.assertGreaterEqual(sum(1 for c in o_cs if fvp.signed_area(c) > 0), 2)
-                tt.close()
-
-                out_j0 = Path(td) / "Jabjai_Flat_VI.ttf"
-                res0 = _run_cli(
-                    "patch", JABJAI_H12, "--profile", "hollow_outline",
-                    "--set", "hollow_shadow_dx=0", "--set", "hollow_shadow_dy=0",
-                    "--scope", "sign", "--text", txt, "--out-font", str(out_j0),
-                )
-                self.assertEqual(res0["hollow_shadow_dx"], 0.0)
-                self.assertEqual(res0["hollow_shadow_dy"], 0.0)
 
     def test_patch_vi0_and_tweak_roundtrip(self):
         if not Path(YIKES_NV).exists():

@@ -1853,7 +1853,7 @@ def cmd_enrich_cc(args: argparse.Namespace) -> int:
     try:
         from typesetting_fonts import TypesettingFontsClient
     except ImportError:
-        skill_scripts = Path("/home/cuongba956/.gemini/config/skills/ass-studio/scripts")
+        skill_scripts = Path(__file__).resolve().parent
         if str(skill_scripts) not in sys.path:
             sys.path.insert(0, str(skill_scripts))
         from typesetting_fonts import TypesettingFontsClient
@@ -3234,7 +3234,7 @@ def _load_typesetting_client(password: str | None = None):
     try:
         from typesetting_fonts import TypesettingFontsClient, _compact_family_summary
     except ImportError:
-        skill_scripts = Path("/home/cuongba956/.gemini/config/skills/ass-studio/scripts")
+        skill_scripts = Path(__file__).resolve().parent
         if str(skill_scripts) not in sys.path:
             sys.path.insert(0, str(skill_scripts))
         from typesetting_fonts import TypesettingFontsClient, _compact_family_summary

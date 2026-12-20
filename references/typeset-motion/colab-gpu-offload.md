@@ -19,7 +19,7 @@ Máy local không có NVIDIA GPU chỉ chạy `libass`, `ffmpeg`, `ass_tools.py`
 |---|---|---|---|
 | `audio` | `colab_workers/audio_align_worker.py` | Tách BGM (`MelBandRoformer`) → `Silero VAD` → `Qwen3-ForcedAligner-0.6B` + `pyannote` (`advisory_only`) | `audio_evidence.json` (neo timing, **cấm** tự ghi đè `Actor`) |
 | `mesh-track` | `colab_workers/mesh_track_roto_worker.py` | Gieo lưới $N \times M$ track vải/da bằng `CoTracker3` FP16 (fallback CPU `cv2` PyrLK) | `mesh_track.json` → ăn thẳng vào `motion_studio.py tps-warp` / `per-char-warp` |
-| `roto` | `colab_workers/mesh_track_roto_worker.py` | `SAM 2.1` prompt điểm/box tách vật cản có nhớ theo thời gian | `masks/*.png` → ăn thẳng vào `shape_ops.py mask-to-ass` |
+| `roto` | `colab_workers/mesh_track_roto_worker.py` | `SAM 2.1` / `SAM 3` (`--text-prompt`) / `Grounded-SAM2` / `SAMURAI` (Kalman) / `MatAnyone 2` & chuỗi `sam2+matanyone` / `birefnet+matanyone` (hỗ trợ `--neg-points`, `--prompts-json`, `--objects`) | `roto_manifest.json` + `masks/*.png` + `alphas/*.png` → `object_clip.py segment --backend masks` |
 | `depth-surface` | `colab_workers/surface_depth_worker.py` | `Depth Anything V2` (Colab GPU) hoặc PNG depth 8/16-bit local (Blender/AE/Marigold/Metric3D) → point cloud + surface normals + lưới `(Nv, Nu)` | `surface_depth.json` (`ass-studio.surface-depth.v1`) → ăn thẳng vào `surface_warp.py project` (`surface: "depth_mesh"`) |
 | `ocr-sr` | `colab_workers/ocr_sr_sign_scan_worker.py` | `AnimeJaNai` / `Real-CUGAN` ONNX-GPU chỉ trên dải crop `--crop-roi` trước OCR | Ảnh crop nét → `ocr_worker.py` |
 | `sign-scan` | `colab_workers/ocr_sr_sign_scan_worker.py` | Quét frame cắt cảnh (`comic-text-detector` / `PP-OCRv5`) | `sign_candidates.json` |

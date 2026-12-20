@@ -70,7 +70,7 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
     },
     "ass_edit": {
         "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, or organize Actor taxonomy & Aegisub folds.",
-        "actions": ["inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "organize", "organize_lint", "inspect_folds", "strip_folds"],
+        "actions": ["inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds"],
     },
     "ass_visual": {
         "description": "Visual QA pipeline, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and preview burn.",
@@ -85,8 +85,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["inspect", "search", "match_font", "match_image", "vi_patch", "verify", "tweak"],
     },
     "ass_colab": {
-        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, ocr_sr, sign_scan, param_opt, embed, vector).",
-        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_ocr_sr", "run_sign_scan", "run_param_opt", "run_embed", "run_vector"],
+        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, depth_surface, ocr_sr, sign_scan, param_opt, embed, vector).",
+        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_param_opt", "run_embed", "run_vector"],
     },
 }
 
@@ -229,6 +229,7 @@ def dispatch_ass_qc(
     compare_baseline: str | None = None,
     allowed_fields: list[str] | None = None,
     skip_overflow: bool = False,
+    with_overflow: bool = False,
     style_prefix: str = "Dial",
     out_dir: str | None = None,
     strict: bool = False,
@@ -280,6 +281,8 @@ def dispatch_ass_qc(
             argv.extend(["--styles", styles])
         if out_dir:
             argv.extend(["--out-dir", out_dir])
+        if with_overflow:
+            argv.append("--with-overflow")
         if strict:
             argv.append("--fail-on-style-conflict")
         return _run_cli("studio_pipeline.py", argv, compact=compact)
@@ -343,6 +346,10 @@ def dispatch_ass_edit(
     fold_style: str = "aegisub",
     lang: str = "vi",
     preserve_dialogue_actor: bool = True,
+    group: str | None = None,
+    title: str | None = None,
+    lines: str | None = None,
+    collapsed: bool = True,
     strict: bool = False,
     force: bool = False,
     compact: bool = True,
@@ -388,6 +395,14 @@ def dispatch_ass_edit(
         if nest_subgroups:
             argv.append("--nest-subgroups")
         argv.append("--preserve-dialogue-actor" if preserve_dialogue_actor else "--no-preserve-dialogue-actor")
+        if force:
+            argv.append("--force")
+        return _run_cli("ass_organize.py", argv, compact=compact)
+    if action == "organize_wrap":
+        if not ass_path or not output_path or not group or not title or not lines:
+            return _err_json("missing_arg", "ass_path, output_path, group, title, and lines (START:END) are required for organize_wrap", field_path="$")
+        argv = ["wrap", ass_path, "--output", output_path, "--group", group, "--title", title, "--lines", lines, "--fold-style", fold_style]
+        argv.append("--collapsed" if collapsed else "--expanded")
         if force:
             argv.append("--force")
         return _run_cli("ass_organize.py", argv, compact=compact)
@@ -625,13 +640,13 @@ def dispatch_ass_motion(
             argv.extend(extra_args)
         return _run_cli("motion_studio.py", argv, compact=compact)
     if action == "surface_warp":
-        allowed_sub = ("mesh-track", "project", "adhere", "shade-fbf")
+        allowed_sub = ("diagnose", "mesh-track", "auto-ribbon", "project", "adhere", "shade-fbf")
         if not subcmd or subcmd not in allowed_sub:
             return _err_json("missing_arg", f"subcmd ({', '.join(allowed_sub)}) is required for surface_warp", field_path="$.subcmd")
         argv = [subcmd]
-        if spec_json and subcmd != "mesh-track":
+        if spec_json and subcmd not in ("diagnose", "mesh-track", "auto-ribbon"):
             argv.append(spec_json)
-        if output_ass and subcmd != "mesh-track":
+        if output_ass and subcmd not in ("diagnose", "mesh-track", "auto-ribbon"):
             argv.extend(["--output-ass", output_ass])
         if output_path:
             argv.extend(["--output", output_path])
@@ -641,13 +656,13 @@ def dispatch_ass_motion(
             argv.extend(extra_args)
         return _run_cli("surface_warp.py", argv, compact=compact)
     if action == "object_clip":
-        allowed_sub = ("probe", "segment", "apply", "qa")
+        allowed_sub = ("probe", "discover", "segment", "apply", "qa", "safe-zones")
         if not subcmd or subcmd not in allowed_sub:
             return _err_json("missing_arg", f"subcmd ({', '.join(allowed_sub)}) is required for object_clip", field_path="$.subcmd")
         argv = [subcmd]
-        if output_path and subcmd in ("segment", "apply"):
+        if output_path and subcmd in ("segment", "apply", "safe-zones"):
             argv.extend(["--output", output_path])
-        if force and subcmd in ("segment", "apply", "qa"):
+        if force and subcmd in ("discover", "segment", "apply", "qa"):
             argv.append("--force")
         if extra_args:
             argv.extend(extra_args)
@@ -808,6 +823,7 @@ def dispatch_ass_colab(
         "run_audio": "audio",
         "run_mesh_track": "mesh-track",
         "run_roto": "roto",
+        "run_depth_surface": "depth-surface",
         "run_ocr_sr": "ocr-sr",
         "run_sign_scan": "sign-scan",
         "run_param_opt": "param-opt",
@@ -846,6 +862,7 @@ def create_mcp_server():
         compare_baseline: str | None = None,
         allowed_fields: list[str] | None = None,
         skip_overflow: bool = False,
+        with_overflow: bool = False,
         style_prefix: str = "Dial",
         out_dir: str | None = None,
         strict: bool = False,
@@ -859,8 +876,8 @@ def create_mcp_server():
             action=action, ass_path=ass_path, ass_files=ass_files, font_dirs=font_dirs,
             cuts_json=cuts_json, cuts_ms=cuts_ms, styles=styles, max_vel_ratio=max_vel_ratio,
             compare_baseline=compare_baseline, allowed_fields=allowed_fields,
-            skip_overflow=skip_overflow, style_prefix=style_prefix, out_dir=out_dir,
-            strict=strict, before_path=before_path, after_path=after_path,
+            skip_overflow=skip_overflow, with_overflow=with_overflow, style_prefix=style_prefix,
+            out_dir=out_dir, strict=strict, before_path=before_path, after_path=after_path,
             style_fingerprint=style_fingerprint, probe=probe, compact=compact,
         )
 
@@ -889,6 +906,10 @@ def create_mcp_server():
         fold_style: str = "aegisub",
         lang: str = "vi",
         preserve_dialogue_actor: bool = True,
+        group: str | None = None,
+        title: str | None = None,
+        lines: str | None = None,
+        collapsed: bool = True,
         strict: bool = False,
         force: bool = False,
         compact: bool = True,
@@ -901,8 +922,9 @@ def create_mcp_server():
             prune_invisible=prune_invisible, coalesce_gradients=coalesce_gradients,
             max_px_err=max_px_err, verify_rgba=verify_rgba, report_path=report_path,
             nest_subgroups=nest_subgroups, fold_style=fold_style, lang=lang,
-            preserve_dialogue_actor=preserve_dialogue_actor, strict=strict,
-            force=force, compact=compact,
+            preserve_dialogue_actor=preserve_dialogue_actor,
+            group=group, title=title, lines=lines, collapsed=collapsed,
+            strict=strict, force=force, compact=compact,
         )
 
     @mcp2.tool(description=TOOL_CATALOG["ass_visual"]["description"])

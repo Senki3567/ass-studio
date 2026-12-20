@@ -1778,8 +1778,66 @@ def main(argv=None):
         agent_io = _AgentIOFallback
     for _sp in commands.choices.values():
         agent_io.add_compact_arg(_sp)
+        agent_io.add_schema_arg(_sp)
+
+    _ve_schemas = {
+        'times': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py times',
+            'required_args': ['manifest'],
+            'optional_flags': ['--ass-offset-ms', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py times frames/frames.json --compact',
+        },
+        'sheet': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py sheet',
+            'required_args': ['manifest', '--output'],
+            'optional_flags': ['--render-report', '--points-csv', '--ass-offset-ms', '--columns', '--width', '--roi', '--ruler-grid', '--motion-trail', '--som-marks', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py sheet frames/frames.json --render-report render.json --ruler-grid 100 --output evidence/ --compact',
+        },
+        'compare': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py compare',
+            'required_args': ['before', 'after', '--output'],
+            'optional_flags': ['--roi', '--auto-roi', '--ruler-grid', '--overlay-bbox', '--som-marks', '--hf-grain', '--native-crop', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py compare before.png after.png --auto-roi --ruler-grid 100 --output diff/ --compact',
+        },
+        'readability-check': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py readability-check',
+            'required_args': ['overlay', 'background'],
+            'optional_flags': ['--roi', '--min-delta-l', '--ring-px', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py readability-check overlay.png background.png --roi 100,80,400,200 --compact',
+        },
+        'seam-check': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py seam-check',
+            'required_args': ['ass', '--boundaries-ms'],
+            'optional_flags': ['--window-ms', '--size', '--font-dir', '--roi', '--max-mae', '--report', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py seam-check ep.ass --boundaries-ms 12000,15000 --size 1920x1080 --compact',
+        },
+        'blur-calib': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py blur-calib',
+            'required_args': ['--blurs'],
+            'optional_flags': ['--playres', '--size', '--storage-size', '--scaled-border', '--bar-width', '--target-sigma', '--report', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py blur-calib --blurs 0.5,1,2,4 --playres 1920x1080 --size 1920x1080 --compact',
+        },
+        'preview-burn': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py preview-burn',
+            'required_args': ['ass', '--video', '--out'],
+            'optional_flags': ['--font-dir', '--audit-frames', '--crop-out', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --out preview.mp4 --tonemap auto --compact',
+        },
+    }
+    _ve_tail = norm_argv[1:]
+    if norm_argv and norm_argv[0] in _ve_schemas and '--schema' in _ve_tail and set(_ve_tail).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(_ve_schemas[norm_argv[0]], compact=('--compact' in _ve_tail))
 
     args=parser.parse_args(norm_argv)
+    if getattr(args, 'schema', False) and args.command in _ve_schemas:
+        return agent_io.emit_schema(_ve_schemas[args.command], compact=args.compact)
     try:
         if args.command=='times':
             agent_io.emit_json(render_times(args.manifest,args.ass_offset_ms),compact=args.compact)

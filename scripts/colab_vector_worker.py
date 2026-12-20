@@ -17,6 +17,7 @@ import argparse
 import base64
 import ipaddress
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -24,9 +25,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Sequence
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
+_SCRIPT_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+for _cand_dir in (_SCRIPT_DIR, Path.cwd(), Path("/content")):
+    _cand_str = str(_cand_dir)
+    if _cand_dir.is_dir() and _cand_str not in sys.path:
+        sys.path.insert(0, _cand_str)
 
 from craft_bridge import convert_svg_to_ass
 
@@ -194,7 +197,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rem.add_argument("--save-svg", help="Optional path to save returned .svg")
     p_rem.add_argument("--normalize-svg", action="store_true")
 
-    args = parser.parse_args(argv)
+    if argv is None:
+        raw_env = os.environ.get("ASS_WORKER_ARGS", "").strip()
+        resolved_argv: Sequence[str] | None = None
+        if raw_env:
+            try:
+                parsed_env = json.loads(raw_env)
+                if isinstance(parsed_env, list):
+                    resolved_argv = [str(x) for x in parsed_env]
+            except json.JSONDecodeError:
+                resolved_argv = None
+        if resolved_argv is None:
+            resolved_argv = sys.argv[1:]
+    else:
+        resolved_argv = argv
+    args = parser.parse_args(resolved_argv)
     try:
         if args.command == "prepare":
             res = prepare_batch_manifest(args.input_dir, args.output)
