@@ -1651,10 +1651,40 @@ def run_auto_ribbon(
                 c_cy = float(np.mean(c_ctr[:, 1]))
                 return _cand_metrics(c_arc, c_top, c_cy), c_arc, c_top, c_cy
 
+            def _ribbon_mask_coverage(top_xy: np.ndarray, bot_xy: np.ndarray) -> float:
+                x0_m, y0_m = float(roi_xywh[0]), float(roi_xywh[1])
+                mh_m, mw_m = m_roi_i.shape[:2]
+                hits = []
+                for frac in (0.15, 0.50, 0.85):
+                    pts_xy = top_xy + frac * (bot_xy - top_xy)
+                    xs_m = np.clip(np.round(pts_xy[:, 0] - x0_m).astype(int), 0, mw_m - 1)
+                    ys_m = np.clip(np.round(pts_xy[:, 1] - y0_m).astype(int), 0, mh_m - 1)
+                    hits.append(float(np.mean(m_roi_i[ys_m, xs_m] > 0)))
+                return min(hits)
+
+            orig_top_arr = np.asarray(uf["top"], dtype=float)
+            orig_bot_arr = np.asarray(uf["bottom"], dtype=float)
+            orig_hit = _ribbon_mask_coverage(orig_top_arr, orig_bot_arr)
             orig_score = _cand_metrics(orig_arcs[i], orig_top_y[i], orig_ctr_y[i])
             best_score = orig_score
             chosen = None
             action = ""
+            has_arc_spike = any(r.startswith("arc_spike") for r in reasons)
+            has_ctr_spike = any(r.startswith("ctr_y_spike") for r in reasons)
+            ctr_ref_chk = 0.5 * (orig_ctr_y[i - 1] + orig_ctr_y[i + 1]) if is_interior else nbr_ctr
+            orig_ctr_err = abs(orig_ctr_y[i] - ctr_ref_chk)
+
+            def _accepts_fallback(cand_score: float, cand_arc: float, cand_cy: float, cand_hit: float, *, strict_arc: bool) -> bool:
+                if not (cand_score < best_score - 1.0 and cand_arc <= 1.28 * max(1.0, nbr_arc)):
+                    return False
+                if cand_hit < orig_hit - 0.03:
+                    return False
+                if strict_arc and not has_arc_spike and cand_arc > orig_arcs[i] * 1.05:
+                    return False
+                if strict_arc and has_ctr_spike and not has_arc_spike and abs(cand_cy - ctr_ref_chk) >= orig_ctr_err - 10.0:
+                    return False
+                return True
+
             # Step 1: retry medial with stronger morphological opening
             strong_open = min(45, max(int(bridge_open_px) * 2 + 5, 19) | 1)
             m_retry = _extract_ribbon_medial(
@@ -1662,21 +1692,24 @@ def run_auto_ribbon(
                 trim_ends=trim_f, bridge_open_px=strong_open,
             )
             if m_retry is not None:
-                r_score, r_arc, _, _ = _score_cand(m_retry[0], m_retry[1])
-                if r_score < best_score - 1.0 and r_arc <= 1.28 * max(1.0, nbr_arc):
+                r_score, r_arc, _, r_cy = _score_cand(m_retry[0], m_retry[1])
+                r_hit = _ribbon_mask_coverage(m_retry[0], m_retry[1])
+                if _accepts_fallback(r_score, r_arc, r_cy, r_hit, strict_arc=False):
                     best_score = r_score
                     chosen = (m_retry[0], m_retry[1], m_retry[2])
                     action = f"medial_open_{strong_open}"
 
-            # Step 2: clean fallback to `columns` ONLY if strictly better than best so far
+            # Step 2: clean fallback to `columns` ONLY if strictly better AND stays on the cloth mask
+            # (prevents flattening a genuine deep U-curve trough into a background-crossing chord).
             if chosen is None:
                 q_lo_i, q_hi_i = (2.0, 98.0) if uf["mask_mode_used"] in ("bright-cloth", "external") else (1.0, 99.0)
                 col_fb = _sample_dense_ribbon_from_mask(
                     m_roi_i, roi_xywh, cols=n_cols, q_low=q_lo_i, q_high=q_hi_i, spatial_smooth=spatial_smooth
                 )
                 if col_fb is not None:
-                    c_score, c_arc, _, _ = _score_cand(col_fb[0], col_fb[1])
-                    if c_score < best_score - 1.0 and c_arc <= 1.28 * max(1.0, nbr_arc):
+                    c_score, c_arc, _, c_cy = _score_cand(col_fb[0], col_fb[1])
+                    c_hit = _ribbon_mask_coverage(col_fb[0], col_fb[1])
+                    if _accepts_fallback(c_score, c_arc, c_cy, c_hit, strict_arc=True):
                         best_score = c_score
                         chosen = col_fb
                         action = "columns_fallback"
