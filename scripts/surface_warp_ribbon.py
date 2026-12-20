@@ -82,6 +82,10 @@ def evaluate_surface_quality_gate(*args, **kwargs):
     return _sw().evaluate_surface_quality_gate(*args, **kwargs)
 
 
+def detect_suspect_frames(*args, **kwargs):
+    return _sw().detect_suspect_frames(*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # 5. Automated Dense Ribbon Pipeline (`auto-ribbon`: dedup + extract + QA)
 # ---------------------------------------------------------------------------
@@ -1245,6 +1249,10 @@ def run_auto_ribbon(
     cols: int = 24,
     control_points_count: int = 5,
     export_spline_json: str | Path | None = None,
+    select_keyframes: bool = False,
+    min_keyframes: int = 5,
+    max_keyframes: int = 8,
+    keyframe_error_tol: float = 4.0,
     diff_thresh: float = 2.5,
     height_mode: str = "regularized",
     height_smooth: float = 0.22,
@@ -1913,6 +1921,7 @@ def run_auto_ribbon(
         "empty_frames": empty_indices,
         "outlier_fallback_count": len(outlier_fallback_frames),
     }
+    suspect_info = detect_suspect_frames(clean_frames, roi=[rx, ry, rw, rh])
     doc: dict[str, Any] = {
         "schema": "ass-studio.auto-ribbon.v1",
         "slug": safe_slug,
@@ -1934,6 +1943,8 @@ def run_auto_ribbon(
         "temporal_smooth": ts_win,
         "metrics": metrics,
         "quality_gate": evaluate_surface_quality_gate(metrics),
+        "suspect_frames": suspect_info["suspect_frames"],
+        "zoom_audit_cmd": suspect_info["zoom_audit_cmd"],
         "outlier_fallback_frames": outlier_fallback_frames,
         "frames": clean_frames,
     }
@@ -1964,6 +1975,14 @@ def run_auto_ribbon(
                 if not cf.get("empty") and cf.get("control_points")
             ],
         }
+        if select_keyframes and len(spline_doc["frames"]) >= 2:
+            spline_doc = sw_mod.select_spline_keyframes(
+                spline_doc,
+                min_keyframes=min_keyframes,
+                max_keyframes=max_keyframes,
+                error_tol_px=keyframe_error_tol,
+                control_points_count=cp_count,
+            )
         sp_out.write_text(json.dumps(spline_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         doc["spline_proposal"] = {
             "output": str(sp_out),
@@ -1971,6 +1990,8 @@ def run_auto_ribbon(
             "control_points_count": cp_count,
             "shot_height_px": spline_doc["height_px"],
         }
+        if "selection_summary" in spline_doc:
+            doc["spline_proposal"]["keyframe_selection"] = spline_doc["selection_summary"]
     if paint_over:
         doc["paint_over"] = {
             "enabled": True,

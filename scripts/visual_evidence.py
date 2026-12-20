@@ -1624,8 +1624,9 @@ def _save_all_unique_sheets(
     roi=None,
     zoom=None,
     grid_step=0,
-    max_panels_per_sheet=12,
+    max_panels_per_sheet=16,
     columns=2,
+    tile_width=320,
     force=False,
     protected=(),
 ):
@@ -1638,6 +1639,7 @@ def _save_all_unique_sheets(
     cols = max(1, min(4, int(columns)))
     gstep = max(0, int(grid_step or 0))
     explicit_zoom = None if zoom is None else max(1, min(8, int(zoom)))
+    max_sub_w = max(120, min(960, int(tile_width or 320)))
 
     chunks = [pairs[i:i + per_sheet] for i in range(0, len(pairs), per_sheet)]
     out_p = Path(out_path).resolve()
@@ -1692,8 +1694,7 @@ def _save_all_unique_sheets(
                     b_rgb = b_rgb.resize((tw, th), resample=resample_nn)
                     eff_z = explicit_zoom
                 else:
-                    # Keep each sub-tile crisp and compact (<= 480px wide) unless zoom was explicitly requested.
-                    max_sub_w = 480
+                    # Tier-1 overview budget: keep each sub-tile crisp and compact (default <= 320px wide) unless zoom was explicitly requested.
                     if r_rgb.width > max_sub_w:
                         scale = max_sub_w / float(r_rgb.width)
                         tw = max_sub_w
@@ -1761,7 +1762,7 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
                  matrix='auto', force=False, tonemap='off', tonemap_npl=100,
                  roi=None, zoom=None, grid_step=0, all_unique_sheet=None,
                  frames_json=None, frame_range=None, cadence_thresh=2.5,
-                 max_panels_per_sheet=12, sheet_cols=2):
+                 max_panels_per_sheet=16, sheet_cols=2, tile_width=320):
     ass_path = Path(ass_file).resolve()
     video_path = Path(video).resolve()
     out_path = Path(out).resolve() if out else None
@@ -1979,6 +1980,7 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
                     grid_step=eff_grid,
                     max_panels_per_sheet=max_panels_per_sheet,
                     columns=sheet_cols,
+                    tile_width=tile_width,
                     force=force,
                     protected=protected,
                 )
@@ -2234,8 +2236,9 @@ def main(argv=None):
     burn.add_argument('--frames-json',default=None,help='Optional frames.json / auto_ribbon.json / spline_fbf.json providing unique frame indices for --all-unique-sheet')
     burn.add_argument('--range',dest='frame_range',nargs=2,type=int,default=None,metavar=('START','END'),help='Optional inclusive 0-based frame range for cadence deduplication in --all-unique-sheet')
     burn.add_argument('--cadence-thresh',type=float,default=2.5,help='Mean abs RGB diff threshold for unique-frame cadence deduplication (default 2.5)')
-    burn.add_argument('--max-panels-per-sheet',type=int,default=12,help='Max [RAW|BURN] frame panels per sheet page before paginating (default 12)')
+    burn.add_argument('--max-panels-per-sheet',type=int,default=16,help='Max [RAW|BURN] frame panels per sheet page before paginating (default 16; fits 30-frame shots in 1-2 Tier-1 sheets)')
     burn.add_argument('--sheet-cols',type=int,default=2,help='Number of [RAW|BURN] panel columns per sheet page (1..4, default 2)')
+    burn.add_argument('--tile-width',type=int,default=320,help='Max sub-tile width in px for Tier-1 --all-unique-sheet overview (default 320; use --zoom 2 on --audit-frames for Tier-2)')
     burn.add_argument('--roi',default=None,metavar='X,Y,W,H',help='Optional ROI x,y,w,h to crop audit strip or all-unique-sheet around the sign/occluder')
     burn.add_argument('--zoom',type=int,default=None,help='Nearest-neighbor zoom factor for --crop-out / --all-unique-sheet (1..8; defaults to 2 for --crop-out when --roi is set)')
     burn.add_argument('--grid-step',type=int,default=0,help='Optional native pixel ruler grid step on --crop-out / --all-unique-sheet (0=off)')
@@ -2351,7 +2354,7 @@ def main(argv=None):
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'visual_evidence.py preview-burn',
             'required_args': ['ass', '--video', '--out|--crop-out|--all-unique-sheet'],
-            'optional_flags': ['--out', '--crop-out', '--all-unique-sheet', '--frames-json', '--range', '--cadence-thresh', '--max-panels-per-sheet', '--sheet-cols', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
+            'optional_flags': ['--out', '--crop-out', '--all-unique-sheet', '--frames-json', '--range', '--cadence-thresh', '--max-panels-per-sheet', '--sheet-cols', '--tile-width', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
             'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi 120,80,640,320 --all-unique-sheet qa_all.png --force --compact',
         },
         'ruler-crop': {
@@ -2423,7 +2426,8 @@ def main(argv=None):
                                 frames_json=args.frames_json,frame_range=args.frame_range,
                                 cadence_thresh=args.cadence_thresh,
                                 max_panels_per_sheet=args.max_panels_per_sheet,
-                                sheet_cols=args.sheet_cols)
+                                sheet_cols=args.sheet_cols,
+                                tile_width=args.tile_width)
             agent_io.emit_json(report,compact=args.compact)
         return 0
     except (ValueError,OSError,KeyError,TypeError,InvalidOperation,subprocess.CalledProcessError) as exc:

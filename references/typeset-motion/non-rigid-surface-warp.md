@@ -1,8 +1,30 @@
 # Mô Phỏng Bề Mặt Phức Tạp & Bám Bề Mặt FBF (Cong, Hình Cầu, Vải, Da Người)
 
-Playbook end-to-end cho các sign đặt lên bề mặt có độ cong hoặc biến dạng thay đổi theo từng frame (FBF): chai/lon/trụ/tay áo (`cylinder`), bóng/mũ bảo hiểm/má/bóng bay (`sphere`), vải phấp phới/quần áo/da người nhăn nheo (`tps` / `per-char`).
+## Quick-Start Hybrid 85/15 (Đọc 40 dòng đầu là đủ chạy)
 
-Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio.py` và `scripts/colab_workers/mesh_track_roto_worker.py`).
+> **Nguyên tắc tiết kiệm token**: Script lo ~85% công việc lặp bằng toán hình học phổ quát (`keyframe-select`, sàng lọc `suspect_frames` theo MAD, render Tầng 1 gọn). Agent chỉ tốn vision/output token soi và vá **~15% frame thật sự lệch** qua `--override-frames delta.json` (tuyệt đối không viết lại nguyên JSON 30 frame). Cần cờ chi tiết → `surface_warp.py <subcmd> --schema --compact`.
+
+```bash
+# 1. Đề xuất keyframe cực trị gọn (5–8 keyframes, 4–5 control_points/keyframe) + tự sàng lọc suspect_frames:
+python3 scripts/surface_warp.py auto-ribbon --frames-dir frames/ --roi x,y,w,h \
+  --control-points 5 --export-spline spline_kf.json --select-keyframes --force --compact
+# (Hoặc rút gọn từ JSON ribbon/spline có sẵn:)
+python3 scripts/surface_warp.py keyframe-select prop.json --min-keyframes 5 --max-keyframes 8 --output spline_kf.json --force --compact
+
+# 2. Biên dịch spline_fbf -> đọc ngay trường "suspect_frames" và "zoom_audit_cmd" trong JSON --compact:
+python3 scripts/surface_warp.py spline-fbf spec.json --output-ass cand.ass --force --compact
+
+# 3. Visual QA 2 tầng (Tầng 1: 1–2 ảnh tổng gọn tile 320px -> Tầng 2: zoom 2× chỉ đúng suspect_frames):
+python3 scripts/visual_evidence.py preview-burn cand.ass --video v.mkv --roi x,y,w,h \
+  --all-unique-sheet qa_tier1.png --force --compact
+# Chạy đúng lệnh `zoom_audit_cmd` trả về (ví dụ --audit-frames 57,102 --zoom 2 --crop-out qa_zoom2x.png)
+
+# 4. Vá cục bộ CHỈ các frame lệch bằng delta JSON (2–5 frame, giữ nguyên 100% frame còn lại):
+python3 scripts/surface_warp.py spline-fbf spec.json --override-frames delta.json --output-ass cand_v2.ass --force --compact
+```
+
+- **Mẫu `delta.json` tối thiểu**: `{"frames": [{"frame_index": 57, "control_points": [[x0,y0],[x1,y1],[x2,y2],[x3,y3]], "height_px": 48.0}]}`
+- **Luật chọn bề mặt nhanh**: phẳng 4 góc → `motion_studio.py quad-to-ass3d`; trụ/cầu → `surface_warp.py project` (`cylinder`/`sphere`); vải/khăn/bề mặt cong FBF → **`spline_fbf` (ưu tiên số 1)**; nếp gấp sâu đa chiều → `mesh-track` + `adhere`. Công cụ chính: `scripts/surface_warp.py`, `scripts/motion_studio.py`, `scripts/colab_workers/mesh_track_roto_worker.py`.
 
 ---
 

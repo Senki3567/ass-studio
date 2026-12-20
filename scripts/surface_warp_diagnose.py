@@ -290,6 +290,195 @@ def evaluate_surface_quality_gate(metrics: dict[str, Any] | None) -> dict[str, A
     }
 
 
+def _robust_median_and_mad(values: Sequence[float]) -> tuple[float, float]:
+    """Return (median, 1.4826 * MAD) using pure Python for zero-dep portability."""
+    if not values:
+        return 0.0, 0.0
+    xs = sorted(float(v) for v in values)
+    n = len(xs)
+    mid = n // 2
+    med = xs[mid] if (n % 2 == 1) else 0.5 * (xs[mid - 1] + xs[mid])
+    devs = sorted(abs(x - med) for x in xs)
+    mad_raw = devs[mid] if (n % 2 == 1) else 0.5 * (devs[mid - 1] + devs[mid])
+    return med, 1.4826 * mad_raw
+
+
+def detect_suspect_frames(
+    frames: Sequence[dict[str, Any]],
+    *,
+    roi: Sequence[float] | str | None = None,
+    output_ass: str | Path | None = None,
+    video_hint: str = "<video>",
+) -> dict[str, Any]:
+    """Universal shot-relative geometric outlier screening (Hybrid 85/15).
+
+    Flags only frames deviating significantly on 3 pure geometric signals:
+      1. endpoint_bend_deg (sharp endpoint hook / bend angle)
+      2. delta_center_px   (abrupt midpoint jump vs linear neighbor motion via MAD)
+      3. delta_arc_ratio   (anomalous arc-length contraction/expansion vs shot median via MAD)
+    """
+    sw_mod = _sw()
+    records: list[dict[str, Any]] = []
+    for idx, fr in enumerate(frames or []):
+        if not isinstance(fr, dict) or fr.get("empty", False):
+            continue
+        pts_raw = fr.get("centerline") or fr.get("control_points")
+        if pts_raw is None and fr.get("top") and fr.get("bottom"):
+            top_l = fr["top"]
+            bot_l = fr["bottom"]
+            n_p = min(len(top_l), len(bot_l))
+            pts_raw = [[0.5 * (float(top_l[k][0]) + float(bot_l[k][0])), 0.5 * (float(top_l[k][1]) + float(bot_l[k][1]))] for k in range(n_p)]
+        if not pts_raw or len(pts_raw) < 2:
+            continue
+        pts = [(float(p[0]), float(p[1])) for p in pts_raw]
+        arc_len = sum(math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1))
+        # Midpoint along arc length
+        cx, cy = pts[len(pts) // 2]
+        if arc_len > 1e-6:
+            half_s = 0.5 * arc_len
+            acc = 0.0
+            for k in range(len(pts) - 1):
+                seg = math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+                if acc + seg >= half_s and seg > 1e-9:
+                    u = (half_s - acc) / seg
+                    cx = pts[k][0] + u * (pts[k + 1][0] - pts[k][0])
+                    cy = pts[k][1] + u * (pts[k + 1][1] - pts[k][1])
+                    break
+                acc += seg
+        bend_deg = float(fr.get("endpoint_bend_deg")) if fr.get("endpoint_bend_deg") is not None else float(
+            sw_mod._compute_centerline_endpoint_bend_deg(pts)
+        )
+        f_id = fr.get("frame_index")
+        if f_id is None:
+            f_id = fr.get("frame_index_0based", idx)
+        records.append({
+            "f": int(f_id),
+            "time_ms": int(fr.get("time_ms", 0)),
+            "arc_len": arc_len,
+            "cx": cx,
+            "cy": cy,
+            "bend_deg": bend_deg,
+        })
+
+    if not records:
+        return {
+            "suspect_frames": [],
+            "suspect_frame_indices": [],
+            "zoom_audit_cmd": None,
+            "stats": {"frame_count": 0},
+        }
+
+    n = len(records)
+    med_arc, _ = _robust_median_and_mad([r["arc_len"] for r in records])
+    arc_ratios = [(r["arc_len"] / med_arc) if med_arc > 1e-6 else 1.0 for r in records]
+    arc_devs = [abs(ar - 1.0) for ar in arc_ratios]
+    med_arc_dev, mad_arc_dev = _robust_median_and_mad(arc_devs)
+    med_bend, mad_bend = _robust_median_and_mad([r["bend_deg"] for r in records])
+
+    # Bilateral linear-trend residual: a clean frame agrees with at least one side's
+    # local linear extrapolation (left or right), eliminating 1-frame spike bleeding onto neighbors,
+    # whereas an actual 1-frame or 2-frame jump disagrees with BOTH sides simultaneously.
+    steps = [
+        math.hypot(records[i + 1]["cx"] - records[i]["cx"], records[i + 1]["cy"] - records[i]["cy"])
+        for i in range(n - 1)
+    ]
+    med_step, _ = _robust_median_and_mad(steps) if steps else (0.0, 0.0)
+    med_vx, _ = _robust_median_and_mad([records[i + 1]["cx"] - records[i]["cx"] for i in range(n - 1)]) if n >= 2 else (0.0, 0.0)
+    med_vy, _ = _robust_median_and_mad([records[i + 1]["cy"] - records[i]["cy"] for i in range(n - 1)]) if n >= 2 else (0.0, 0.0)
+    delta_centers: list[float] = [0.0] * n
+    for i in range(n):
+        preds: list[tuple[float, float]] = []
+        if i >= 2:
+            preds.append((
+                2.0 * records[i - 1]["cx"] - records[i - 2]["cx"],
+                2.0 * records[i - 1]["cy"] - records[i - 2]["cy"],
+            ))
+        if i + 2 < n:
+            preds.append((
+                2.0 * records[i + 1]["cx"] - records[i + 2]["cx"],
+                2.0 * records[i + 1]["cy"] - records[i + 2]["cy"],
+            ))
+        if i == 1 and n >= 5:
+            # Guard i=1 against spikes near the start using shot-median velocity anchored at frame 0
+            preds.append((records[0]["cx"] + med_vx, records[0]["cy"] + med_vy))
+        elif i == n - 2 and n >= 5:
+            # Guard i=n-2 against spikes near the end using shot-median velocity anchored at last frame
+            preds.append((records[n - 1]["cx"] - med_vx, records[n - 1]["cy"] - med_vy))
+        if preds:
+            delta_centers[i] = min(
+                math.hypot(records[i]["cx"] - px, records[i]["cy"] - py)
+                for px, py in preds
+            )
+        elif 0 < i < n - 1:
+            mx = 0.5 * (records[i - 1]["cx"] + records[i + 1]["cx"])
+            my = 0.5 * (records[i - 1]["cy"] + records[i + 1]["cy"])
+            delta_centers[i] = math.hypot(records[i]["cx"] - mx, records[i]["cy"] - my)
+        elif n >= 3:
+            adj = 1 if i == 0 else n - 2
+            step_i = math.hypot(records[i]["cx"] - records[adj]["cx"], records[i]["cy"] - records[adj]["cy"])
+            delta_centers[i] = max(0.0, step_i - med_step)
+
+    interior_dc = [delta_centers[i] for i in range(1, n - 1)] if n >= 3 else delta_centers
+    med_dc, mad_dc = _robust_median_and_mad(interior_dc)
+
+    dc_thresh = min(85.0, max(35.0, med_dc + max(25.0, 4.0 * mad_dc)))
+    if n < 5:
+        dc_thresh = max(dc_thresh, 85.0)
+    arc_dev_thresh = min(0.35, max(0.22, med_arc_dev + max(0.18, 4.0 * mad_arc_dev)))
+    bend_robust_thresh = med_bend + max(15.0, 3.5 * mad_bend)
+
+    suspects: list[dict[str, Any]] = []
+    for i, r in enumerate(records):
+        reasons: list[str] = []
+        bend = r["bend_deg"]
+        if bend > 35.0 or (n >= 5 and bend > 25.0 and bend > bend_robust_thresh):
+            reasons.append(f"endpoint_bend_{int(round(bend))}deg")
+
+        dc = delta_centers[i]
+        if dc > dc_thresh:
+            reasons.append(f"center_jump_{int(round(dc))}px")
+
+        ar = arc_ratios[i]
+        adev = arc_devs[i]
+        if adev > arc_dev_thresh or ar < 0.65 or ar > 1.38:
+            reasons.append(f"arc_jump_{ar:.2f}x")
+
+        if reasons:
+            suspects.append({
+                "f": r["f"],
+                "why": ",".join(reasons),
+            })
+
+    suspect_ids = [s["f"] for s in suspects]
+    zoom_cmd = None
+    if suspect_ids:
+        ass_arg = str(output_ass) if output_ass else "<candidate.ass>"
+        roi_str = "X,Y,W,H"
+        if isinstance(roi, str) and roi.strip():
+            roi_str = roi.strip()
+        elif isinstance(roi, (list, tuple)) and len(roi) == 4:
+            roi_str = ",".join(str(int(round(float(v)))) for v in roi)
+        f_csv = ",".join(str(fid) for fid in suspect_ids[:20])
+        zoom_cmd = (
+            f"python3 scripts/visual_evidence.py preview-burn {ass_arg} {video_hint} "
+            f"--audit-frames {f_csv} --roi {roi_str} --zoom 2 --crop-out qa_suspect_zoom2x.png --force --compact"
+        )
+
+    return {
+        "suspect_frames": suspects,
+        "suspect_frame_indices": suspect_ids,
+        "zoom_audit_cmd": zoom_cmd,
+        "stats": {
+            "frame_count": n,
+            "median_arc_px": round(med_arc, 2),
+            "median_endpoint_bend_deg": round(med_bend, 2),
+            "median_center_delta_px": round(med_dc, 2),
+            "mad_center_delta_px": round(mad_dc, 2),
+            "mad_arc_dev": round(mad_arc_dev, 4),
+        },
+    }
+
+
 def _recommend_surface_strategy(
     metrics: dict[str, Any],
     *,

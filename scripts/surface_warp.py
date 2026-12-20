@@ -1328,6 +1328,278 @@ def _interp_spline_frame(kf_a: dict[str, Any], kf_b: dict[str, Any], u: float, *
     }
 
 
+def _resample_control_points_k(pts_raw, k: int) -> list[list[float]]:
+    """Resample a polyline or control-point list to exactly k evenly spaced [x, y] points."""
+    np = _numpy()
+    pts = np.asarray(pts_raw, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 2:
+        raise ValueError(f"control_points requires shape (K>=2, 2); got {pts.shape}")
+    k_int = max(2, min(9, int(k)))
+    if pts.shape[0] == k_int:
+        return [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
+    diffs = np.diff(pts, axis=0)
+    seg = np.linalg.norm(diffs, axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    total = float(s[-1])
+    if total < 1e-6:
+        return [[round(float(pts[0, 0]), 2), round(float(pts[0, 1]), 2)] for _ in range(k_int)]
+    sk = np.linspace(0.0, total, k_int)
+    xk = np.interp(sk, s, pts[:, 0])
+    yk = np.interp(sk, s, pts[:, 1])
+    return [[round(float(x), 2), round(float(y), 2)] for x, y in zip(xk, yk)]
+
+
+def select_spline_keyframes(
+    source: dict[str, Any] | Sequence[dict[str, Any]],
+    *,
+    min_keyframes: int = 5,
+    max_keyframes: int = 8,
+    error_tol_px: float = 4.0,
+    control_points_count: int = 5,
+    spline_basis: str = "natural_cubic",
+) -> dict[str, Any]:
+    """Select compact extremum keyframes (default 5-8) from a dense ribbon/spline sequence.
+
+    Uses pure geometric greedy max-interpolation-error selection in control-point space
+    (generalized Ramer-Douglas-Peucker with `_interp_spline_frame`), producing an editable
+    keyframe-first `ass-studio.spline-fbf.v1` document that keeps full frame timing in `frames`
+    and stores coordinates ONLY on the selected `spline_keyframes`.
+    """
+    np = _numpy()
+    meta = source if isinstance(source, dict) else {}
+    raw_frames = (
+        meta.get("spline_keyframes")
+        if isinstance(meta, dict) and meta.get("spline_keyframes") and not (
+            meta.get("frames") and any(
+                isinstance(f, dict) and (f.get("control_points") is not None or f.get("centerline") is not None or f.get("top") is not None)
+                for f in meta.get("frames", [])
+            )
+        )
+        else (meta.get("frames") if isinstance(meta, dict) else list(source))
+    ) or []
+
+    cp_k = max(3, min(9, int(control_points_count)))
+    basis = str(spline_basis or meta.get("spline_basis") or "natural_cubic").lower()
+    schedule: list[dict[str, Any]] = []
+    valid_recs: list[dict[str, Any]] = []
+    h_vals: list[float] = []
+
+    for idx, fr in enumerate(raw_frames):
+        if not isinstance(fr, dict) or fr.get("empty", False):
+            continue
+        fi = fr.get("frame_index")
+        if fi is None:
+            fi = fr.get("frame_index_0based", idx)
+        t0 = int(fr.get("time_ms", idx * 42))
+        t1 = int(fr.get("end_ms", t0 + 42))
+        sched_entry = {"frame_index": int(fi), "time_ms": t0, "end_ms": t1}
+        schedule.append(sched_entry)
+
+        cp = fr.get("control_points")
+        if cp is None and fr.get("centerline") is not None:
+            cp = _fit_control_points_from_centerline(fr["centerline"], n_points=cp_k)
+        elif cp is None and fr.get("top") is not None and fr.get("bottom") is not None:
+            t_arr = np.asarray(fr["top"], dtype=float)
+            b_arr = np.asarray(fr["bottom"], dtype=float)
+            cp = _fit_control_points_from_centerline(0.5 * (t_arr + b_arr), n_points=cp_k)
+        if cp is None:
+            continue
+        cp_norm = _resample_control_points_k(cp, cp_k)
+        h_raw = fr.get("height_px", fr.get("height_median", fr.get("height")))
+        if h_raw is not None:
+            h_f = float(np.median(h_raw)) if np.ndim(h_raw) > 0 else float(h_raw)
+        else:
+            h_f = float(meta.get("height_px") or 80.0)
+        h_vals.append(h_f)
+        valid_recs.append({
+            "frame_index": int(fi),
+            "time_ms": t0,
+            "end_ms": t1,
+            "control_points": cp_norm,
+            "height_px": round(h_f, 2),
+        })
+
+    if not valid_recs:
+        raise ValueError("keyframe-select found no frames with control_points, centerline, or top/bottom geometry")
+
+    med_h = float(np.median(h_vals)) if h_vals else 80.0
+    n = len(valid_recs)
+    k_min = max(2, int(min_keyframes))
+    k_max = max(k_min, int(max_keyframes))
+    tol = max(0.0, float(error_tol_px))
+
+    def _interp_err(sel_sorted: list[int]) -> tuple[list[float], int, float]:
+        errs = [0.0] * n
+        best_i = -1
+        best_e = -1.0
+        for s_idx in range(len(sel_sorted) - 1):
+            a = sel_sorted[s_idx]
+            b = sel_sorted[s_idx + 1]
+            ra, rb = valid_recs[a], valid_recs[b]
+            ta, tb = float(ra["time_ms"]), float(rb["time_ms"])
+            for i in range(a + 1, b):
+                ti = float(valid_recs[i]["time_ms"])
+                u = (ti - ta) / (tb - ta) if (tb - ta) > 1e-6 else (i - a) / float(b - a)
+                pred = _interp_spline_frame(ra, rb, u, default_height=med_h, spline_basis=basis)
+                pa = np.asarray(valid_recs[i]["control_points"], dtype=float)
+                pp = np.asarray(pred["control_points"], dtype=float)
+                err = float(np.max(np.linalg.norm(pa - pp, axis=1)))
+                errs[i] = err
+                if err > best_e:
+                    best_e = err
+                    best_i = i
+        return errs, best_i, max(0.0, best_e)
+
+    if n <= 2:
+        selected = list(range(n))
+    else:
+        selected = [0, n - 1]
+        while len(selected) < min(k_max, n):
+            _, best_i, best_e = _interp_err(selected)
+            if best_i < 0:
+                break
+            if len(selected) >= k_min and best_e <= tol:
+                break
+            selected.append(best_i)
+            selected.sort()
+
+    final_errs, _, max_err = _interp_err(selected)
+    mean_err = float(np.mean(final_errs)) if final_errs else 0.0
+    selected_kfs = [valid_recs[i] for i in selected]
+
+    out_doc: dict[str, Any] = {
+        "schema": "ass-studio.spline-fbf.v1",
+        "surface": "spline_fbf",
+        "keyframe_mode": "selected_extrema",
+        "slug": meta.get("slug", "spline"),
+        "anchor": meta.get("anchor", "center"),
+        "scale_mode": meta.get("scale_mode", "uniform_height"),
+        "spline_basis": basis,
+        "height_px": round(med_h, 2),
+        "control_points_count": cp_k,
+        "frames": schedule,
+        "spline_keyframes": selected_kfs,
+        "selection_summary": {
+            "source_frame_count": n,
+            "selected_keyframe_count": len(selected_kfs),
+            "selected_frame_indices": [kf["frame_index"] for kf in selected_kfs],
+            "compression_ratio": round(len(selected_kfs) / float(n), 4),
+            "max_interp_error_px": round(max_err, 3),
+            "mean_interp_error_px": round(mean_err, 3),
+        },
+    }
+    if meta.get("image_size") is not None:
+        out_doc["image_size"] = meta["image_size"]
+    if meta.get("roi") is not None:
+        out_doc["roi"] = meta["roi"]
+    for passthrough in ("render_mode", "drawing", "text", "font", "fontsize", "lock_shot_height", "prefix_tags", "layer", "style", "actor"):
+        if meta.get(passthrough) is not None:
+            out_doc[passthrough] = meta[passthrough]
+    return out_doc
+
+
+def _normalize_override_entries(overrides_doc: Any) -> list[dict[str, Any]]:
+    """Parse flexible --override-frames delta JSON into a normalized list of override dicts."""
+    if overrides_doc is None:
+        return []
+    if isinstance(overrides_doc, (str, Path)):
+        overrides_doc = json.loads(Path(overrides_doc).read_text(encoding="utf-8"))
+    if isinstance(overrides_doc, list):
+        raw_list = overrides_doc
+    elif isinstance(overrides_doc, dict):
+        if isinstance(overrides_doc.get("override_frames"), list):
+            raw_list = overrides_doc["override_frames"]
+        elif isinstance(overrides_doc.get("frames"), list):
+            raw_list = overrides_doc["frames"]
+        elif isinstance(overrides_doc.get("overrides"), list):
+            raw_list = overrides_doc["overrides"]
+        elif isinstance(overrides_doc.get("spline_keyframes"), list):
+            raw_list = overrides_doc["spline_keyframes"]
+        else:
+            raw_list = []
+            for k, v in overrides_doc.items():
+                if isinstance(v, dict) and str(k).lstrip("-").isdigit():
+                    item = dict(v)
+                    item.setdefault("frame_index", int(k))
+                    raw_list.append(item)
+    else:
+        raise ValueError("override_frames must be a JSON object, list, or path to a JSON file")
+
+    norm: list[dict[str, Any]] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        if "frame_index" not in item:
+            if "frame_index_0based" in item:
+                item["frame_index"] = int(item["frame_index_0based"])
+            elif "f" in item:
+                item["frame_index"] = int(item["f"])
+        else:
+            item["frame_index"] = int(item["frame_index"])
+        norm.append(item)
+    return norm
+
+
+def _merge_keyframe_overrides(
+    kfs: list[dict[str, Any]],
+    override_entries: Sequence[dict[str, Any]],
+    schedule_frames: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Apply delta frame overrides cleanly without mutating untouched frames."""
+    if not override_entries:
+        return kfs, []
+    merged = [dict(k) for k in kfs]
+    sched_by_fi = {int(fr["frame_index"]): fr for fr in schedule_frames if fr.get("frame_index") is not None}
+    applied: list[Any] = []
+    geom_keys = (
+        "control_points", "height_px", "centerline", "top", "bottom",
+        "height", "normals", "grid_4x4", "grid_mesh",
+    )
+
+    for ov in override_entries:
+        ov_fi = ov.get("frame_index")
+        ov_t = ov.get("time_ms")
+        if ov_t is None and ov_fi is not None and int(ov_fi) in sched_by_fi:
+            ov_t = int(sched_by_fi[int(ov_fi)]["time_ms"])
+
+        match_idx = None
+        for idx, kf in enumerate(merged):
+            kf_fi = kf.get("frame_index", kf.get("frame_index_0based"))
+            if ov_fi is not None and kf_fi is not None and int(kf_fi) == int(ov_fi):
+                match_idx = idx
+                break
+        if match_idx is None and ov_t is not None:
+            for idx, kf in enumerate(merged):
+                if kf.get("time_ms") is not None and abs(float(kf["time_ms"]) - float(ov_t)) <= 2.0:
+                    match_idx = idx
+                    break
+
+        if match_idx is not None:
+            upd = dict(merged[match_idx])
+            for gk in geom_keys:
+                if gk in ov and ov[gk] is not None:
+                    upd[gk] = ov[gk]
+            # If control_points were overridden on an entry that also carried stale centerline/endpoint_bend_deg, clear stale cached fields
+            if "control_points" in ov and ov["control_points"] is not None:
+                upd.pop("centerline", None)
+                upd.pop("endpoint_bend_deg", None)
+            merged[match_idx] = upd
+        else:
+            if ov_t is None:
+                raise ValueError(f"override_frames entry {ov!r} could not be matched to any frame_index or time_ms")
+            new_kf = dict(ov)
+            new_kf["time_ms"] = int(ov_t)
+            if ov_fi is not None and int(ov_fi) in sched_by_fi:
+                new_kf.setdefault("end_ms", int(sched_by_fi[int(ov_fi)]["end_ms"]))
+            merged.append(new_kf)
+
+        applied.append(int(ov_fi) if ov_fi is not None else int(ov_t))
+
+    merged.sort(key=lambda k: float(k.get("time_ms", 0)))
+    return merged, applied
+
+
 def _point_in_poly_even_odd(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
     inside = False
     n = len(poly)
@@ -2056,6 +2328,16 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         if spec.get("v_scale") is not None
         else (0.78 if (loaded_spline_doc and loaded_spline_doc.get("schema") == "ass-studio.auto-ribbon.v1") else 1.0)
     )
+    override_entries = _normalize_override_entries(spec.get("override_frames"))
+    override_frames_applied: list[Any] = []
+
+    if surface == "bicubic_fbf" and override_entries and grid_kfs:
+        grid_kfs, override_frames_applied = _merge_keyframe_overrides(grid_kfs, override_entries, frames)
+    if surface == "dense_mesh" and override_entries and dense_kfs:
+        dense_kfs, override_frames_applied = _merge_keyframe_overrides(dense_kfs, override_entries, frames)
+    if surface == "ribbon_fbf" and override_entries and ribbon_kfs:
+        ribbon_kfs, override_frames_applied = _merge_keyframe_overrides(ribbon_kfs, override_entries, frames)
+
     if surface == "spline_fbf":
         raw_skfs = spec.get("spline_keyframes") or spec.get("keyframes")
         if not raw_skfs and spec.get("frames") and any(
@@ -2064,7 +2346,10 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         ):
             raw_skfs = [f for f in spec["frames"] if not f.get("empty", False)]
         if not raw_skfs and loaded_spline_doc is not None:
-            src_list = loaded_spline_doc.get("frames") or loaded_spline_doc.get("spline_keyframes") or []
+            src_list = loaded_spline_doc.get("spline_keyframes") or [
+                rf for rf in (loaded_spline_doc.get("frames") or [])
+                if isinstance(rf, dict) and (rf.get("control_points") is not None or rf.get("centerline") is not None)
+            ]
             raw_skfs = []
             for rf in src_list:
                 if rf.get("empty", False):
@@ -2084,6 +2369,8 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         if not raw_skfs:
             raise ValueError("spline_fbf requires 'spline_json', 'spline_keyframes', 'frames' with 'control_points', or top-level 'control_points'")
         spline_kfs = sorted(raw_skfs, key=lambda k: float(k.get("time_ms", 0)))
+        if override_entries:
+            spline_kfs, override_frames_applied = _merge_keyframe_overrides(spline_kfs, override_entries, frames)
         if spline_lock_height:
             h_vals = [
                 float(np.median(kf["height_px"])) if np.ndim(kf["height_px"]) > 0 else float(kf["height_px"])
@@ -2620,6 +2907,41 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
             depth_jump_ratio_max = round(max(ratios), 4)
             proj_gate_metrics["culled_depth_jump_ratio"] = depth_jump_ratio_max
 
+    # Universal shot-relative geometric outlier screening (Hybrid 85/15 suspect_frames)
+    suspect_info: dict[str, Any] = {
+        "suspect_frames": [],
+        "suspect_frame_indices": [],
+        "zoom_audit_cmd": None,
+    }
+    roi_hint = spec.get("roi") or (loaded_spline_doc or {}).get("roi") or (loaded_ribbon_doc or {}).get("roi")
+    if surface == "spline_fbf" and spline_kfs:
+        eval_frames_for_suspect: list[dict[str, Any]] = []
+        for fr in frames:
+            t0_s = float(fr["time_ms"])
+            # Evaluate interpolated spline control points at each scheduled frame
+            if len(spline_kfs) == 1 or t0_s <= float(spline_kfs[0].get("time_ms", 0)):
+                kf_e = spline_kfs[0]
+            elif t0_s >= float(spline_kfs[-1].get("time_ms", 0)):
+                kf_e = spline_kfs[-1]
+            else:
+                kf_e = spline_kfs[-1]
+                for a, b in zip(spline_kfs[:-1], spline_kfs[1:]):
+                    ta, tb = float(a.get("time_ms", 0)), float(b.get("time_ms", 0))
+                    if ta <= t0_s <= tb:
+                        u = (t0_s - ta) / max(1e-9, tb - ta)
+                        kf_e = _interp_spline_frame(a, b, u, default_height=spline_default_h, spline_basis=spline_basis)
+                        break
+            eval_frames_for_suspect.append({
+                "frame_index": int(fr["frame_index"]),
+                "time_ms": int(fr["time_ms"]),
+                "control_points": kf_e.get("control_points", kf_e.get("centerline")),
+            })
+        suspect_info = detect_suspect_frames(eval_frames_for_suspect, roi=roi_hint)
+        if spline_bend_max_seen > 0.0:
+            proj_gate_metrics["max_endpoint_bend_deg"] = round(spline_bend_max_seen, 2)
+    elif surface == "ribbon_fbf" and ribbon_kfs:
+        suspect_info = detect_suspect_frames(ribbon_kfs, roi=roi_hint)
+
     out_proj: dict[str, Any] = {
         "schema": "ass-studio.surface-project.v1",
         "surface": surface,
@@ -2636,9 +2958,15 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         "budget_exceeded": budget_exceeded,
         "warnings": warnings,
         "quality_gate": evaluate_surface_quality_gate(proj_gate_metrics),
+        "suspect_frames": suspect_info["suspect_frames"],
+        "zoom_audit_cmd": suspect_info["zoom_audit_cmd"],
         "events": events,
         "lines": [e["ass_line"] for e in events],
     }
+    if override_frames_applied:
+        out_proj["override_frames_applied"] = override_frames_applied
+        out_proj["override_count"] = len(override_frames_applied)
+        out_proj["override_ratio"] = round(len(override_frames_applied) / float(max(1, len(frames))), 4)
     if surface == "spline_fbf":
         proj_gate_metrics["max_endpoint_bend_deg"] = round(spline_bend_max_seen, 2)
         out_proj["spline_basis"] = spline_basis
@@ -3741,6 +4069,7 @@ from surface_warp_ribbon import (  # noqa: E402
 )
 from surface_warp_diagnose import (  # noqa: E402
     _recommend_surface_strategy,
+    detect_suspect_frames,
     evaluate_surface_quality_gate,
     run_diagnose_surface,
 )
@@ -3806,7 +4135,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.auto-ribbon.v1",
         "required_args": ["--frames-dir"],
         "optional_flags": [
-            "--frames-json", "--range", "--roi", "--mask-mode", "--mask-dir", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--control-points", "--export-spline", "--diff-thresh",
+            "--frames-json", "--range", "--roi", "--mask-mode", "--mask-dir", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--control-points", "--export-spline", "--select-keyframes", "--min-keyframes", "--max-keyframes", "--keyframe-error-tol", "--diff-thresh",
             "--height-mode", "--height-smooth", "--max-height-ratio", "--spatial-smooth",
             "--temporal-smooth", "--max-temporal-disp", "--cloth-lum-min", "--cloth-sat-max",
             "--ink-lum-max", "--ink-sat-max", "--paint-over", "--paint-over-ass",
@@ -3826,6 +4155,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "cols": 24,
             "control_points": 5,
             "export_spline": "spline_proposal.json",
+            "select_keyframes": True,
             "height_mode": "regularized",
             "max_height_ratio": 1.2,
             "qa_sheet": "auto_ribbon_qa.png",
@@ -3833,7 +4163,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "output": "auto_ribbon.json",
         },
         "notes": {
-            "proposal_role": "Treat auto-ribbon as an initial proposal generator: inspect all-unique-sheet / qa-sheet, then edit compact 3-5 control_points in --export-spline and render cleanly via `surface_warp.py spline-fbf`.",
+            "proposal_role": "Treat auto-ribbon as an initial proposal generator: inspect suspect_frames + all-unique-sheet / qa-sheet, then patch only bad frames via --override-frames or edit 5-8 keyframes from --select-keyframes and render cleanly via `surface_warp.py spline-fbf`.",
             "mask_mode": "auto | bright-cloth | ink-band | source-text (multi-scale stroke morphology for colored/patterned surfaces) | external (uses --mask-dir from SAM2/MatAnyone).",
             "extract_mode": "Default 'medial' extracts the intrinsic curved skeleton spine (Zhang-Suen + weighted geodesic path + corner-Y pruning + perpendicular ray-cast) for U-shaped/tilted ribbons; 'columns' keeps legacy vertical x-slicing for axis-aligned horizontal banners.",
             "bridge_open_px": "Default 5 (adaptive for thick ribbons; 0 disables). Applies morphological opening + core-CC retention before skeletonization to sever thin bridges, plus temporal continuity outlier guard.",
@@ -3843,15 +4173,37 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
             "temporal_smooth": "Default 1 (off) for snappy 3s anime jumps; when >1, motion-adaptive blending only merges frames shifting <= --max-temporal-disp px.",
         },
     },
+    "keyframe-select": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "surface_warp.py keyframe-select",
+        "output_schema": "ass-studio.spline-fbf.v1",
+        "required_args": ["input_json"],
+        "optional_flags": [
+            "--min-keyframes", "--max-keyframes", "--error-tol-px", "--control-points",
+            "--spline-basis", "--output", "--force", "--compact",
+        ],
+        "minimal_example": {
+            "input_json": "spline_proposal.json",
+            "min_keyframes": 5,
+            "max_keyframes": 8,
+            "error_tol_px": 4.0,
+            "control_points": 5,
+            "output": "spline_keyframes.json",
+        },
+        "notes": {
+            "purpose": "Reduces a dense 20-60 frame ribbon/spline JSON into 5-8 extremum keyframes (`spline_keyframes`) while keeping exact per-frame timing in `frames` for smooth `_interp_spline_frame` playback (Hybrid 85/15).",
+        },
+    },
     "spline-fbf": {
         "schema": "ass-studio.cli-schema.v1",
         "command": "surface_warp.py spline-fbf",
         "output_schema": "ass-studio.surface-project.v1",
         "required_args": ["spec_json"],
-        "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
+        "optional_flags": ["--override-frames", "--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
             "spline_json": "Path to editable ass-studio.spline-fbf.v1 proposal (or ass-studio.auto-ribbon.v1 JSON)",
             "spline_keyframes": "List of {frame_index?, time_ms, end_ms?, control_points: [[x,y],...], height_px?}",
+            "override_frames": "Optional compact delta list/dict/path overriding ONLY specific frame_index/time_ms entries (or pass --override-frames <delta.json>)",
             "control_points": "3-5 (or K>=2) [x, y] centerline points for single-frame or static curve",
             "height_px": "Normalized ribbon/text band height in px (scalar locks uniform height; eliminates pumping)",
             "anchor": "center (default) | left | right | float in [0, 1] along u_range",
@@ -3884,7 +4236,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "command": "surface_warp.py project",
         "output_schema": "ass-studio.surface-project.v1",
         "required_args": ["spec_json"],
-        "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
+        "optional_flags": ["--override-frames", "--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
             "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf | spline_fbf | depth_mesh",
             "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector; spline_fbf/depth_mesh support both)",
@@ -4077,6 +4429,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--cols", type=int, default=24, help="Number of ribbon sample columns (default: 24)")
     p_ar.add_argument("--control-points", type=int, default=5, help="Compact editable spline control points per frame (3..9, default: 5)")
     p_ar.add_argument("--export-spline", default=None, help="Optional output path for editable ass-studio.spline-fbf.v1 proposal JSON")
+    p_ar.add_argument("--select-keyframes", action="store_true", help="Condense --export-spline to 5-8 extremum keyframes (Hybrid 85/15)")
+    p_ar.add_argument("--min-keyframes", type=int, default=5, help="Min extremum keyframes when --select-keyframes is enabled (default: 5)")
+    p_ar.add_argument("--max-keyframes", type=int, default=8, help="Max extremum keyframes when --select-keyframes is enabled (default: 8)")
+    p_ar.add_argument("--keyframe-error-tol", type=float, default=4.0, help="Interpolation error tolerance in px for --select-keyframes (default: 4.0)")
     p_ar.add_argument("--diff-thresh", type=float, default=2.5, help="Mean abs pixel diff threshold for unique cadence frames (default: 2.5)")
     p_ar.add_argument("--height-mode", choices=("regularized", "constant", "raw"), default="regularized")
     p_ar.add_argument("--height-smooth", type=float, default=0.22, help="Normalized Gaussian sigma for height regularization")
@@ -4104,6 +4460,16 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--output", default=None, help="Output auto_ribbon.json path")
     p_ar.add_argument("--force", action="store_true")
 
+    p_ks = sub.add_parser("keyframe-select", help="Condense a dense ribbon/spline JSON into 5-8 extremum spline_fbf keyframes (Hybrid 85/15)")
+    p_ks.add_argument("input_json", nargs="?", help="Input ass-studio.auto-ribbon.v1 or ass-studio.spline-fbf.v1 JSON")
+    p_ks.add_argument("--min-keyframes", type=int, default=5, help="Minimum selected keyframes (default: 5)")
+    p_ks.add_argument("--max-keyframes", type=int, default=8, help="Maximum selected keyframes (default: 8)")
+    p_ks.add_argument("--error-tol-px", type=float, default=4.0, help="Stop adding keyframes above --min-keyframes once max error <= tol (default: 4.0)")
+    p_ks.add_argument("--control-points", type=int, default=5, help="Number of control points per keyframe (3..9, default: 5)")
+    p_ks.add_argument("--spline-basis", choices=("natural_cubic", "bezier"), default="natural_cubic")
+    p_ks.add_argument("--output", default=None, help="Output keyframe-first spline_fbf JSON path")
+    p_ks.add_argument("--force", action="store_true")
+
     for cname, chelp in (
         ("spline-fbf", "Agent-First low-DOF 3-5 control-point spline FBF projection (uniform height, smooth endpoints)"),
         ("project", "Project text/vector onto FBF surface (cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, spline_fbf, depth_mesh)"),
@@ -4112,6 +4478,8 @@ def main(argv: list[str] | None = None) -> int:
     ):
         pc = sub.add_parser(cname, help=chelp)
         pc.add_argument("spec_json", nargs="?", help=f"{cname} specification JSON")
+        if cname in ("spline-fbf", "project"):
+            pc.add_argument("--override-frames", default=None, help="Compact JSON delta overriding ONLY specific frame_index/time_ms entries")
         pc.add_argument("--output-ass", help="Output ASS lines or candidate .ass file")
         pc.add_argument("--output", help="Output JSON report path")
         pc.add_argument("--template-ass", help="Optional master .ass to copy headers/styles & append cleanly")
@@ -4217,6 +4585,10 @@ def main(argv: list[str] | None = None) -> int:
                 cols=args.cols,
                 control_points_count=args.control_points,
                 export_spline_json=args.export_spline,
+                select_keyframes=args.select_keyframes,
+                min_keyframes=args.min_keyframes,
+                max_keyframes=args.max_keyframes,
+                keyframe_error_tol=args.keyframe_error_tol,
                 diff_thresh=args.diff_thresh,
                 height_mode=args.height_mode,
                 height_smooth=args.height_smooth,
@@ -4258,6 +4630,8 @@ def main(argv: list[str] | None = None) -> int:
                     "height_mode": res["height_mode"],
                     "metrics": res["metrics"],
                     "quality_gate": res.get("quality_gate"),
+                    "suspect_frames": res.get("suspect_frames", []),
+                    "zoom_audit_cmd": res.get("zoom_audit_cmd"),
                     "outlier_fallback_frames": res["outlier_fallback_frames"],
                     "output": res.get("output"),
                 }
@@ -4272,6 +4646,43 @@ def main(argv: list[str] | None = None) -> int:
                 agent_io.emit_json(res, compact=args.compact, report_path=args.output)
             return 0
 
+        if cmd == "keyframe-select":
+            if not args.input_json:
+                return agent_io.emit_error(
+                    "missing_input_json",
+                    "keyframe-select requires <input_json>",
+                    field_path="$.input_json",
+                    schema_cmd="python3 scripts/surface_warp.py keyframe-select --schema",
+                )
+            in_p = Path(args.input_json).resolve()
+            src_doc = json.loads(in_p.read_text(encoding="utf-8"))
+            kf_doc = select_spline_keyframes(
+                src_doc,
+                min_keyframes=args.min_keyframes,
+                max_keyframes=args.max_keyframes,
+                error_tol_px=args.error_tol_px,
+                control_points_count=args.control_points,
+                spline_basis=args.spline_basis,
+            )
+            if args.output:
+                out_p = _preflight_write(args.output, [in_p], force=args.force)
+                out_p.write_text(json.dumps(kf_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                kf_doc["output"] = str(out_p)
+            if args.output and agent_io.is_compact(args.compact):
+                compact_ks = {
+                    "schema": kf_doc["schema"],
+                    "surface": kf_doc["surface"],
+                    "keyframe_mode": kf_doc["keyframe_mode"],
+                    "height_px": kf_doc["height_px"],
+                    "control_points_count": kf_doc["control_points_count"],
+                    "selection_summary": kf_doc["selection_summary"],
+                    "output": kf_doc["output"],
+                }
+                agent_io.emit_json(compact_ks, compact=True, report_path=args.output)
+            else:
+                agent_io.emit_json(kf_doc, compact=args.compact, report_path=args.output)
+            return 0
+
         if not args.spec_json:
             return agent_io.emit_error(
                 "missing_spec_json",
@@ -4283,6 +4694,10 @@ def main(argv: list[str] | None = None) -> int:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         if args.actor:
             spec["actor"] = args.actor
+        override_path = getattr(args, "override_frames", None)
+        if override_path:
+            spec = dict(spec)
+            spec["override_frames"] = str(Path(override_path).resolve())
 
         if cmd == "spline-fbf":
             spec = dict(spec)
@@ -4296,6 +4711,8 @@ def main(argv: list[str] | None = None) -> int:
             res = generate_fold_shading_fbf(spec)
 
         protected = [spec_path, args.template_ass]
+        if override_path:
+            protected.append(Path(override_path).resolve())
         if args.output_ass:
             out_ass = _preflight_write(args.output_ass, protected, force=args.force)
             fold_t = args.fold_title or spec.get("fold_name") or spec.get("fold_title")
@@ -4308,6 +4725,8 @@ def main(argv: list[str] | None = None) -> int:
                 collapsed=not args.expanded,
             )
             res["ass_output"] = write_info
+            if res.get("zoom_audit_cmd"):
+                res["zoom_audit_cmd"] = res["zoom_audit_cmd"].replace("<candidate.ass>", str(out_ass))
 
         if args.output:
             out_rep = _preflight_write(args.output, protected, force=args.force)
@@ -4318,6 +4737,9 @@ def main(argv: list[str] | None = None) -> int:
             emit_payload["line_count"] = len(res.get("lines", []))
             if args.output_ass:
                 emit_payload["output_ass"] = str(Path(args.output_ass).resolve())
+            agent_io.emit_json(emit_payload, compact=True, report_path=args.output)
+        elif cmd in ("project", "spline-fbf") and agent_io.is_compact(args.compact) and (args.output_ass or args.output):
+            emit_payload = {k: v for k, v in res.items() if k not in ("events", "lines")}
             agent_io.emit_json(emit_payload, compact=True, report_path=args.output)
         else:
             agent_io.emit_json(res, compact=args.compact, report_path=args.output)

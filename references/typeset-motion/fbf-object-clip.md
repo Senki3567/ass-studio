@@ -1,8 +1,27 @@
 # Nhận Diện Chủ Thể & Clip Vật Thể Frame-by-Frame (`\clip` / `\iclip`)
 
-Dùng playbook này khi cần phát hiện chủ thể/bộ phận anime (nhân vật, đầu, mặt, tay, tóc, vũ khí, vật cản), xác định vùng đặt phụ đề an toàn (`safe-zones`), hoặc sinh thẻ `\clip` / `\iclip` FBF bám mượt biên vật thể lên dòng sign/phụ đề ASS. Công cụ chính hợp nhất: `scripts/object_clip.py` (tích hợp trực tiếp `BiRefNet-ToonOut`/`ISNet-IS` & anime part YOLO ONNX qua lệnh `detect` và `--backend onnx|birefnet|isnetis`, kết hợp `scripts/shape_ops.py` cho vector hóa Bézier, và `scripts/colab_bridge.py` cho `SAM 2.1`/`SAM 3`/`SAMURAI`/`MatAnyone 2`).
+## Quick-Start (Đọc 40 dòng đầu là đủ chạy)
 
-Nguồn bổ trợ: [geometry-animation.md](geometry-animation.md), [sign-fx-recipes.md](sign-fx-recipes.md).
+> **Quy tắc Agent-First**: Vật cản tĩnh/đơn giản (1–3 lọn tóc tĩnh, cạnh tường) → dùng `visual_evidence.py ruler-crop --zoom 3` đọc tọa độ và viết thẳng `\iclip` 5–15 đỉnh (đừng vector hóa pixel răng cưa). Vật cản chuyển động nhiều frame → chạy chuỗi 4 lệnh dưới đây với công cụ hợp nhất `scripts/object_clip.py` (đã gộp ONNX `BiRefNet-ToonOut`/`ISNet-IS` & YOLO `detect`). Tra cờ chi tiết → `object_clip.py <subcmd> --schema --compact`.
+
+```bash
+# 1. Kiểm tra backend cục bộ + tự đề xuất chủ thể (Set-of-Mark M1..Mk):
+python3 scripts/object_clip.py probe --ass ep.ass --frames-dir frames/ --compact
+python3 scripts/object_clip.py discover --frames-dir frames/ --sign-roi x,y,w,h --out-dir disc/ --compact
+
+# 2. Phân vùng FBF (chọn M1 từ discovery_som.png, hoặc --backend onnx|color|grabcut|diff|masks):
+python3 scripts/object_clip.py segment --frames-dir frames/ --backend auto --proposals disc/proposals.json \
+  --select M1 --cadence-dedup --smooth-contour 2.0 --vector-backend bezier --p-scale 4 --output masks.json --force --compact
+
+# 3. Tiêm FBF \iclip (che khuất sign) hoặc \clip (lộ trong vật thể) — không sửa đè file gốc:
+python3 scripts/object_clip.py apply --ass ep.ass --masks masks.json --mode iclip --slug occluder --fold --output ep_clip.ass --force --compact
+
+# 4. Bắt buộc tự soi burn-in libass phóng 2× (không tin mù vào IoU/PASS):
+python3 scripts/visual_evidence.py preview-burn ep_clip.ass --video v.mkv --audit-frames 0,12,24 --roi x,y,w,h --zoom 2 --crop-out clip_qa2x.png --force --compact
+```
+
+- **Nhận diện bộ phận anime (face/head/hand)**: `python3 scripts/object_clip.py detect --image f.png --model anime_parts.onnx --compact`
+- **Ghi chú nguồn bổ trợ**: [geometry-animation.md](geometry-animation.md), [sign-fx-recipes.md](sign-fx-recipes.md), Colab GPU (`SAM 2.1`/`SAM 3`/`SAMURAI`/`MatAnyone 2`) qua `scripts/colab_bridge.py`.
 
 ---
 

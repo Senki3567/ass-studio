@@ -1,12 +1,21 @@
 # Sổ tay Lệnh CLI (`ass-studio`) — Kiến Trúc 4 Lớp Agent-First
 
-Tài liệu tra cứu lệnh tầng 1 (chỉ nạp khi cần gọi script cụ thể). Chạy bằng Python 3 từ thư mục chứa `SKILL.md` (hoặc gọi đường dẫn tuyệt đối tới `scripts/`).
+## Quick-Start (Đọc 40 dòng đầu — Đừng đọc trọn file chỉ để tra 1 cờ)
 
-> **Chuẩn giao diện chung trên toàn bộ 28/28 script entry-point (Lớp A/B/C/D):**
-> - `--schema [--compact]`: in JSON Schema (`ass-studio.cli-schema.v1`) + ví dụ tối thiểu rồi thoát `0` (hỗ trợ cả mức gốc `<script>.py --schema --compact` lẫn từng lệnh con `<script>.py <subcmd> --schema --compact`; tự từ chối cờ lạ kèm `--schema`).
-> - `--compact` (hoặc `ASS_STUDIO_COMPACT=1`): xuất JSON 1 dòng rút gọn kèm đường dẫn báo cáo đầy đủ.
-> - `--force`: cho phép ghi đè file output đã tồn tại (không bao giờ ghi đè file input).
-> - **Tọa độ & thời gian chuẩn hóa**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, và chỉ số frame **`0-based` / PTS** đồng nhất giữa `video_frames.py`, `motion_track.py`, `object_clip.py`, `surface_warp.py` (tự động rebase `frame_0001.png..N` về `0..N-1` khi không có `frames.json`).
+> **Quy tắc tiết kiệm token**: Cần cờ chi tiết của bất kỳ script nào → chạy `python3 scripts/<tool>.py [<subcmd>] --schema --compact` (trả JSON Schema `ass-studio.cli-schema.v1` + ví dụ tối thiểu, ~150 token thay vì nạp 5.000+ token).
+
+| Tác vụ phổ biến | Lệnh copy-paste tối thiểu (28/28 entry-point đều hỗ trợ `--schema`, `--compact`, `--force`) |
+|---|---|
+| **QC 1 tập / đa tập** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
+| **Visual QA (render + 2×)** | `python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 120 145 --out-dir vqa/ --compact` |
+| **Đo tọa độ & màu ASS** | `python3 scripts/visual_evidence.py ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` |
+| **Burn QA Tầng 1 → Tầng 2** | `python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi x,y,w,h --all-unique-sheet qa.png --force --compact` (sau đó zoom 2× chỉ `suspect_frames`: `--audit-frames 57,102 --zoom 2 --crop-out zoom2x.png`) |
+| **Uốn cong Hybrid 85/15** | `surface_warp.py auto-ribbon --export-spline prop.json --select-keyframes` → `surface_warp.py spline-fbf spec.json --output-ass cand.ass --compact` → vá 2–5 frame bằng `--override-frames delta.json` |
+| **Che khuất FBF (`\iclip`)** | `object_clip.py discover` → `object_clip.py segment --backend auto|onnx|color` → `object_clip.py apply --mode iclip` |
+| **So khớp & Việt hóa font** | `font_db.py match-font orig.ttf --text "Câu đích"` · `font_vi_patch.py patch base.ttf --out patched.ttf` |
+| **Sửa `.ass` khóa hash** | `ass_tools.py inspect ep.ass --compact` → `ass_tools.py patch ...` → `ass_tools.py compare orig.ass cand.ass --compact` |
+
+> **Chuẩn tọa độ & thời gian**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, chỉ số frame `0-based` / PTS đồng nhất (`frame_0001.png..N` tự rebase về `0..N-1` khi thiếu `frames.json`).
 
 ---
 
@@ -194,10 +203,11 @@ python3 scripts/motion_studio.py align-distribute /path/to/align_spec.json
 
 ```bash
 python3 scripts/surface_warp.py diagnose --frames-dir /path/to/frames --roi 100,80,320,180 --surface-hint auto --compact
-python3 scripts/surface_warp.py spline-fbf /path/to/spline_spec.json --output-ass /path/to/spline.ass --template-ass /path/to/ep.ass --fold-title "Curved Sign" --compact
+python3 scripts/surface_warp.py spline-fbf /path/to/spline_spec.json --override-frames /path/to/delta.json --output-ass /path/to/spline.ass --template-ass /path/to/ep.ass --fold-title "Curved Sign" --compact
+python3 scripts/surface_warp.py keyframe-select /path/to/auto_ribbon.json --min-keyframes 5 --max-keyframes 8 --error-tol 4.0 --output /path/to/spline_kf.json --compact
 python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --anchor-frame 0 --arap-iters 6 --cadence 2 --range 0 40 --qa-sheet /path/to/mesh_qa.png --output /path/to/mesh_track.json --compact
-python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 0 48 --roi 120,80,640,320 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --control-points 4 --export-spline /path/to/spline_proposal.json --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact
-python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact
+python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 0 48 --roi 120,80,640,320 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --control-points 4 --export-spline /path/to/spline_proposal.json --select-keyframes --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact
+python3 scripts/surface_warp.py project /path/to/project_spec.json --override-frames /path/to/delta.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact
 python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact
 python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
 ```

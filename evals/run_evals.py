@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Executable deterministic Golden Eval suite for ASS Studio.
 
-Covers 8 core regression & multi-model reliability contracts:
+Covers 9 core regression & multi-model reliability contracts:
   1. field_edit_effect_only
   2. layoutres_3d_trap
   3. schema_self_heal
@@ -10,6 +10,7 @@ Covers 8 core regression & multi-model reliability contracts:
   6. mcp_and_colab_contract
   7. agent_first_primitives
   8. multi_surface_agent_loop (flat perspective board, dark curved spline_fbf + all-unique-sheet, passing occluder)
+  9. hybrid_85_15_delta_loop (keyframe-select + universal suspect_frames + delta --override-frames byte-identity)
 """
 from __future__ import annotations
 
@@ -483,6 +484,124 @@ def _eval_multi_surface_agent_loop() -> dict[str, Any]:
     }
 
 
+def _eval_hybrid_85_15_delta_loop() -> dict[str, Any]:
+    """Case 9: Hybrid 85/15 workflow — keyframe-select, universal suspect_frames screening, and delta --override-frames."""
+    import surface_warp
+
+    # Build a smooth 24-frame curved-surface sequence (oscillating slight bow + linear drift)
+    clean_frames = []
+    for i in range(24):
+        t = i / 23.0
+        dx = i * 2.0
+        dy = 12.0 * math.sin(2.0 * math.pi * t)
+        bow = 14.0 + 10.0 * math.cos(2.0 * math.pi * t)
+        pts = [
+            [round(100.0 + dx, 2), round(220.0 + dy, 2)],
+            [round(180.0 + dx, 2), round(220.0 + dy - bow * 0.75, 2)],
+            [round(260.0 + dx, 2), round(220.0 + dy - bow, 2)],
+            [round(340.0 + dx, 2), round(220.0 + dy - bow * 0.75, 2)],
+            [round(420.0 + dx, 2), round(220.0 + dy, 2)],
+        ]
+        clean_frames.append({
+            "frame_index": i,
+            "time_ms": i * 42,
+            "end_ms": (i + 1) * 42,
+            "control_points": pts,
+            "height_px": 40.0,
+        })
+
+    # Step 1: Pure geometric keyframe-select condenses 24 dense frames to 5-8 extremum keyframes
+    kf_doc = surface_warp.select_spline_keyframes(
+        {"frames": clean_frames, "height_px": 40.0, "spline_basis": "natural_cubic"},
+        min_keyframes=5,
+        max_keyframes=8,
+        error_tol_px=4.0,
+        control_points_count=5,
+    )
+    kf_count = len(kf_doc["spline_keyframes"])
+    assert 5 <= kf_count <= 8, f"Expected 5..8 keyframes, got {kf_count}"
+    assert len(kf_doc["frames"]) == 24
+    assert kf_doc["selection_summary"]["compression_ratio"] <= 0.35
+
+    # Step 2: Inject 2 realistic outliers (8.3% of frames): f=8 sharp endpoint bend, f=17 midpoint & arc jump
+    corrupted_frames = [json.loads(json.dumps(f)) for f in clean_frames]
+    corrupted_frames[8]["control_points"][-1] = [
+        corrupted_frames[8]["control_points"][-2][0] + 10.0,
+        corrupted_frames[8]["control_points"][-2][1] + 95.0,
+    ]
+    corrupted_frames[17]["control_points"] = [
+        [p[0] + 75.0, p[1] - 65.0] for p in corrupted_frames[17]["control_points"]
+    ]
+    corrupted_frames[17]["control_points"][-1][0] += 180.0
+
+    with tempfile.TemporaryDirectory(prefix="eval_hybrid85_") as td:
+        td_p = Path(td)
+        spec_p = td_p / "spec.json"
+        spec_p.write_text(json.dumps({
+            "surface": "spline_fbf",
+            "render_mode": "vector",
+            "drawing": "m 0 0 l 120 0 120 30 0 30 c",
+            "height_px": 40.0,
+            "lock_shot_height": True,
+            "anchor": "center",
+            "scale_mode": "uniform_height",
+            "spline_basis": "natural_cubic",
+            "roi": [80, 120, 420, 220],
+            "frames": corrupted_frames,
+        }), encoding="utf-8")
+
+        cand1_ass = td_p / "cand1.ass"
+        p1 = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "surface_warp.py"), "spline-fbf", str(spec_p), "--output-ass", str(cand1_ass), "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        rep1 = json.loads(p1.stdout)
+        suspect_ids_1 = [s["f"] for s in rep1.get("suspect_frames", [])]
+        assert suspect_ids_1 == [8, 17], f"Expected suspect_frames [8, 17], got {rep1.get('suspect_frames')}"
+        assert rep1.get("zoom_audit_cmd") and "--audit-frames 8,17" in rep1["zoom_audit_cmd"] and str(cand1_ass) in rep1["zoom_audit_cmd"]
+        assert "events" not in rep1 and "lines" not in rep1  # compact omits full dump when --output-ass is given
+
+        # Step 3: Patch ONLY the 2 suspect frames via --override-frames delta JSON (8.3% patch budget)
+        delta_p = td_p / "delta.json"
+        delta_p.write_text(json.dumps({
+            "override_frames": [
+                {"frame_index": 8, "control_points": clean_frames[8]["control_points"], "height_px": 40.0},
+                {"frame_index": 17, "control_points": clean_frames[17]["control_points"], "height_px": 40.0},
+            ]
+        }), encoding="utf-8")
+        cand2_ass = td_p / "cand2.ass"
+        p2 = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "surface_warp.py"), "spline-fbf", str(spec_p),
+                "--override-frames", str(delta_p), "--output-ass", str(cand2_ass), "--compact",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        rep2 = json.loads(p2.stdout)
+        assert rep2.get("suspect_frames") == [], f"Expected 0 suspects after delta patch, got {rep2.get('suspect_frames')}"
+        assert rep2.get("override_count") == 2
+        assert rep2.get("override_ratio", 1.0) <= 0.15
+        assert rep2.get("quality_gate", {}).get("status") == "PASS"
+
+        # Verify all 22 untouched frames emit byte-identical Dialogue lines
+        lines1 = [ln for ln in cand1_ass.read_text(encoding="utf-8").splitlines() if ln.startswith("Dialogue:")]
+        lines2 = [ln for ln in cand2_ass.read_text(encoding="utf-8").splitlines() if ln.startswith("Dialogue:")]
+        assert len(lines1) == 24 and len(lines2) == 24
+        unchanged = [i for i in range(24) if lines1[i] == lines2[i]]
+        changed = [i for i in range(24) if lines1[i] != lines2[i]]
+        assert changed == [8, 17], f"Expected only frames [8, 17] to change, got {changed}"
+        assert len(unchanged) == 22
+
+    return {
+        "keyframes_selected": kf_count,
+        "compression_ratio": kf_doc["selection_summary"]["compression_ratio"],
+        "initial_suspect_frames": suspect_ids_1,
+        "post_delta_suspect_frames": rep2.get("suspect_frames"),
+        "override_ratio": rep2.get("override_ratio"),
+        "untouched_byte_identical_frames": len(unchanged),
+    }
+
+
 CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("field_edit_effect_only", _eval_field_edit_effect_only),
     ("layoutres_3d_trap", _eval_layoutres_3d_trap),
@@ -492,6 +611,7 @@ CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("mcp_and_colab_contract", _eval_mcp_and_colab_contract),
     ("agent_first_primitives", _eval_agent_first_primitives),
     ("multi_surface_agent_loop", _eval_multi_surface_agent_loop),
+    ("hybrid_85_15_delta_loop", _eval_hybrid_85_15_delta_loop),
 ]
 
 
