@@ -208,7 +208,7 @@ def parse_ass(file_path):
         e_dict = ev.data()
         events.append({
             'line_num': line_num,
-            'raw': ev.render(),
+            'raw': ev.render(ev.values),
             'dict': e_dict,
             'style': e_dict.get('Style', '').strip(),
             'actor': e_dict.get('Name', e_dict.get('Actor', '')).strip(),

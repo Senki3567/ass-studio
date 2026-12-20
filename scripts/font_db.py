@@ -3601,8 +3601,36 @@ def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    import _common
-    return _common.load_agent_io()
+    try:
+        import _common
+        return _common.load_agent_io()
+    except ImportError:
+        try:
+            import agent_io as _aio
+            return _aio
+        except ImportError:
+            class _FallbackAIO:
+                @staticmethod
+                def add_agent_flags(p):
+                    p.add_argument("--compact", action="store_true", default=False)
+                    p.add_argument("--schema", action="store_true", default=False)
+                @staticmethod
+                def is_compact(flag=False):
+                    return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+                @classmethod
+                def maybe_emit_schema(cls, argv, script_name, parser, *, examples=None):
+                    toks = list(sys.argv[1:] if argv is None else argv)
+                    if "--schema" not in toks:
+                        return None
+                    print(json.dumps({"schema": "ass-studio.cli-schema.v1", "command": script_name, "minimal_example": (examples or {}).get(None, "")}, ensure_ascii=False, separators=(",", ":")))
+                    return 0
+                @staticmethod
+                def emit_json(payload, *, compact=False, **_kw):
+                    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":") if compact else None, indent=None if compact else 2))
+                @staticmethod
+                def run_with_compact_stdout(fn, *, compact=False, **_kw):
+                    return fn()
+            return _FallbackAIO
 
 
 def main(argv=None) -> int:

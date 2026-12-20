@@ -296,7 +296,7 @@ def parse_sub_file(sub_path, styles=None):
                     "mv": mv,
                     "effect": effect,
                 },
-                "raw_line": raw_lines[line_num - 1] if 0 <= line_num - 1 < len(raw_lines) else ev.render(),
+                "raw_line": raw_lines[line_num - 1] if 0 <= line_num - 1 < len(raw_lines) else ev.render(ev.values),
             })
     else:
         # SRT Parser
@@ -1618,8 +1618,25 @@ def _load_agent_io():
     scripts_dir = os.path.dirname(os.path.abspath(__file__))
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    import _common
-    return _common.load_agent_io()
+    try:
+        import _common
+        return _common.load_agent_io()
+    except ImportError:
+        try:
+            import agent_io as _aio
+            return _aio
+        except ImportError:
+            class _FallbackAIO:
+                @staticmethod
+                def is_compact(flag=False):
+                    return bool(flag) or os.environ.get("ASS_STUDIO_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+                @staticmethod
+                def emit_json(payload, *, compact=False, **_kw):
+                    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":") if compact else None, indent=None if compact else 2))
+                @staticmethod
+                def run_with_compact_stdout(fn, *, compact=False, **_kw):
+                    return fn()
+            return _FallbackAIO
 
 
 def _cli_help():

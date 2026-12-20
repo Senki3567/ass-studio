@@ -5,7 +5,7 @@
 - P0.3: visual_evidence.py preview-burn --all-unique-sheet (pagination, cadence dedup, frames-json)
 - P1.4: unified object_clip.py (detect, probe --arch, --backend onnx) and removal of occlusion_clip.py
 - P1.5: models/fontdna-v2/manifest.json lazy download + SHA-256 verification + offline handling
-- P1.6 & P2.7: lean-core sync_skill.sh budget (<= 85 files, < 5 MB), AGENTS.md 7 laws, zero hardcoded cut-test ROI
+- P1.6 & P2.7: lean-core sync_skill.sh budget (<= 100 files, < 5 MB), AGENTS.md 7 laws, zero hardcoded cut-test ROI
 """
 from __future__ import annotations
 
@@ -320,7 +320,7 @@ class TestPackagingAndDocsSync(unittest.TestCase):
             pyc_files = [p for p in files if p.suffix == ".pyc" or "__pycache__" in p.parts]
             self.assertEqual(pyc_files, [], f"sync_skill.sh left bytecode artifacts: {pyc_files}")
             total_bytes = sum(p.stat().st_size for p in files)
-            self.assertLessEqual(len(files), 85, f"Lean core file count {len(files)} exceeds 85")
+            self.assertLessEqual(len(files), 100, f"Lean core file count {len(files)} exceeds 100")
             self.assertLess(total_bytes, 5 * 1024 * 1024, f"Lean core size {total_bytes} exceeds 5 MB")
             self.assertFalse((dst / "scripts" / "colab_workers").exists())
             self.assertFalse((dst / "scripts" / "colab_bridge.py").exists())

@@ -324,6 +324,60 @@ class TestFontLocalizationKfxAndSurfaceCore(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, f"{w.name} did not return exit 2 on malformed ASS_WORKER_ARGS")
             self.assertNotIn("Traceback", proc.stderr, f"{w.name} leaked traceback on malformed ASS_WORKER_ARGS")
 
+    def test_surface_warp_core_shading_scan_overflow_and_standalone_regressions(self):
+        import shutil
+        import _common
+        import scan_layout_overflow
+        import surface_warp_core
+        import surface_warp_shading
+
+        # 1. surface_warp_core wrappers match _common signatures
+        self.assertEqual(surface_warp_core._format_ass_bgr([255, 16, 32]), "&H2010FF&")
+        self.assertEqual(surface_warp_core._fmt_num(1.234, precision=2), "1.23")
+        sentinel_img = object()
+        with mock.patch.object(_common, "lazy_pil", return_value=(sentinel_img, None, None)):
+            self.assertIs(surface_warp_core._pil_image(), sentinel_img)
+
+        # 2. surface_warp_shading OKLab helper unpacks 3-channel args cleanly
+        shaded = surface_warp_shading._shade_oklab_rgb([200, 120, 80], 0.8)
+        self.assertEqual(len(shaded), 3)
+        self.assertTrue(all(isinstance(c, int) and 0 <= c <= 255 for c in shaded))
+
+        # 3. scan_layout_overflow.parse_ass renders events with ev.values
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / "ov.ass"
+            ep.write_text(SAMPLE_ASS_WITH_FONTS, encoding="utf-8")
+            prx, pry, styles, events = scan_layout_overflow.parse_ass(str(ep))
+            self.assertEqual((prx, pry), (1920, 1080))
+            self.assertIn("Default", styles)
+            self.assertEqual(len(events), 2)
+            self.assertTrue(events[0]["raw"].startswith("Dialogue:"))
+
+        # 4. Standalone execution without _common.py and agent_io.py
+        with tempfile.TemporaryDirectory(prefix="standalone_no_common_") as td:
+            iso = Path(td) / "scripts"
+            iso.mkdir()
+            for name in (
+                "cel_font.py", "font_pack.py", "motion_fit.py",
+                "typesetting_subs.py", "ocr_worker.py", "craft_bridge.py",
+            ):
+                shutil.copyfile(SCRIPTS_DIR / name, iso / name)
+                p = subprocess.run(
+                    [sys.executable, str(iso / name), "--schema", "--compact"],
+                    cwd=td, capture_output=True, text=True,
+                )
+                self.assertEqual(p.returncode, 0, f"{name} standalone failed: {p.stderr}")
+                self.assertEqual(json.loads(p.stdout)["schema"], "ass-studio.cli-schema.v1")
+            # kfx_inspect requires ass_tools.py sibling, but must still run without _common.py/agent_io.py
+            shutil.copyfile(SCRIPTS_DIR / "ass_tools.py", iso / "ass_tools.py")
+            shutil.copyfile(SCRIPTS_DIR / "kfx_inspect.py", iso / "kfx_inspect.py")
+            p_kfx = subprocess.run(
+                [sys.executable, str(iso / "kfx_inspect.py"), "--schema", "--compact"],
+                cwd=td, capture_output=True, text=True,
+            )
+            self.assertEqual(p_kfx.returncode, 0, f"kfx_inspect.py standalone failed: {p_kfx.stderr}")
+            self.assertEqual(json.loads(p_kfx.stdout)["schema"], "ass-studio.cli-schema.v1")
+
 
 if __name__ == "__main__":
     unittest.main()

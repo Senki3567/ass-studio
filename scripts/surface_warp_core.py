@@ -112,7 +112,7 @@ def _cv2():
 
 def _pil_image():
     try:
-        return _common.lazy_pil("surface_warp")
+        return _common.lazy_pil("surface_warp")[0]
     except ImportError as exc:
         raise RuntimeError("surface_warp requires Pillow (PIL) for this operation") from exc
 
@@ -149,7 +149,7 @@ def _format_ass_time(ms: float) -> str:
 
 
 def _format_ass_bgr(rgb: Sequence[float]) -> str:
-    return _common.format_ass_bgr(rgb)
+    return _common.format_ass_bgr(rgb[0], rgb[1], rgb[2])
 
 
 def _format_ass_alpha(alpha_byte: float) -> str:
@@ -157,7 +157,7 @@ def _format_ass_alpha(alpha_byte: float) -> str:
 
 
 def _fmt_num(v: float, precision: int = 2) -> str:
-    return _common.fmt_num(v, precision=precision)
+    return _common.fmt_num(v, ndigits=precision)
 
 
 def _preflight_write(out_path: str | Path, inputs: Sequence[str | Path | None], force: bool = False) -> Path:

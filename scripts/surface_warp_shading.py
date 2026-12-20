@@ -36,8 +36,8 @@ from surface_warp_core import (  # noqa: E402
 
 
 def _shade_oklab_rgb(base_rgb: Sequence[float], gain: float) -> list[int]:
-    L, a, b = _common.rgb_to_oklab(base_rgb)
-    return list(_common.oklab_to_rgb((max(0.0, min(1.0, L * float(gain))), a, b)))
+    L, a, b = _common.rgb_to_oklab(base_rgb[0], base_rgb[1], base_rgb[2])
+    return list(_common.oklab_to_rgb(max(0.0, min(1.0, L * float(gain))), a, b))
 
 
 def generate_fold_shading(spec: dict[str, Any]) -> dict[str, Any]:
@@ -92,7 +92,7 @@ def generate_fold_shading(spec: dict[str, Any]) -> dict[str, Any]:
         axis = str(spec.get("axis", "x")).lower()
         bands = max(1, int(spec.get("bands", 8)))
         base_rgb = [float(c) for c in spec.get("base_color_rgb", [240, 240, 240])]
-        base_lab = _common.rgb_to_oklab(base_rgb)
+        base_lab = _common.rgb_to_oklab(base_rgb[0], base_rgb[1], base_rgb[2])
         coalesce_de = float(spec.get("coalesce_delta_e", 0.015))
 
         raw_strips = []
@@ -105,7 +105,7 @@ def generate_fold_shading(spec: dict[str, Any]) -> dict[str, Any]:
             sub = rel[:, s0:s1] if axis == "x" else rel[s0:s1, :]
             gain = float(np.mean(sub))
             mod_lab = (max(0.0, min(1.0, base_lab[0] * gain)), base_lab[1], base_lab[2])
-            mod_rgb = _common.oklab_to_rgb(mod_lab)
+            mod_rgb = _common.oklab_to_rgb(mod_lab[0], mod_lab[1], mod_lab[2])
             box = [rx0 + s0, ry0, rx0 + s1, ry1] if axis == "x" else [rx0, ry0 + s0, rx1, ry0 + s1]
             raw_strips.append({"box": box, "gain": gain, "lab": mod_lab, "rgb": mod_rgb})
 

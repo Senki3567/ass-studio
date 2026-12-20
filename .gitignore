@@ -27,3 +27,4 @@ tmp/
 data/font_intel.sqlite
 font_intel.sqlite
 models/**/*.onnx
+public/

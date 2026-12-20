@@ -305,9 +305,16 @@ def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -
     return dst
 
 
-def atomic_json_dump(path: str | Path, data: Any, *, indent: int | None = 2, ensure_ascii: bool = False) -> Path:
+def atomic_json_dump(
+    path: str | Path,
+    data: Any,
+    *,
+    indent: int | None = 2,
+    ensure_ascii: bool = False,
+    separators: tuple[str, str] | None = None,
+) -> Path:
     """Atomically serialize JSON to disk."""
-    sep = (",", ":") if indent is None else None
+    sep = separators if separators is not None else ((",", ":") if indent is None else None)
     text = json.dumps(data, ensure_ascii=ensure_ascii, indent=indent, separators=sep) + "\n"
     return atomic_write_text(path, text, encoding="utf-8")
 
@@ -447,15 +454,17 @@ def make_suspect_item(
     evidence: dict[str, Any] | str | None = None,
     suggested_action: str | None = None,
     extra: dict[str, Any] | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Create a canonical suspect item shared across all 5 layers.
 
     Schema: `{id, severity, code, score, evidence, suggested_action}`.
     """
+    resolved_code = str(kwargs["reason"]) if (code == "suspect" and kwargs.get("reason")) else str(code)
     item: dict[str, Any] = {
         "id": item_id,
         "severity": str(severity).lower(),
-        "code": str(code),
+        "code": resolved_code,
         "score": round(float(score), 4),
     }
     if evidence is not None:
@@ -465,6 +474,10 @@ def make_suspect_item(
     if extra:
         for k, v in extra.items():
             if k not in item:
+                item[k] = v
+    if kwargs:
+        for k, v in kwargs.items():
+            if k not in item and v is not None:
                 item[k] = v
     return item
 

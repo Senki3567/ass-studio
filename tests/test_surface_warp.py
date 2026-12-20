@@ -628,9 +628,8 @@ class TestSurfaceWarpCLIAndPreservation(unittest.TestCase):
                 encoding="utf-8",
             )
             out_tpl = td_p / "out_tpl.ass"
-            with mock.patch.dict(sys.modules, {"ass_organize": None}), mock.patch.object(
-                surface_warp,
-                "_wrap_ass_lines_with_fold",
+            with mock.patch.dict(sys.modules, {"ass_organize": None}), mock.patch(
+                "surface_warp_core._wrap_ass_lines_with_fold",
                 return_value=(fake_wrapped, fake_extra, "comment_only_fallback"),
             ):
                 surface_warp._write_ass_output(
