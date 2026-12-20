@@ -2050,6 +2050,16 @@ def main(argv=None):
         },
     }
     _ve_tail = norm_argv[1:]
+    if norm_argv and '--schema' in norm_argv and set(norm_argv).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(
+            {
+                'schema': 'ass-studio.cli-schema.v1',
+                'command': 'visual_evidence.py',
+                'subcommands': list(_ve_schemas.keys()),
+                'minimal_example': 'python3 scripts/visual_evidence.py ruler-crop frame.png --roi 100,80,400,200 --zoom 3 --output ruler.png --force --compact',
+            },
+            compact=('--compact' in norm_argv),
+        )
     if norm_argv and norm_argv[0] in _ve_schemas and '--schema' in _ve_tail and set(_ve_tail).issubset({'--schema', '--compact'}):
         return agent_io.emit_schema(_ve_schemas[norm_argv[0]], compact=('--compact' in _ve_tail))
 

@@ -947,3 +947,17 @@ def _eval_depth_mesh(
             if bool(jm[i0, j0] and jm[i0, j0 + 1] and jm[i0 + 1, j0] and jm[i0 + 1, j0 + 1]):
                 vis = 0.0
     return sx, sy, float(n_vec[0]), float(n_vec[1]), float(n_vec[2]), float(vis)
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "surface_warp_mesh.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/surface_warp.py mesh-track --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

@@ -414,6 +414,18 @@ def main(argv: list[str] | None = None) -> int:
         agent_io.add_schema_arg(_sp)
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(
+            {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "colab_bridge.py",
+                "subcommands": list(sub.choices.keys()),
+                "workers": sorted(WORKER_REGISTRY.keys()),
+                "minimal_example": "python3 scripts/colab_bridge.py run mesh-track --mode ephemeral --gpu T4 --dry-run --compact",
+            },
+            compact=("--compact" in raw_argv),
+        )
+
     if "--" in raw_argv:
         sep_idx = raw_argv.index("--")
         bridge_argv = raw_argv[:sep_idx]

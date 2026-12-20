@@ -281,11 +281,26 @@ def _eval_agent_first_primitives() -> dict[str, Any]:
         ("shape_ops.py", ["normalize", "--schema", "--compact"]),
         ("ass_optimize.py", ["--schema", "--compact"]),
         ("studio_check.py", ["--schema", "--compact"]),
+        ("font_vi_patch.py", ["plan", "--schema", "--compact"]),
+        ("font_db.py", ["match-font", "--schema", "--compact"]),
+        ("typesetting_fonts.py", ["search", "--schema", "--compact"]),
+        ("font_pack.py", ["subset", "--schema", "--compact"]),
+        ("cel_font.py", ["--schema", "--compact"]),
+        ("ocr_worker.py", ["preflight", "--schema", "--compact"]),
+        ("kfx_inspect.py", ["--schema", "--compact"]),
+        ("typesetting_subs.py", ["search", "--schema", "--compact"]),
+        ("motion_fit.py", ["--schema", "--compact"]),
+        ("craft_bridge.py", ["check", "--schema", "--compact"]),
+        ("alignment/sub_align.py", ["preflight", "--schema", "--compact"]),
     ]
     for script, args in schema_checks:
         p = subprocess.run([sys.executable, str(SCRIPTS_DIR / script), *args], capture_output=True, text=True, check=True)
         d = json.loads(p.stdout)
         assert d.get("schema") == "ass-studio.cli-schema.v1", f"Unexpected schema for {script}: {d}"
+
+    # Verify internal module emits structured internal_module pointer when executed directly
+    p_int = subprocess.run([sys.executable, str(SCRIPTS_DIR / "surface_warp_mesh.py")], capture_output=True, text=True)
+    assert p_int.returncode == 2 and json.loads(p_int.stderr)["error"]["code"] == "internal_module"
 
     with tempfile.TemporaryDirectory(prefix="eval_af_") as td:
         td_p = Path(td)
@@ -315,6 +330,7 @@ def _eval_agent_first_primitives() -> dict[str, Any]:
 
     return {
         "schemas_verified": len(schema_checks),
+        "internal_module_guard": True,
         "rebased_1based_to_0based": True,
         "direct_manifest_supported": True,
         "ruler_crop_ass_color": "&H0A28C8&",

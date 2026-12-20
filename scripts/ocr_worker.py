@@ -1581,23 +1581,152 @@ def _prepare_rescue_tasks(rescue_raw, manifest):
     return [groups[key] for key in sorted(groups)]
 
 
+_OCR_SUBCOMMAND_SCHEMAS = {
+    "ocr-doctor": {
+        "required_args": [],
+        "optional_flags": ["--video", "--sub", "--styles", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py ocr-doctor --video ep01.mkv --sub ep01.ass --compact",
+    },
+    "preflight": {
+        "required_args": ["--video-dir", "--sub-dir"],
+        "optional_flags": ["--episodes", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py preflight --video-dir videos --sub-dir subs --compact",
+    },
+    "batch-extract": {
+        "required_args": ["--video-dir", "--sub-dir", "--styles"],
+        "optional_flags": ["--batch-size", "--out-base", "--episodes", "--replace-run", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py batch-extract --video-dir videos --sub-dir subs --styles Default --compact",
+    },
+    "ocr-vlm": {
+        "required_args": ["batches_dir", "ocr_raw.json"],
+        "optional_flags": ["--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py ocr-vlm /tmp/sub_ocr/ep01/batches ocr_raw.json --compact",
+    },
+    "prepare-pr": {
+        "required_args": ["sub.ass", "ocr_raw.json", "pr_tasks.json"],
+        "optional_flags": ["--styles", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py prepare-pr ep01.ass ocr_raw.json pr_tasks.json --compact",
+    },
+    "pr-view": {
+        "required_args": ["pr_tasks.json"],
+        "optional_flags": ["--start", "--count", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py pr-view pr_tasks.json --start 1 --count 20 --compact",
+    },
+    "merge-pr": {
+        "required_args": ["pr_tasks_locked.json", "pr_done.json", "pr_merged.json"],
+        "optional_flags": ["--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py merge-pr pr_tasks.json pr_done.json pr_merged.json --compact",
+    },
+    "export": {
+        "required_args": ["sub.ass", "pr_merged.json", "name_vi.ass"],
+        "optional_flags": ["--styles", "--report", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py export ep01.ass pr_merged.json ep01_vi.ass --compact",
+    },
+    "batch-rescue": {
+        "required_args": [],
+        "optional_flags": ["--out-base", "--top-ids", "--full-ids", "--seq-ids", "--replace-rescue", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py batch-rescue --out-base /tmp/sub_ocr --top-ids 01:12 --compact",
+    },
+    "prepare-rescue-pr": {
+        "required_args": ["rescue_raw.json", "rescue_tasks.json"],
+        "optional_flags": ["--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py prepare-rescue-pr rescue_raw.json rescue_tasks.json --compact",
+    },
+    "batch-rescue-apply": {
+        "required_args": ["rescue_done.json"],
+        "optional_flags": ["--out-base", "--schema", "--compact"],
+        "minimal_example": "python3 scripts/ocr_worker.py batch-rescue-apply rescue_done.json --out-base /tmp/sub_ocr --compact",
+    },
+}
+
+
+def _load_agent_io():
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag)
+
+            @staticmethod
+            def emit_json(data, *, compact=False, **_kw):
+                sep = (",", ":") if compact else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+
+            @staticmethod
+            def run_with_compact_stdout(fn, *, compact=False, **_kw):
+                return fn()
+
+        return _Fallback()
+
+
 def _cli_help():
     print("Hardsub OCR ASS-native (Gemini external OCR worker + text-only semantic agent)")
-    print("  ocr-doctor --video <video> --sub <file.ass> [--styles S1,S2]")
-    print("  preflight --video-dir <dir> --sub-dir <dir> [--episodes E01,E02]")
-    print("  batch-extract --video-dir <dir> --sub-dir <dir> --styles <S1,S2> [--out-base /tmp/sub_ocr] [--replace-run]")
-    print("  ocr-vlm <batches_dir> <ocr_raw.json>")
-    print("  prepare-pr <sub.ass> <ocr_raw.json> <pr_tasks.json> [--styles S1,S2]")
-    print("  pr-view <pr_tasks.json> [--start ID] [--count N]")
-    print("  merge-pr <pr_tasks_locked.json> <pr_done.json> <pr_merged.json>")
-    print("  export <sub.ass> <pr_merged.json> <name_vi.ass> [--styles S1,S2] [--report report.json]")
-    print("  batch-rescue --out-base /tmp/sub_ocr [--top-ids ...] [--full-ids ...] [--seq-ids ...] [--replace-rescue]")
-    print("  prepare-rescue-pr <rescue_raw.json> <rescue_tasks.json>")
-    print("  batch-rescue-apply <rescue_done.json> --out-base /tmp/sub_ocr")
+    print("  [global flags] --schema [--compact]  (machine-readable JSON schema discovery; --compact emits 1-line JSON)")
+    print("  ocr-doctor --video <video> --sub <file.ass> [--styles S1,S2] [--compact]")
+    print("  preflight --video-dir <dir> --sub-dir <dir> [--episodes E01,E02] [--compact]")
+    print("  batch-extract --video-dir <dir> --sub-dir <dir> --styles <S1,S2> [--out-base /tmp/sub_ocr] [--replace-run] [--compact]")
+    print("  ocr-vlm <batches_dir> <ocr_raw.json> [--compact]")
+    print("  prepare-pr <sub.ass> <ocr_raw.json> <pr_tasks.json> [--styles S1,S2] [--compact]")
+    print("  pr-view <pr_tasks.json> [--start ID] [--count N] [--compact]")
+    print("  merge-pr <pr_tasks_locked.json> <pr_done.json> <pr_merged.json> [--compact]")
+    print("  export <sub.ass> <pr_merged.json> <name_vi.ass> [--styles S1,S2] [--report report.json] [--compact]")
+    print("  batch-rescue --out-base /tmp/sub_ocr [--top-ids ...] [--full-ids ...] [--seq-ids ...] [--replace-rescue] [--compact]")
+    print("  prepare-rescue-pr <rescue_raw.json> <rescue_tasks.json> [--compact]")
+    print("  batch-rescue-apply <rescue_done.json> --out-base /tmp/sub_ocr [--compact]")
     print("Legacy SRT parser/export helpers remain untouched but are outside this ASS-native workflow.")
 
 
-def main():
+def main(argv=None):
+    aio = _load_agent_io()
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if "--schema" in tokens:
+        subcmd = None
+        rest = list(tokens)
+        if rest and not rest[0].startswith("-") and rest[0].lower() in _OCR_SUBCOMMAND_SCHEMAS:
+            subcmd = rest.pop(0).lower()
+        unknown = [t for t in rest if t not in ("--schema", "--compact")]
+        if unknown:
+            print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+            return 2
+        compact = aio.is_compact("--compact" in rest)
+        if subcmd:
+            spec = _OCR_SUBCOMMAND_SCHEMAS[subcmd]
+            payload = {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": f"ocr_worker.py {subcmd}",
+                "required_args": spec["required_args"],
+                "optional_flags": spec["optional_flags"],
+                "minimal_example": spec["minimal_example"],
+            }
+        else:
+            payload = {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "ocr_worker.py",
+                "subcommands": list(_OCR_SUBCOMMAND_SCHEMAS.keys()),
+                "required_args": [],
+                "optional_flags": ["--schema", "--compact"],
+                "minimal_example": "python3 scripts/ocr_worker.py preflight --video-dir videos --sub-dir subs --compact",
+            }
+        aio.emit_json(payload, compact=compact)
+        return 0
+
+    has_compact = "--compact" in tokens
+    clean_tokens = [t for t in tokens if t != "--compact"]
+    old_argv = sys.argv
+    sys.argv = [old_argv[0], *clean_tokens]
+    try:
+        return int(aio.run_with_compact_stdout(_main_dispatch, compact=has_compact) or 0)
+    finally:
+        sys.argv = old_argv
+
+
+def _main_dispatch():
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         _cli_help()
         return 0

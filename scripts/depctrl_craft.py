@@ -1172,3 +1172,17 @@ def align_distribute_events(spec: dict[str, Any]) -> dict[str, Any]:
         "count": len(out_items),
         "items": out_items,
     }
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "depctrl_craft.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/motion_studio.py --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

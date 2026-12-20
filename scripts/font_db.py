@@ -3528,7 +3528,61 @@ def cmd_label(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument("--schema", action="store_true", default=False)
+                p.add_argument("--compact", action="store_true", default=False)
+                if recursive:
+                    for act in p._actions:
+                        if isinstance(act, argparse._SubParsersAction):
+                            for sp in act.choices.values():
+                                sp.add_argument("--schema", action="store_true", default=False)
+                                sp.add_argument("--compact", action="store_true", default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if "--schema" not in toks:
+                    return None
+                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
+                subcmd = None
+                rest = list(toks)
+                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
+                    subcmd = rest.pop(0)
+                unknown = [t for t in rest if t not in ("--schema", "--compact")]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
+                payload = {
+                    "schema": "ass-studio.cli-schema.v1",
+                    "command": cmd_label,
+                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
+                }
+                if sub_act and not subcmd:
+                    payload["subcommands"] = list(sub_act.choices.keys())
+                sep = (",", ":") if "--compact" in rest else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def run_with_compact_stdout(fn, *, compact=False, **_kw):
+                return fn()
+
+        return _Fallback()
+
+
 def main(argv=None) -> int:
+    aio = _load_agent_io()
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3636,6 +3690,23 @@ def main(argv=None) -> int:
     p_lb.add_argument("--face-idx", type=int, default=0)
     p_lb.add_argument("--db")
 
+    aio.add_agent_flags(p)
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        "font_db.py",
+        p,
+        examples={
+            None: "python3 scripts/font_db.py stats --compact",
+            "inspect": "python3 scripts/font_db.py inspect /path/to/font.ttf --compact",
+            "match-font": "python3 scripts/font_db.py match-font /path/to/orig.ttf --text 'Đêm Hè' --compact",
+            "search": "python3 scripts/font_db.py search --vibe 'playful rounded' --no-allcaps --compact",
+            "match-image": "python3 scripts/font_db.py match-image sign_crop.png --text 'Đêm Hè' --compact",
+            "stats": "python3 scripts/font_db.py stats --compact",
+        },
+    )
+    if schema_rc is not None:
+        return schema_rc
+
     args = p.parse_args(argv)
     dispatch = {
         "index": cmd_index,
@@ -3650,7 +3721,7 @@ def main(argv=None) -> int:
         "stats": cmd_stats,
         "label": cmd_label,
     }
-    return dispatch[args.cmd](args)
+    return int(aio.run_with_compact_stdout(lambda: dispatch[args.cmd](args), compact=args.compact) or 0)
 
 
 if __name__ == "__main__":

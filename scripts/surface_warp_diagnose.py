@@ -550,3 +550,16 @@ def run_diagnose_surface(
         out_p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         doc["output"] = str(out_p)
     return doc
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    print(json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "surface_warp_diagnose.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/surface_warp.py diagnose --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

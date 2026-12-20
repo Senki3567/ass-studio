@@ -234,13 +234,74 @@ def run_fit(path, model, threshold=2., ransac=False, seed=0):
             'limits': 'Forward reprojection error only. No automatic tracking, interpolation, ASS conversion or visual acceptance. Measured reference coordinates must be common within each segment.'}
 
 
-def main():
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument('--schema', action='store_true', default=False)
+                p.add_argument('--compact', action='store_true', default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if '--schema' not in toks:
+                    return None
+                unknown = [t for t in toks if t not in ('--schema', '--compact')]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                payload = {
+                    'schema': 'ass-studio.cli-schema.v1',
+                    'command': script_name,
+                    'required_args': ['csv', '--model', '--output'],
+                    'optional_flags': ['--threshold-px', '--ransac', '--seed', '--force', '--schema', '--compact'],
+                    'minimal_example': (examples or {}).get(None, f'python3 scripts/{script_name} points.csv --model similarity --output track.json --compact'),
+                }
+                sep = (',', ':') if '--compact' in toks else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag)
+
+            @staticmethod
+            def emit_json(data, *, compact=False, report_path=None, **_kw):
+                out = dict(data)
+                if compact and report_path is not None:
+                    out['full_report'] = str(Path(report_path).resolve())
+                sep = (',', ':') if compact else None
+                print(json.dumps(out, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+
+        return _Fallback()
+
+
+def main(argv=None):
+    aio = _load_agent_io()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('csv'); parser.add_argument('--model', choices=MINIMUM, required=True)
     parser.add_argument('--threshold-px', type=float, default=2.)
     parser.add_argument('--ransac', action='store_true'); parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--output', required=True); parser.add_argument('--force', action='store_true')
-    args = parser.parse_args()
+    aio.add_agent_flags(parser)
+
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        'motion_fit.py',
+        parser,
+        examples={None: 'python3 scripts/motion_fit.py points.csv --model similarity --output track.json --compact'},
+    )
+    if schema_rc is not None:
+        return schema_rc
+
+    args = parser.parse_args(argv)
     try:
         output, source = Path(args.output).resolve(), Path(args.csv).resolve()
         if output == source or (output.exists() and not args.force):
@@ -249,7 +310,11 @@ def main():
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+'\n', encoding='utf-8')
         counts = {key: sum(row['status'] == key for row in report['frames']) for key in ['fitted', 'needs_review', 'failed']}
-        print(json.dumps({'output': str(output), 'frame_status_counts': counts, 'unmeasured_frame_intervals': report['unmeasured_frame_intervals']}))
+        summary = {'output': str(output), 'frame_status_counts': counts, 'unmeasured_frame_intervals': report['unmeasured_frame_intervals']}
+        if aio.is_compact(args.compact):
+            aio.emit_json(summary, compact=True, report_path=output)
+        else:
+            print(json.dumps(summary))
         return 3 if counts['failed'] or counts['needs_review'] else 0
     except (ValueError, OSError, KeyError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)

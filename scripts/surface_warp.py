@@ -3635,6 +3635,18 @@ def main(argv: list[str] | None = None) -> int:
         agent_io.add_compact_arg(_sp)
         agent_io.add_schema_arg(_sp)
 
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(
+            {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "surface_warp.py",
+                "subcommands": list(sub.choices.keys()),
+                "minimal_example": "python3 scripts/surface_warp.py diagnose --frames-dir frames --roi 100,80,320,180 --compact",
+            },
+            compact=("--compact" in raw_argv),
+        )
+
     args = parser.parse_args(argv)
     cmd = args.command
     if getattr(args, "schema", False):

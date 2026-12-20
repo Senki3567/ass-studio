@@ -23,7 +23,10 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from ass_tools import Document
+try:
+    from ass_tools import Document
+except ImportError:
+    Document = None  # type: ignore[assignment]
 
 _BLOCK_RE = re.compile(r'\{([^}]*)\}')
 _FN_RE = re.compile(r'\\fn([^\\}]*)')
@@ -393,7 +396,67 @@ def compile_ass_shapes_to_ttf(shapes_input, out_ttf, family_name, upem=1000, cur
     }
 
 
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument('--schema', action='store_true', default=False)
+                p.add_argument('--compact', action='store_true', default=False)
+                if recursive:
+                    for act in p._actions:
+                        if isinstance(act, argparse._SubParsersAction):
+                            for sp in act.choices.values():
+                                sp.add_argument('--schema', action='store_true', default=False)
+                                sp.add_argument('--compact', action='store_true', default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if '--schema' not in toks:
+                    return None
+                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
+                subcmd = None
+                rest = list(toks)
+                if sub_act and rest and not rest[0].startswith('-') and rest[0] in sub_act.choices:
+                    subcmd = rest.pop(0)
+                unknown = [t for t in rest if t not in ('--schema', '--compact')]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                cmd_label = f'{script_name} {subcmd}'.strip() if subcmd else script_name
+                payload = {
+                    'schema': 'ass-studio.cli-schema.v1',
+                    'command': cmd_label,
+                    'subcommands': list(sub_act.choices.keys()) if (sub_act and not subcmd) else None,
+                    'minimal_example': (examples or {}).get(subcmd, f'python3 scripts/{cmd_label} --compact'),
+                }
+                if payload['subcommands'] is None:
+                    del payload['subcommands']
+                sep = (',', ':') if '--compact' in rest else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag)
+
+            @staticmethod
+            def emit_json(data, *, compact=False, **_kw):
+                sep = (',', ':') if compact else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+
+        return _Fallback()
+
+
 def main(argv=None):
+    aio = _load_agent_io()
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
 
@@ -410,6 +473,20 @@ def main(argv=None):
     a2t.add_argument('--output', required=True)
     a2t.add_argument('--upem', type=int, default=1000)
 
+    aio.add_agent_flags(p)
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        'font_pack.py',
+        p,
+        examples={
+            None: 'python3 scripts/font_pack.py subset ep.ass --font-dir Fonts --out-dir subset_out --compact',
+            'subset': 'python3 scripts/font_pack.py subset ep.ass --font-dir Fonts --out-dir subset_out --compact',
+            'ass2ttf': 'python3 scripts/font_pack.py ass2ttf --shapes-json shapes.json --family SignShapes --output shapes.ttf --compact',
+        },
+    )
+    if schema_rc is not None:
+        return schema_rc
+
     args = p.parse_args(argv)
     try:
         if args.command == 'subset':
@@ -420,7 +497,7 @@ def main(argv=None):
         else:
             raw = json.loads(Path(args.shapes_json).read_text(encoding='utf-8'))
             res = compile_ass_shapes_to_ttf(raw, out_ttf=args.output, family_name=args.family, upem=args.upem)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        aio.emit_json(res, compact=args.compact)
         return 0
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)

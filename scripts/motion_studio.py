@@ -2743,6 +2743,16 @@ def main(argv=None):
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     _ms_tail = raw_argv[1:]
+    if raw_argv and '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
+        return agent_io.emit_schema(
+            {
+                'schema': 'ass-studio.cli-schema.v1',
+                'command': 'motion_studio.py',
+                'subcommands': list(sub.choices.keys()),
+                'minimal_example': 'python3 scripts/motion_studio.py compile motion_spec.json --output-ass events.ass --compact',
+            },
+            compact=('--compact' in raw_argv),
+        )
     if raw_argv and raw_argv[0] in sub.choices and '--schema' in _ms_tail and set(_ms_tail).issubset({'--schema', '--compact'}):
         cname = raw_argv[0]
         schema_payload = COMMAND_SCHEMAS.get(cname) or {

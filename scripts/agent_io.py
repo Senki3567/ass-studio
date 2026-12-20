@@ -275,3 +275,130 @@ def normalize_frame_indices_0based(paths: list[Path]) -> tuple[list[Path], list[
         return [p for _, p in pairs], [idx for idx, _ in pairs], False
     return ordered, list(range(len(ordered))), False
 
+
+def add_agent_flags(parser, *, recursive: bool = True) -> None:
+    """Attach --schema and --compact to an argparse parser (and optionally all subparsers)."""
+    import argparse as _argparse
+
+    def _attach(p) -> None:
+        existing = {opt for act in p._actions for opt in act.option_strings}
+        if "--schema" not in existing:
+            add_schema_arg(p)
+        if "--compact" not in existing:
+            add_compact_arg(p)
+        if recursive:
+            for act in p._actions:
+                if isinstance(act, _argparse._SubParsersAction):
+                    for sp in act.choices.values():
+                        _attach(sp)
+
+    _attach(parser)
+
+
+def build_argparse_schema(
+    script_name: str,
+    parser,
+    *,
+    subcommand: str | None = None,
+    examples: dict[str | None, str] | None = None,
+) -> dict[str, Any]:
+    """Introspect an argparse parser (or subparser) into ass-studio.cli-schema.v1."""
+    import argparse as _argparse
+
+    sub_action = next((a for a in parser._actions if isinstance(a, _argparse._SubParsersAction)), None)
+    target = sub_action.choices[subcommand] if (subcommand and sub_action) else parser
+    required_args: list[str] = []
+    optional_flags: list[str] = []
+    for act in target._actions:
+        if isinstance(act, _argparse._SubParsersAction) or act.dest == "help":
+            continue
+        if act.option_strings:
+            flag = next((o for o in act.option_strings if o.startswith("--")), act.option_strings[-1])
+            if act.required:
+                required_args.append(flag)
+            else:
+                optional_flags.append(flag)
+        else:
+            if act.nargs in ("?", "*"):
+                optional_flags.append(act.dest)
+            else:
+                required_args.append(act.dest)
+
+    cmd_label = f"{script_name} {subcommand}".strip() if subcommand else script_name
+    payload: dict[str, Any] = {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": cmd_label,
+        "required_args": required_args,
+        "optional_flags": optional_flags,
+    }
+    if not subcommand and sub_action is not None:
+        payload["subcommands"] = list(sub_action.choices.keys())
+    ex_map = examples or {}
+    ex = ex_map.get(subcommand) if subcommand in ex_map else ex_map.get(None)
+    if ex:
+        payload["minimal_example"] = ex
+    else:
+        payload["minimal_example"] = f"python3 scripts/{cmd_label} --compact"
+    return payload
+
+
+def maybe_emit_schema(
+    argv: list[str] | tuple[str, ...] | None,
+    script_name: str,
+    parser,
+    *,
+    examples: dict[str | None, str] | None = None,
+) -> int | None:
+    """Handle `<script> [subcmd] --schema [--compact]` early, rejecting unknown flags."""
+    import argparse as _argparse
+
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if "--schema" not in tokens:
+        return None
+    sub_action = next((a for a in parser._actions if isinstance(a, _argparse._SubParsersAction)), None)
+    subcmd: str | None = None
+    rest = list(tokens)
+    if sub_action is not None and rest and not rest[0].startswith("-"):
+        if rest[0] in sub_action.choices:
+            subcmd = rest.pop(0)
+    unknown = [t for t in rest if t not in ("--schema", "--compact")]
+    if unknown:
+        print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+        return 2
+    schema_dict = build_argparse_schema(script_name, parser, subcommand=subcmd, examples=examples)
+    return emit_schema(schema_dict, compact=is_compact("--compact" in rest))
+
+
+def run_with_compact_stdout(fn, *, compact: bool = False, max_items: int = 12):
+    """Run a CLI handler; if compact mode is active and stdout is JSON, re-emit 1-line compact JSON."""
+    if not is_compact(compact):
+        return fn()
+    import contextlib as _contextlib
+    import io as _io
+
+    buf = _io.StringIO()
+    with _contextlib.redirect_stdout(buf):
+        rc = fn()
+    raw = buf.getvalue()
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            sys.stdout.write(raw)
+        else:
+            emit_json(parsed, compact=True, max_items=max_items)
+    return rc
+
+
+if __name__ == "__main__":
+    print(json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "agent_io.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/studio_pipeline.py --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
+    raise SystemExit(2)
+
+

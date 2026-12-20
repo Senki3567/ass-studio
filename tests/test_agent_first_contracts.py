@@ -331,6 +331,96 @@ class TestAgentFirstContracts(unittest.TestCase):
             ))
             self.assertEqual(mcp_pb_err.get("ok"), False)
 
+    def test_all_29_entrypoints_top_level_and_subcmd_schema_compact_plus_guards(self):
+        all_entrypoints = [
+            "studio_pipeline.py", "ass_studio_mcp.py", "colab_bridge.py", "studio_check.py",
+            "video_frames.py", "visual_evidence.py", "shot_detect.py", "scan_layout_overflow.py", "libass_render.py",
+            "ass_tools.py", "ass_organize.py", "ass_optimize.py", "shape_ops.py", "craft_bridge.py",
+            "motion_track.py", "motion_studio.py", "motion_fit.py", "surface_warp.py", "object_clip.py", "occlusion_clip.py",
+            "font_db.py", "typesetting_fonts.py", "font_vi_patch.py", "font_pack.py", "cel_font.py",
+            "ocr_worker.py", "alignment/sub_align.py", "kfx_inspect.py", "typesetting_subs.py",
+        ]
+        for ep in all_entrypoints:
+            proc = _run_script(ep, "--schema", "--compact")
+            self.assertEqual(proc.returncode, 0, f"{ep} --schema --compact failed: {proc.stderr}")
+            self.assertEqual(len(proc.stdout.strip().splitlines()), 1, f"{ep} --schema --compact not 1-line JSON")
+            data = json.loads(proc.stdout)
+            self.assertEqual(data.get("schema"), "ass-studio.cli-schema.v1", f"Unexpected schema for {ep}: {data}")
+            self.assertIn("command", data)
+
+        # Subcommand schema discovery on all newly standardized Font/OCR/Karaoke/Craft/Alignment CLIs
+        subcmd_cases = [
+            ("font_vi_patch.py", ["plan", "--schema", "--compact"]),
+            ("font_vi_patch.py", ["patch", "--schema", "--compact"]),
+            ("font_vi_patch.py", ["qa", "--schema", "--compact"]),
+            ("font_db.py", ["match-font", "--schema", "--compact"]),
+            ("font_db.py", ["search", "--schema", "--compact"]),
+            ("typesetting_fonts.py", ["search", "--schema", "--compact"]),
+            ("typesetting_fonts.py", ["detect", "--schema", "--compact"]),
+            ("font_pack.py", ["subset", "--schema", "--compact"]),
+            ("font_pack.py", ["ass2ttf", "--schema", "--compact"]),
+            ("ocr_worker.py", ["preflight", "--schema", "--compact"]),
+            ("ocr_worker.py", ["batch-extract", "--schema", "--compact"]),
+            ("typesetting_subs.py", ["search", "--schema", "--compact"]),
+            ("craft_bridge.py", ["render-compare", "--schema", "--compact"]),
+            ("alignment/sub_align.py", ["sanitize-sync", "--schema", "--compact"]),
+        ]
+        for ep, argv in subcmd_cases:
+            proc = _run_script(ep, *argv)
+            self.assertEqual(proc.returncode, 0, f"{ep} {argv} failed: {proc.stderr}")
+            data = json.loads(proc.stdout)
+            self.assertEqual(data.get("schema"), "ass-studio.cli-schema.v1")
+            self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+
+        # Reject bogus flags alongside --schema
+        for ep, argv in (
+            ("font_vi_patch.py", ["plan", "--schema", "--bogus-xyz"]),
+            ("font_db.py", ["stats", "--schema", "--bogus-xyz"]),
+            ("ocr_worker.py", ["preflight", "--schema", "--bogus-xyz"]),
+            ("kfx_inspect.py", ["--schema", "--bogus-xyz"]),
+            ("cel_font.py", ["--schema", "--bogus-xyz"]),
+            ("craft_bridge.py", ["check", "--schema", "--bogus-xyz"]),
+        ):
+            proc = _run_script(ep, *argv)
+            self.assertNotEqual(proc.returncode, 0, f"{ep} {argv} must reject unknown flags")
+
+        # Internal modules emit structured internal_module JSON pointer when run directly
+        for mod in (
+            "agent_io.py",
+            "bezier_fit.py",
+            "depctrl_craft.py",
+            "surface_warp_diagnose.py",
+            "surface_warp_mesh.py",
+            "surface_warp_ribbon.py",
+            "object_clip_perception.py",
+            "object_clip_temporal.py",
+            "font_vi_geometry.py",
+            "font_vi_qa.py",
+        ):
+            proc = _run_script(mod)
+            self.assertEqual(proc.returncode, 2, f"Internal module {mod} should exit 2 when run directly")
+            err_doc = json.loads(proc.stderr)
+            self.assertEqual(err_doc["ok"], False)
+            self.assertEqual(err_doc["error"]["code"], "internal_module")
+            self.assertIn("scripts/", err_doc["error"]["use_entrypoint"])
+
+        # Standalone degradation without agent_io.py for newly standardized scripts
+        with tempfile.TemporaryDirectory(prefix="standalone_af_") as td:
+            iso = Path(td) / "scripts"
+            iso.mkdir()
+            for name in ("cel_font.py", "font_pack.py", "motion_fit.py", "typesetting_subs.py", "ocr_worker.py", "craft_bridge.py"):
+                shutil.copyfile(SCRIPTS_DIR / name, iso / name)
+                p = subprocess.run(
+                    [sys.executable, str(iso / name), "--schema", "--compact"],
+                    cwd=td, capture_output=True, text=True,
+                )
+                self.assertEqual(p.returncode, 0, f"{name} standalone --schema failed: {p.stderr}")
+                self.assertEqual(json.loads(p.stdout)["schema"], "ass-studio.cli-schema.v1")
+
+        # Zero legacy --sample-points drift in references/
+        for md in (ROOT / "references").rglob("*.md"):
+            self.assertNotIn("--sample-points", md.read_text(encoding="utf-8"), f"Legacy --sample-points left in {md}")
+
 
 if __name__ == "__main__":
     unittest.main()

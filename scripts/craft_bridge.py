@@ -856,14 +856,81 @@ def render_compare_subcommand(args):
     ass_png = rgba_dir / f"render_0000_{time_ms}.png"
     sys.path.insert(0, str(scripts_dir))
     import visual_evidence
+    roi_ltrb = None
+    if args.roi:
+        if len(args.roi) == 1 and "," in str(args.roi[0]):
+            parts = [int(round(float(t.strip()))) for t in str(args.roi[0]).split(",") if t.strip()]
+            if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+                print(f"Error: invalid --roi {args.roi[0]!r}; expected x,y,w,h", file=sys.stderr)
+                return 2
+            roi_ltrb = (parts[0], parts[1], parts[0] + parts[2], parts[1] + parts[3])
+        elif len(args.roi) == 4:
+            roi_ltrb = tuple(int(v) for v in args.roi)
+        else:
+            print(f"Error: invalid --roi {args.roi!r}; expected x,y,w,h or LEFT TOP RIGHT BOTTOM", file=sys.stderr)
+            return 2
     diff_report = visual_evidence.compare_images(
-        ec_png, ass_png, out_dir, roi=args.roi, force=True
+        ec_png, ass_png, out_dir, roi=roi_ltrb, force=True
     )
     print(json.dumps(diff_report, indent=2, ensure_ascii=False))
     return 0
 
 
-def main():
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument("--schema", action="store_true", default=False)
+                p.add_argument("--compact", action="store_true", default=False)
+                if recursive:
+                    for act in p._actions:
+                        if isinstance(act, argparse._SubParsersAction):
+                            for sp in act.choices.values():
+                                sp.add_argument("--schema", action="store_true", default=False)
+                                sp.add_argument("--compact", action="store_true", default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if "--schema" not in toks:
+                    return None
+                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
+                subcmd = None
+                rest = list(toks)
+                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
+                    subcmd = rest.pop(0)
+                unknown = [t for t in rest if t not in ("--schema", "--compact")]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
+                payload = {
+                    "schema": "ass-studio.cli-schema.v1",
+                    "command": cmd_label,
+                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
+                }
+                if sub_act and not subcmd:
+                    payload["subcommands"] = list(sub_act.choices.keys())
+                sep = (",", ":") if "--compact" in rest else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def run_with_compact_stdout(fn, *, compact=False, **_kw):
+                return fn()
+
+        return _Fallback()
+
+
+def main(argv=None):
+    aio = _load_agent_io()
     parser = argparse.ArgumentParser(description="Deep Production Bridge for ASS Studio")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -913,21 +980,36 @@ def main():
     p_rc.add_argument("--ec-png", help="Pre-rendered EffectCraft reference PNG (optional)")
     p_rc.add_argument("--font-dir", action="append", default=[], help="Font directory for libass")
     p_rc.add_argument("--size", default="1920x1080", help="Render resolution WIDTHxHEIGHT")
-    p_rc.add_argument("--roi", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
+    p_rc.add_argument("--roi", nargs="+", metavar="ROI", help="ROI as x,y,w,h (canonical) or LEFT TOP RIGHT BOTTOM")
     p_rc.add_argument("--output", required=True, help="Output directory for diff artifacts")
 
-    args = parser.parse_args()
-    if args.subcommand == "check":
-        sys.exit(check_subcommand(args))
-    elif args.subcommand == "svg-to-ass":
-        sys.exit(svg_to_ass_subcommand(args))
-    elif args.subcommand == "extract-keyframes":
-        sys.exit(extract_keyframes_subcommand(args))
-    elif args.subcommand == "keyframes-to-ass":
-        sys.exit(keyframes_to_ass_subcommand(args))
-    elif args.subcommand == "render-compare":
-        sys.exit(render_compare_subcommand(args))
+    aio.add_agent_flags(parser)
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        "craft_bridge.py",
+        parser,
+        examples={
+            None: "python3 scripts/craft_bridge.py check --compact",
+            "check": "python3 scripts/craft_bridge.py check --compact",
+            "svg-to-ass": "python3 scripts/craft_bridge.py svg-to-ass mask.svg --format clip --compact",
+            "extract-keyframes": "python3 scripts/craft_bridge.py extract-keyframes --project sign.ecproj --output track.json --compact",
+            "keyframes-to-ass": "python3 scripts/craft_bridge.py keyframes-to-ass track.json --mode fbf --compact",
+            "render-compare": "python3 scripts/craft_bridge.py render-compare cand.ass --time-s 1.0 --ec-png ref.png --roi 100,80,400,200 --output diff_out --compact",
+        },
+    )
+    if schema_rc is not None:
+        return schema_rc
+
+    args = parser.parse_args(argv)
+    dispatch = {
+        "check": check_subcommand,
+        "svg-to-ass": svg_to_ass_subcommand,
+        "extract-keyframes": extract_keyframes_subcommand,
+        "keyframes-to-ass": keyframes_to_ass_subcommand,
+        "render-compare": render_compare_subcommand,
+    }
+    return int(aio.run_with_compact_stdout(lambda: dispatch[args.subcommand](args), compact=args.compact) or 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

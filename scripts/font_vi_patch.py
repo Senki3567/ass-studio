@@ -3960,7 +3960,70 @@ def cmd_qa(args: argparse.Namespace) -> int:
     return 0 if payload["passed"] else 1
 
 
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument("--schema", action="store_true", default=False)
+                p.add_argument("--compact", action="store_true", default=False)
+                if recursive:
+                    for act in p._actions:
+                        if isinstance(act, argparse._SubParsersAction):
+                            for sp in act.choices.values():
+                                sp.add_argument("--schema", action="store_true", default=False)
+                                sp.add_argument("--compact", action="store_true", default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if "--schema" not in toks:
+                    return None
+                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
+                subcmd = None
+                rest = list(toks)
+                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
+                    subcmd = rest.pop(0)
+                unknown = [t for t in rest if t not in ("--schema", "--compact")]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
+                payload = {
+                    "schema": "ass-studio.cli-schema.v1",
+                    "command": cmd_label,
+                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
+                }
+                if sub_act and not subcmd:
+                    payload["subcommands"] = list(sub_act.choices.keys())
+                sep = (",", ":") if "--compact" in rest else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag)
+
+            @staticmethod
+            def emit_json(data, *, compact=False, **_kw):
+                sep = (",", ":") if compact else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+
+            @staticmethod
+            def run_with_compact_stdout(fn, *, compact=False, **_kw):
+                return fn()
+
+        return _Fallback()
+
+
 def build_parser() -> argparse.ArgumentParser:
+    aio = _load_agent_io()
     p = argparse.ArgumentParser(description="Vietnamese Font Localization & Refinement CLI for ASS Studio (M7)")
     p.add_argument("--list-profiles", action="store_true", help="List available M7 archetype profiles and parameters as JSON")
     sub = p.add_subparsers(dest="cmd", required=False)
@@ -4040,36 +4103,54 @@ def build_parser() -> argparse.ArgumentParser:
     sp_qa.add_argument("--min-gap", type=float, default=50.0, help="Minimum horizontal gap (font units) for horn kerning")
     sp_qa.add_argument("--out-font", help="Output font path when applying fixes (default: overwrite input)")
 
+    aio.add_agent_flags(p)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    aio = _load_agent_io()
+    parser = build_parser()
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        "font_vi_patch.py",
+        parser,
+        examples={
+            None: "python3 scripts/font_vi_patch.py plan orig.ttf --ass ep.ass --profile auto --compact",
+            "plan": "python3 scripts/font_vi_patch.py plan orig.ttf --ass ep.ass --profile auto --compact",
+            "patch": "python3 scripts/font_vi_patch.py patch orig.ttf --ass ep.ass --scope sign --out-dir Fonts --compact",
+            "tweak": "python3 scripts/font_vi_patch.py tweak sign_recipe.json --set marks.hookabove.sx=1.12 --rebuild --compact",
+            "verify": "python3 scripts/font_vi_patch.py verify orig.ttf Orig_VI.ttf --text 'Đêm Hè' --compact",
+            "export-svg": "python3 scripts/font_vi_patch.py export-svg orig.ttf --chars 'Đ,Ơ,Ự' --out-dir svg_edit --compact",
+            "render-p1": "python3 scripts/font_vi_patch.py render-p1 orig.otf --text 'Đêm Hè' --fontsize 64 --compact",
+            "qa": "python3 scripts/font_vi_patch.py qa Orig_VI.ttf --compact",
+        },
+    )
+    if schema_rc is not None:
+        return schema_rc
+
     raw_argv = argv if argv is not None else sys.argv[1:]
     if "--list-profiles" in raw_argv:
-        print(json.dumps(_format_profiles_payload(), indent=2, ensure_ascii=False))
+        compact = aio.is_compact("--compact" in raw_argv)
+        aio.emit_json(_format_profiles_payload(), compact=compact)
         return 0
-    parser = build_parser()
     args = parser.parse_args(argv)
     if args.list_profiles:
-        print(json.dumps(_format_profiles_payload(), indent=2, ensure_ascii=False))
+        aio.emit_json(_format_profiles_payload(), compact=args.compact)
         return 0
     if not args.cmd:
         parser.print_help()
         return 2
-    if args.cmd == "plan":
-        return cmd_plan(args)
-    if args.cmd == "patch":
-        return cmd_patch(args)
-    if args.cmd == "tweak":
-        return cmd_tweak(args)
-    if args.cmd == "verify":
-        return cmd_verify(args)
-    if args.cmd == "export-svg":
-        return cmd_export_svg(args)
-    if args.cmd == "render-p1":
-        return cmd_render_p1(args)
-    if args.cmd == "qa":
-        return cmd_qa(args)
+    dispatch = {
+        "plan": cmd_plan,
+        "patch": cmd_patch,
+        "tweak": cmd_tweak,
+        "verify": cmd_verify,
+        "export-svg": cmd_export_svg,
+        "render-p1": cmd_render_p1,
+        "qa": cmd_qa,
+    }
+    if args.cmd in dispatch:
+        return int(aio.run_with_compact_stdout(lambda: dispatch[args.cmd](args), compact=args.compact) or 0)
     return 1
 
 

@@ -2,9 +2,9 @@
 
 Tài liệu tra cứu lệnh tầng 1 (chỉ nạp khi cần gọi script cụ thể). Chạy bằng Python 3 từ thư mục chứa `SKILL.md` (hoặc gọi đường dẫn tuyệt đối tới `scripts/`).
 
-> **Chuẩn giao diện chung trên các primitive & engine chính:**
+> **Chuẩn giao diện chung trên toàn bộ 29/29 script entry-point (Lớp A/B/C/D):**
+> - `--schema [--compact]`: in JSON Schema (`ass-studio.cli-schema.v1`) + ví dụ tối thiểu rồi thoát `0` (hỗ trợ cả mức gốc `<script>.py --schema --compact` lẫn từng lệnh con `<script>.py <subcmd> --schema --compact`; tự từ chối cờ lạ kèm `--schema`).
 > - `--compact` (hoặc `ASS_STUDIO_COMPACT=1`): xuất JSON 1 dòng rút gọn kèm đường dẫn báo cáo đầy đủ.
-> - `--schema`: in JSON Schema + ví dụ tối thiểu rồi thoát `0` (không cần truyền file đầu vào).
 > - `--force`: cho phép ghi đè file output đã tồn tại (không bao giờ ghi đè file input).
 > - **Tọa độ & thời gian chuẩn hóa**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, và chỉ số frame **`0-based` / PTS** đồng nhất giữa `video_frames.py`, `motion_track.py`, `object_clip.py`, `surface_warp.py` (tự động rebase `frame_0001.png..N` về `0..N-1` khi không có `frames.json`).
 
@@ -20,12 +20,12 @@ Tài liệu tra cứu lệnh tầng 1 (chỉ nạp khi cần gọi script cụ t
 | **Lớp C — Batch / FBF Automation Engines** | Chỉ gọi cho phần **lặp nhiều frame** hoặc **lặp nhiều glyph** | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `occlusion_clip.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
 
 <details>
-<summary><strong>Module nội bộ (Agent không cần gọi trực tiếp)</strong></summary>
+<summary><strong>Module nội bộ (Agent không cần gọi trực tiếp — chạy thẳng sẽ trả JSON `internal_module` trỏ về entry-point)</strong></summary>
 
 - **Hạ tầng chung & hình học lõi**: `agent_io.py`, `bezier_fit.py`, `depctrl_craft.py`.
 - **Module con của `surface_warp.py`**: `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
 - **Module con của `object_clip.py`**: `object_clip_perception.py`, `object_clip_temporal.py`.
-- **Module con của `font_vi_patch.py`**: `font_vi_geometry.py`, `font_vi_ff_ops.py`, `font_vi_qa.py`.
+- **Module con của `font_vi_patch.py`**: `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
 - **Module con của `alignment/sub_align.py` & kho sub**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `alignment/test_sub_align.py`, `typesetting_subs_mcp.py`.
 - **Colab GPU workers** (chạy gián tiếp qua `colab_bridge.py`, trừ chế độ offline `external_depth_png`): `colab_workers/*`, `colab_embed_worker.py`, `colab_vector_worker.py`.
 
@@ -212,37 +212,38 @@ python3 scripts/occlusion_clip.py detect --image /path/to/frame.png --model /pat
 ### C.4 Font Intelligence, Việt Hóa 2 Tầng (M7.1) & Cel-Ink
 
 ```bash
-# Tra cứu DB cục bộ + FontDNA-V2 & catalog fonts.typesetting.cc
-python3 scripts/font_db.py inspect /path/to/font_or_family
-python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --remote --contact-sheet /path/to/compare.png --verify-libass
-python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích"
-python3 scripts/font_db.py match-image /path/to/sign_crop.png --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
-python3 scripts/typesetting_fonts.py search --describe "hand-painted dry brush strokes energetic" --lang vie --verify-vi
-python3 scripts/typesetting_fonts.py detect /path/to/frame.png --identify --max-lines 4
-python3 scripts/typesetting_fonts.py preview <id1> <id2> --text "Câu tiếng Việt đích" --out /path/to/preview.png
-python3 scripts/typesetting_fonts.py ass-fonts /path/to/episode.ass
-python3 scripts/typesetting_fonts.py download <family_id> --mode hero --out ~/.local/share/fonts
+# Tra cứu DB cục bộ + FontDNA-V2 & catalog fonts.typesetting.cc (tất cả hỗ trợ --schema --compact)
+python3 scripts/font_db.py inspect /path/to/font_or_family --compact
+python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --remote --contact-sheet /path/to/compare.png --verify-libass --compact
+python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích" --compact
+python3 scripts/font_db.py match-image /path/to/sign_crop.png --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact
+python3 scripts/typesetting_fonts.py search --describe "hand-painted dry brush strokes energetic" --lang vie --verify-vi --compact
+python3 scripts/typesetting_fonts.py detect /path/to/frame.png --identify --max-lines 4 --compact
+python3 scripts/typesetting_fonts.py preview <id1> <id2> --text "Câu tiếng Việt đích" --out /path/to/preview.png --compact
+python3 scripts/typesetting_fonts.py ass-fonts /path/to/episode.ass --compact
+python3 scripts/typesetting_fonts.py download <family_id> --mode hero --out ~/.local/share/fonts --compact
 
-# Tầng 1 (Việt hóa hàng loạt) & Tầng 2 (tinh chỉnh tương tác) + Cel-Ink
-python3 scripts/font_vi_patch.py --list-profiles
-python3 scripts/font_vi_patch.py plan /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --profile auto
-python3 scripts/font_vi_patch.py patch /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --scope sign --profile auto --out-dir /path/to/Fonts --save-recipe /path/to/Fonts/sign_recipe.json --patch-ass /path/to/episode_vi.ass
-python3 scripts/font_vi_patch.py verify /path/to/orig.ttf /path/to/Fonts/Orig_VI.ttf --text "Câu tiếng Việt đích" --out-sheet /path/to/qa.png --out-bord4 /path/to/qa_bord4.png
-python3 scripts/font_vi_patch.py tweak /path/to/Fonts/sign_recipe.json --set marks.hookabove.sx=1.12 --rebuild --out-font /path/to/Fonts/Orig_VI.ttf --verify-sheet /path/to/qa_v2.png --verify-bord4 /path/to/qa_v2_bord4.png
-python3 scripts/font_vi_patch.py export-svg /path/to/orig.ttf --chars "Đ,Ơ,Ự" --out-dir /path/to/svg_edit
-python3 scripts/font_vi_patch.py render-p1 /path/to/orig.otf --text "Đêm Hè" --fontsize 64
-python3 scripts/cel_font.py /path/to/orig.ttf --out /path/to/orig_cel.ttf --wobble-px 0.8 --step-px 4 --seed 42 --strip-hinting
+# Tầng 1 (Việt hóa hàng loạt) & Tầng 2 (tinh chỉnh tương tác) + Cel-Ink + Subset/ASS2TTF
+python3 scripts/font_vi_patch.py --list-profiles --compact
+python3 scripts/font_vi_patch.py plan /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --profile auto --compact
+python3 scripts/font_vi_patch.py patch /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --scope sign --profile auto --out-dir /path/to/Fonts --save-recipe /path/to/Fonts/sign_recipe.json --patch-ass /path/to/episode_vi.ass --compact
+python3 scripts/font_vi_patch.py verify /path/to/orig.ttf /path/to/Fonts/Orig_VI.ttf --text "Câu tiếng Việt đích" --out-sheet /path/to/qa.png --out-bord4 /path/to/qa_bord4.png --compact
+python3 scripts/font_vi_patch.py tweak /path/to/Fonts/sign_recipe.json --set marks.hookabove.sx=1.12 --rebuild --out-font /path/to/Fonts/Orig_VI.ttf --verify-sheet /path/to/qa_v2.png --verify-bord4 /path/to/qa_v2_bord4.png --compact
+python3 scripts/font_vi_patch.py export-svg /path/to/orig.ttf --chars "Đ,Ơ,Ự" --out-dir /path/to/svg_edit --compact
+python3 scripts/font_vi_patch.py render-p1 /path/to/orig.otf --text "Đêm Hè" --fontsize 64 --compact
+python3 scripts/font_pack.py subset /path/to/ep.ass --font-dir /path/to/Fonts --out-dir /path/to/subset_fonts --compact
+python3 scripts/cel_font.py /path/to/orig.ttf --out /path/to/orig_cel.ttf --wobble-px 0.8 --step-px 4 --seed 42 --strip-hinting --compact
 ```
 
 ### C.5 OCR, Căn EN–VI, Karaoke & Kho Phụ Đề
 
 ```bash
-python3 scripts/ocr_worker.py --help
-python3 scripts/alignment/sub_align.py --help
-python3 scripts/kfx_inspect.py /path/to/karaoke.ass
-python3 scripts/typesetting_subs.py login --password <PASS>
-python3 scripts/typesetting_subs.py search Kaguya
-python3 scripts/typesetting_subs.py download 123 --output /path/to/subs
+python3 scripts/ocr_worker.py --schema --compact
+python3 scripts/alignment/sub_align.py --schema --compact
+python3 scripts/kfx_inspect.py /path/to/karaoke.ass --compact
+python3 scripts/typesetting_subs.py login --password <PASS> --compact
+python3 scripts/typesetting_subs.py search Kaguya --compact
+python3 scripts/typesetting_subs.py download 123 --output /path/to/subs --compact
 ```
 
 ### C.6 Colab GPU Offload Workers (Chạy qua `colab_bridge.py` hoặc offline)

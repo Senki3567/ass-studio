@@ -175,7 +175,66 @@ class TypesettingSubsClient:
         return dest
 
 
-def main():
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument("--schema", action="store_true", default=False)
+                p.add_argument("--compact", action="store_true", default=False)
+                if recursive:
+                    for act in p._actions:
+                        if isinstance(act, argparse._SubParsersAction):
+                            for sp in act.choices.values():
+                                sp.add_argument("--schema", action="store_true", default=False)
+                                sp.add_argument("--compact", action="store_true", default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if "--schema" not in toks:
+                    return None
+                sub_act = next((a for a in p._actions if isinstance(a, argparse._SubParsersAction)), None)
+                subcmd = None
+                rest = list(toks)
+                if sub_act and rest and not rest[0].startswith("-") and rest[0] in sub_act.choices:
+                    subcmd = rest.pop(0)
+                unknown = [t for t in rest if t not in ("--schema", "--compact")]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                cmd_label = f"{script_name} {subcmd}".strip() if subcmd else script_name
+                payload = {
+                    "schema": "ass-studio.cli-schema.v1",
+                    "command": cmd_label,
+                    "minimal_example": (examples or {}).get(subcmd, f"python3 scripts/{cmd_label} --compact"),
+                }
+                if sub_act and not subcmd:
+                    payload["subcommands"] = list(sub_act.choices.keys())
+                sep = (",", ":") if "--compact" in rest else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag)
+
+            @staticmethod
+            def emit_json(data, *, compact=False, **_kw):
+                sep = (",", ":") if compact else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+
+        return _Fallback()
+
+
+def main(argv=None):
+    aio = _load_agent_io()
     parser = argparse.ArgumentParser(description="CLI tool to search and download subtitles from subs.typesetting.cc")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -201,18 +260,41 @@ def main():
     p_dl.add_argument("fid", help="Script File ID (fid)")
     p_dl.add_argument("--output", "-o", default=".", help="Output directory or file path")
 
-    args = parser.parse_args()
+    aio.add_agent_flags(parser)
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        "typesetting_subs.py",
+        parser,
+        examples={
+            None: "python3 scripts/typesetting_subs.py search Kaguya --compact",
+            "login": "python3 scripts/typesetting_subs.py login --password <PASS> --compact",
+            "search": "python3 scripts/typesetting_subs.py search Kaguya --compact",
+            "anime": "python3 scripts/typesetting_subs.py anime 123 --compact",
+            "episode": "python3 scripts/typesetting_subs.py episode 456 --compact",
+            "download": "python3 scripts/typesetting_subs.py download 789 --output ./subs --compact",
+        },
+    )
+    if schema_rc is not None:
+        return schema_rc
+
+    args = parser.parse_args(argv)
+    compact = aio.is_compact(args.compact)
     client = TypesettingSubsClient()
 
     if args.command == "login":
         ok, msg = client.login(args.password)
-        print(msg)
-        sys.exit(0 if ok else 1)
+        if compact:
+            aio.emit_json({"ok": bool(ok), "message": msg}, compact=True)
+        else:
+            print(msg)
+        return 0 if ok else 1
 
     elif args.command == "search":
         try:
             results = client.search(args.query)
-            if args.json:
+            if compact:
+                aio.emit_json({"query": args.query, "items": results}, compact=True)
+            elif args.json:
                 print(json.dumps(results, ensure_ascii=False, indent=2))
             else:
                 if not results:
@@ -221,39 +303,53 @@ def main():
                     print(f"Tìm thấy {len(results)} anime cho '{args.query}':")
                     for a in results:
                         print(f"  [aid: {a.get('aid')}] {a.get('title')} ({a.get('title_ja') or ''}) | {a.get('n_episodes')} eps | Langs: {', '.join(a.get('langs', []))}")
+            return 0
         except Exception as e:
             print(f"Lỗi: {e}", file=sys.stderr)
-            sys.exit(1)
+            return 1
 
     elif args.command == "anime":
         try:
             data = client.get_anime_details(args.aid)
-            print(f"Anime: {data.get('title')} [aid: {data.get('aid')}]")
-            print(f"Episodes ({len(data.get('episodes', []))}):")
-            for ep in data.get("episodes", []):
-                print(f"  [eid: {ep.get('eid')}] Ep {ep.get('number')}: {ep.get('title') or ''} | {ep.get('n_bodies')} scripts | Langs: {', '.join(ep.get('langs', []))}")
+            if compact:
+                aio.emit_json(data, compact=True)
+            else:
+                print(f"Anime: {data.get('title')} [aid: {data.get('aid')}]")
+                print(f"Episodes ({len(data.get('episodes', []))}):")
+                for ep in data.get("episodes", []):
+                    print(f"  [eid: {ep.get('eid')}] Ep {ep.get('number')}: {ep.get('title') or ''} | {ep.get('n_bodies')} scripts | Langs: {', '.join(ep.get('langs', []))}")
+            return 0
         except Exception as e:
             print(f"Lỗi: {e}", file=sys.stderr)
-            sys.exit(1)
+            return 1
 
     elif args.command == "episode":
         try:
             scripts = client.get_episode_scripts(args.eid)
-            print(f"Tìm thấy {len(scripts)} scripts cho episode {args.eid}:")
-            for s in scripts:
-                print(f"  [fid: {s.get('fid')}] {s.get('filename')} | Group: {s.get('group')} | Lang: {s.get('lang')} | TS lines: {s.get('n_ts')} | TS peak: {s.get('ts_peak')}")
+            if compact:
+                aio.emit_json({"eid": args.eid, "scripts": scripts}, compact=True)
+            else:
+                print(f"Tìm thấy {len(scripts)} scripts cho episode {args.eid}:")
+                for s in scripts:
+                    print(f"  [fid: {s.get('fid')}] {s.get('filename')} | Group: {s.get('group')} | Lang: {s.get('lang')} | TS lines: {s.get('n_ts')} | TS peak: {s.get('ts_peak')}")
+            return 0
         except Exception as e:
             print(f"Lỗi: {e}", file=sys.stderr)
-            sys.exit(1)
+            return 1
 
     elif args.command == "download":
         try:
             dest = client.download_script(args.fid, args.output)
-            print(f"Đã tải thành công file về: {dest.resolve()}")
+            if compact:
+                aio.emit_json({"fid": args.fid, "output": str(dest.resolve())}, compact=True)
+            else:
+                print(f"Đã tải thành công file về: {dest.resolve()}")
+            return 0
         except Exception as e:
             print(f"Lỗi khi tải: {e}", file=sys.stderr)
-            sys.exit(1)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

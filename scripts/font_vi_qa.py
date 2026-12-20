@@ -953,3 +953,17 @@ def audit_diacritic_consistency(
         }
     finally:
         tt.close()
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "font_vi_qa.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/font_vi_patch.py qa --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

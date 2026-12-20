@@ -2208,6 +2208,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     _tail = raw_argv[1:]
+    if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(
+            {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "shape_ops.py",
+                "subcommands": list(sub.choices.keys()),
+                "minimal_example": 'python3 scripts/shape_ops.py normalize --drawing "m 0 0 l 100 0 100 50" --compact',
+            },
+            compact=("--compact" in raw_argv),
+        )
     if raw_argv and raw_argv[0] in _shape_schemas and "--schema" in _tail and set(_tail).issubset({"--schema", "--compact"}):
         return agent_io.emit_schema(_shape_schemas[raw_argv[0]], compact=("--compact" in _tail))
 

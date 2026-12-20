@@ -917,6 +917,18 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_compact_arg(p_org)
     agent_io.add_schema_arg(p_org)
 
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(
+            {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "studio_pipeline.py",
+                "subcommands": list(sub.choices.keys()),
+                "minimal_example": "python3 scripts/studio_pipeline.py qc ep.ass --out-dir qc_out --compact",
+            },
+            compact=("--compact" in raw_argv),
+        )
+
     args = parser.parse_args(argv)
     try:
         if getattr(args, "schema", False) and args.command in _PIPELINE_SCHEMAS:

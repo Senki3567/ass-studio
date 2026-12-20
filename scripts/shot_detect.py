@@ -318,6 +318,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
     }
     raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
+        return agent_io.emit_schema(
+            {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "shot_detect.py",
+                "subcommands": list(_sd_schemas.keys()),
+                "minimal_example": "python3 scripts/shot_detect.py detect video.mkv --output cuts.json --compact",
+            },
+            compact=("--compact" in raw_argv),
+        )
     if raw_argv and raw_argv[0] in _sd_schemas and "--schema" in raw_argv[1:] and set(raw_argv[1:]).issubset({"--schema", "--compact"}):
         return agent_io.emit_schema(_sd_schemas[raw_argv[0]], compact=("--compact" in raw_argv[1:]))
 

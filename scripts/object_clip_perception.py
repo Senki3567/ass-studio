@@ -725,3 +725,17 @@ def compute_safe_zones(
         "recommended_strip": best_band,
         "check_box_result": collision_report,
     }
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "object_clip_perception.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/object_clip.py --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

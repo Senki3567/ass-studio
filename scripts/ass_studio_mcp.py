@@ -1137,8 +1137,27 @@ def create_mcp_server():
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-tools", action="store_true", help="Print the 6 domain mega-tools and actions as JSON and exit 0")
+    if hasattr(agent_io, "add_schema_arg"):
+        agent_io.add_schema_arg(parser)
+    else:
+        parser.add_argument("--schema", action="store_true", default=False)
     agent_io.add_compact_arg(parser)
     args = parser.parse_args(argv)
+
+    if getattr(args, "schema", False):
+        agent_io.emit_json(
+            {
+                "schema": "ass-studio.cli-schema.v1",
+                "command": "ass_studio_mcp.py",
+                "required_args": [],
+                "optional_flags": ["--list-tools", "--schema", "--compact"],
+                "tools": sorted(TOOL_CATALOG.keys()),
+                "minimal_example": "python3 scripts/ass_studio_mcp.py --list-tools --compact",
+            },
+            compact=args.compact,
+            max_items=50,
+        )
+        return 0
 
     if args.list_tools:
         agent_io.emit_json(

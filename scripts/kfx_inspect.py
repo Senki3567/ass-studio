@@ -169,19 +169,80 @@ def inspect_path(path, encoding=None):
     return inspect_document(Document.read(path, encoding))
 
 
+def _load_agent_io():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import agent_io as _aio
+        return _aio
+    except ImportError:
+        class _Fallback:
+            @staticmethod
+            def add_agent_flags(p, *, recursive=True):
+                p.add_argument('--schema', action='store_true', default=False)
+                p.add_argument('--compact', action='store_true', default=False)
+
+            @staticmethod
+            def maybe_emit_schema(argv, script_name, p, *, examples=None):
+                toks = list(sys.argv[1:] if argv is None else argv)
+                if '--schema' not in toks:
+                    return None
+                unknown = [t for t in toks if t not in ('--schema', '--compact')]
+                if unknown:
+                    print(f"error: unrecognized arguments with --schema: {' '.join(unknown)}", file=sys.stderr)
+                    return 2
+                payload = {
+                    'schema': 'ass-studio.cli-schema.v1',
+                    'command': script_name,
+                    'required_args': ['ass'],
+                    'optional_flags': ['--encoding', '--pretty', '--schema', '--compact'],
+                    'minimal_example': (examples or {}).get(None, f'python3 scripts/{script_name} ep.ass --compact'),
+                }
+                sep = (',', ':') if '--compact' in toks else None
+                print(json.dumps(payload, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+                return 0
+
+            @staticmethod
+            def is_compact(flag=False):
+                return bool(flag)
+
+            @staticmethod
+            def emit_json(data, *, compact=False, **_kw):
+                sep = (',', ':') if compact else None
+                print(json.dumps(data, ensure_ascii=False, indent=None if sep else 2, separators=sep))
+
+        return _Fallback()
+
+
 def main(argv=None):
+    aio = _load_agent_io()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ass', help='ASS file to inspect; it is never modified')
     parser.add_argument('--encoding', help='Input encoding when BOM/UTF-8 detection is insufficient')
     parser.add_argument('--pretty', action='store_true', help='Indent JSON output')
+    aio.add_agent_flags(parser)
+
+    schema_rc = aio.maybe_emit_schema(
+        argv,
+        'kfx_inspect.py',
+        parser,
+        examples={None: 'python3 scripts/kfx_inspect.py karaoke.ass --compact'},
+    )
+    if schema_rc is not None:
+        return schema_rc
+
     args = parser.parse_args(argv)
     try:
         result = inspect_path(Path(args.ass), args.encoding)
     except (OSError, ValueError) as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
-    print(json.dumps(result, ensure_ascii=False, indent=2 if args.pretty else None,
-                     sort_keys=True))
+    if aio.is_compact(args.compact):
+        aio.emit_json(result, compact=True)
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2 if args.pretty else None,
+                         sort_keys=True))
     return 0
 
 

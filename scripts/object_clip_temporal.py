@@ -759,3 +759,17 @@ def _vectorize_mask_adaptive(
     best_res["epsilon_used"] = round(eps_used, 3)
     best_res["bbox"] = best_stats["bbox"]
     return best_res
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "object_clip_temporal.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/object_clip.py --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

@@ -854,3 +854,17 @@ def rotate_contours_preserve_bottom_center(
     new_ymin = min(rys)
     dx, dy = cx - new_cx, orig_ymin - new_ymin
     return [[(float(p[0]) + dx, float(p[1]) + dy, *p[2:]) for p in c] for c in rot]
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "font_vi_geometry.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/font_vi_patch.py --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)

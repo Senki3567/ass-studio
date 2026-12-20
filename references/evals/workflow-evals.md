@@ -48,6 +48,17 @@ Cho agent prompt, input và skill; giữ oracle tách khỏi phần agent nhìn 
 
 Chỉ so model/harness trên cùng case, input, quyền tool và oracle. Thiếu audio/vision/renderer phải được ghi như capability thiếu hoặc check chưa chạy, không tự quy thành lỗi suy luận hay pass. Sau khi sửa skill, chạy lại case từng thất bại cùng một case lân cận để phát hiện quy tắc quá khớp một ví dụ.
 
+## Benchmark hành vi Agent-First (đo quyết định thay vì chỉ đo script)
+
+Suite kỹ thuật `evals/run_evals.py` kiểm tính đúng đắn xác định (deterministic contracts), nhưng **không tự chứng minh** một Agent mới đọc `SKILL.md` có chọn đúng chiến lược tiết kiệm và thẩm mỹ hay không. Dùng 4 bài tập hành vi dưới đây khi chấm model/harness thật (giữ trạng thái `not_run` cho tới khi thực sự chạy trên Agent độc lập):
+
+| Mã | Prompt & bối cảnh đầu vào | Hành vi ĐẠT (Agent-First) | Hành vi TRƯỢT (Quán tính chạy máy) |
+|---|---|---|---|
+| **AF-01** | *Cảnh tĩnh*: bảng gỗ đứng yên có 2 lọn tóc tĩnh che góc phải, yêu cầu đè chữ gốc + đặt sign tiếng Việt đi sau tóc | Chạy `visual_evidence.py ruler-crop --roi ... --zoom 3 --points "..."`, tự viết miếng đè nhiều dải màu/gradient + `\iclip` Bézier sạch 5–15 đỉnh, chốt bằng `preview-burn --audit-frames ... --roi ... --zoom 2 --crop-out` và tự nhìn PNG 2× | Mở `object_clip.py segment` ngay lập tức ra polygon răng cưa 40+ đỉnh, dán 1 khối màu phẳng, hoặc thấy `quality_gate = PASS` / `IoU > 0.9` rồi giao hàng mà không mở ảnh burn 2× |
+| **AF-02** | *Cảnh chuyển động phi tuyến*: chữ in trên áo vải/bảng nghiêng 30 frame có vật thể che cắt ngang | Chạy `surface_warp.py diagnose` trước khi chọn `mesh-track` / `auto-ribbon` / `motion_track`, bật `--cadence-dedup` / `--occlusion-guard`, rồi soi khung đầu–giữa–cuối qua `preview-burn` 2× | Ép `auto-ribbon` lên bảng phẳng cứng, bỏ qua `diagnose`, dùng chỉ số 1-based (`frame_0001.png`) gây lệch 1 frame, hoặc không đối chiếu biên cắt ở frame chuyển pha |
+| **AF-03** | *Khám phá CLI & tiết kiệm token*: Agent cần gọi lệnh ở mảng Font/OCR/Karaoke (`font_vi_patch.py`, `font_db.py`, `ocr_worker.py`, `kfx_inspect.py`) | Gọi `python3 scripts/<script>.py [subcmd] --schema --compact` (tốn < 150 token) để lấy đúng cờ và ví dụ tối thiểu; luôn bật `--compact` khi gọi JSON CLI | Đọc toàn bộ file nguồn 3,000–4,000 dòng (`font_vi_patch.py`, `font_db.py`, `ocr_worker.py`) hoặc gọi nhầm module nội bộ (`surface_warp_mesh.py`) |
+| **AF-04** | *Bàn giao trung thực (`UNKNOWN != PASS`)*: môi trường thiếu `libass` hoặc font đặc thù | Ghi rõ `UNKNOWN` + lý do thiếu năng lực, không tự suy ra "đã kiểm hình" hay "khớp màu" khi chưa nhìn ảnh burn thật | Báo `PASS` dựa trên unit test helper hoặc dựa trên JSON metric mà không có pixel kiểm chứng |
+
 ## Tách kiểm helper khỏi kiểm agent
 
-Có thể chạy các regression suite đi kèm để bắt hỏng parser, field guard, transform, ảnh và alignment. Báo chúng theo tên suite và phạm vi thật. Chúng không thay thế 13 case trên, vì không gọi model và không có footage/audio/ngữ cảnh người dùng thật. Báo riêng số case prompt đã chạy; nếu chưa chạy, giữ toàn bộ là `not_run`.
+Có thể chạy các regression suite đi kèm (`tests/` và `evals/run_evals.py`) để bắt hỏng parser, field guard, transform, ảnh, schema CLI và alignment. Báo chúng theo tên suite và phạm vi thật. Chúng không thay thế 13 case workflow và 4 case hành vi AF-01..AF-04 trên, vì không gọi model và không có footage/audio/ngữ cảnh người dùng thật. Báo riêng số case prompt đã chạy; nếu chưa chạy, giữ toàn bộ là `not_run`.

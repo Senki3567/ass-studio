@@ -307,3 +307,17 @@ def _refit_warped_drawing_commands(
             refit_sp.append({"cmd": "c", "pts": []})
         out.extend(refit_sp)
     return out
+
+
+if __name__ == "__main__":
+    import json as _json
+    import sys as _sys
+    print(_json.dumps({
+        "ok": False,
+        "error": {
+            "code": "internal_module",
+            "message": "bezier_fit.py is an internal helper module, not a standalone CLI entry-point.",
+            "use_entrypoint": "python3 scripts/shape_ops.py --schema --compact",
+        },
+    }, ensure_ascii=False, separators=(",", ":")), file=_sys.stderr)
+    raise SystemExit(2)
