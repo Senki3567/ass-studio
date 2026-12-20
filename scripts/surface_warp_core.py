@@ -1275,6 +1275,19 @@ def select_spline_keyframes(
             "compression_ratio": round(len(selected_kfs) / float(n), 4),
             "max_interp_error_px": round(max_err, 3),
             "mean_interp_error_px": round(mean_err, 3),
+            "error_tol_px": round(tol, 3),
+            "hit_max_keyframes": len(selected_kfs) >= k_max and max_err > tol,
+        },
+        "quality_gate": {
+            "status": "WARN" if max_err > tol else "PASS",
+            "warnings": (
+                [
+                    f"max_interp_error_px={round(max_err, 2)} exceeds error_tol_px={round(tol, 2)} "
+                    f"(selected {len(selected_kfs)}/{k_max} keyframes); raise --max-keyframes or use dense spline-fbf."
+                ]
+                if max_err > tol
+                else []
+            ),
         },
     }
     if meta.get("image_size") is not None:

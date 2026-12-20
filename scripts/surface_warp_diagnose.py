@@ -504,7 +504,7 @@ def _recommend_surface_strategy(
         cmd = "python3 scripts/surface_warp.py project spec_sphere.json --output-ass candidate.ass --compact"
         rationale.append("Parametric 2-axis sphere/ellipsoid projection with limb alpha fade.")
     elif hint in ("ribbon", "banner", "towel", "scarf", "flag", "sash") or (
-        hint == "auto"
+        hint in ("auto", "cloth")
         and bright_cloth >= 0.08
         and bright_cloth <= 0.72
         and nonrigid >= 2.0

@@ -179,7 +179,19 @@ def extract(video, frames, output, force=False, tonemap='off', tonemap_npl=100):
     if not force and any(p.exists() for p in paths + [output / 'frames.json', output / 'contact_sheet.jpg']):
         raise ValueError('Output artifacts already exist; use another folder or --force intentionally')
     output.mkdir(parents=True, exist_ok=True)
-    selector = '+'.join(f'eq(n\\,{n})' for n in frames)
+    runs = []
+    run_start = run_end = frames[0]
+    for _n in frames[1:]:
+        if _n == run_end + 1:
+            run_end = _n
+        else:
+            runs.append((run_start, run_end))
+            run_start = run_end = _n
+    runs.append((run_start, run_end))
+    selector = '+'.join(
+        f'eq(n\\,{a})' if a == b else f'between(n\\,{a}\\,{b})'
+        for a, b in runs
+    )
     vf_chain = f'select={selector},showinfo'
     if tonemap_vf:
         vf_chain = f'{vf_chain},{tonemap_vf}'

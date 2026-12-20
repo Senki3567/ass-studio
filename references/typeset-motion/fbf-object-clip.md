@@ -160,4 +160,6 @@ python3 scripts/ass_tools.py compare ep.ass ep_clipped.ass --compact
 4. **Nháy 1 frame / lỗ thủng / tràn ngân sách đỉnh**: bật `--track-cc`, `--fill-holes`, `--temporal-window 3` (mặc định dùng DIS flow warping), đặt `--sign-roi` + `--outside-epsilon 4.0` và `--max-vertices 200`.
 5. **Hở mép anti-alias hoặc tóc mảnh / DoF blur**: dùng `--soft-bands 2` với alpha mềm (`birefnet`/`matanyone`), hoặc chỉnh nhẹ `--dilate-px 1` (viền gắt) / `--erode-px 1` (quầng DoF blur loang rộng).
 6. **Đảo nhầm `\clip` vs `\iclip`**: `\iclip(mask)` **ẩn** vùng trong mask (vật thể che chữ); `\clip(mask)` **chỉ hiện** vùng trong mask (chữ nằm trong vật thể).
-
+## Combining Occlusion with Region-Clipped Grain & High-Zoom QA
+- **Base layers vs. grain layers**: Apply `\iclip(m ...)` directly to base mask/slot/text layers on partially occluded frames. For font-grain layers that already consume `\clip(...)` for their color region, compute `region_poly.difference(occluder_poly)` via `shapely` and emit a single clean `\clip(m ...)`.
+- **6×–10× close-up QA gate**: Full-frame thumbnails hide `2–3 px` dark-border overhang and sparse bright grain dots bleeding outside letters. Always inspect a `6×–10×` side-by-side (`RAW` vs `BURNED` in `BT.709 RGB` space) close-up on every sign plus all partial-occlusion and flash boundary frames before finalizing.
