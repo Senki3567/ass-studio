@@ -1,8 +1,8 @@
 # Nhận Diện Chủ Thể & Clip Vật Thể Frame-by-Frame (`\clip` / `\iclip`)
 
-Dùng playbook này khi cần phát hiện chủ thể/bộ phận anime (nhân vật, đầu, mặt, tay, tóc, vũ khí, vật cản), xác định vùng đặt phụ đề an toàn (`safe-zones`), hoặc sinh thẻ `\clip` / `\iclip` FBF bám mượt biên vật thể lên dòng sign/phụ đề ASS. Công cụ chính: `scripts/object_clip.py` (kết hợp `scripts/occlusion_clip.py` cho `BiRefNet-ToonOut`/`ISNet-IS` & anime part YOLO ONNX, `scripts/shape_ops.py` cho vector hóa Bézier, và `scripts/colab_bridge.py` cho `SAM 2.1`/`SAM 3`/`SAMURAI`/`MatAnyone 2`).
+Dùng playbook này khi cần phát hiện chủ thể/bộ phận anime (nhân vật, đầu, mặt, tay, tóc, vũ khí, vật cản), xác định vùng đặt phụ đề an toàn (`safe-zones`), hoặc sinh thẻ `\clip` / `\iclip` FBF bám mượt biên vật thể lên dòng sign/phụ đề ASS. Công cụ chính hợp nhất: `scripts/object_clip.py` (tích hợp trực tiếp `BiRefNet-ToonOut`/`ISNet-IS` & anime part YOLO ONNX qua lệnh `detect` và `--backend onnx|birefnet|isnetis`, kết hợp `scripts/shape_ops.py` cho vector hóa Bézier, và `scripts/colab_bridge.py` cho `SAM 2.1`/`SAM 3`/`SAMURAI`/`MatAnyone 2`).
 
-Nguồn bổ trợ: [geometry-animation.md](geometry-animation.md), [sign-fx-recipes.md](sign-fx-recipes.md), [colab-gpu-offload.md](colab-gpu-offload.md).
+Nguồn bổ trợ: [geometry-animation.md](geometry-animation.md), [sign-fx-recipes.md](sign-fx-recipes.md).
 
 ---
 
@@ -49,7 +49,7 @@ Nguồn bổ trợ: [geometry-animation.md](geometry-animation.md), [sign-fx-rec
 | Tóc mảnh, váy áo chuyển động, motion blur, cần alpha matting mềm | **`sam2+matanyone` / `birefnet+matanyone` (Colab GPU) → `masks`** | Chạy `colab_bridge.py run roto --mode ephemeral --gpu T4 -- --roto-backend sam2+matanyone ...` (ưu tiên `MatAnyone 2` → fallback v1), nạp vào `object_clip.py segment --backend masks --soft-bands 2` |
 | Cảnh đông nhân vật, bị che khuất chéo dài (re-entry), cần lọc nhảy mục tiêu | **`samurai` (Colab GPU) → `masks`** | SAM 2.1 + bộ lọc Kalman motion-aware (`--roto-backend samurai`), hỗ trợ `--neg-points`, `--prompts-json`, `--objects` |
 | Mở khóa theo mô tả ngữ nghĩa (open-vocabulary) không cần chấm tay | **`sam3` / `grounded-sam2` (Colab GPU) → `masks`** | Truyền `--text-prompt "anime girl foreground"` (không bắt buộc `--roi`) |
-| Nhân vật anime / cel animation (local CPU có `onnxruntime`) | **`birefnet`** (ưu tiên `BiRefNet-ToonOut`) hoặc **`isnetis`** | `occlusion_clip.py` tự nhận kiến trúc `--arch auto\|birefnet\|isnetis`, trả soft alpha `0..255` chuẩn cho Marching Squares + Bézier |
+| Nhân vật anime / cel animation (local CPU có `onnxruntime`) | **`onnx`** / **`birefnet`** (ưu tiên `BiRefNet-ToonOut`) hoặc **`isnetis`** | `object_clip.py` tự nhận kiến trúc (`--arch auto\|birefnet\|isnetis` trong `probe`, `--backend onnx\|birefnet\|isnetis` trong `segment`, và lệnh `detect` cho YOLO anime part), trả soft alpha `0..255` chuẩn cho Marching Squares + Bézier |
 | Vật thể rõ biên tương phản màu/sáng với nền, chỉ có bbox/điểm neo | **`grabcut`** (local CPU) | Truyền `--proposals ... --select M1` hoặc `--roi`/`--points`/`--neg-points`; tự kéo mask bằng dense DIS optical flow (fallback PyrLK) |
 | Vật thể có **màu đồng nhất / cel phẳng** khác nền | **`color`** (local CPU) | Truyền `--target-rgb #RRGGBB` hoặc `--points x,y` + `--color-space lab\|hsv\|bgr` + `--color-tol` |
 | Nền **tĩnh** (hoặc có clean-plate), chỉ vật thể chuyển động | **`diff`** (local CPU) | Truyền `--clean-plate bg.png` hoặc `--ref-frame K` + `--diff-thresh` |

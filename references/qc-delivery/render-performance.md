@@ -35,7 +35,7 @@ Với thay đổi nhỏ dễ lẫn nhiễu đo, chạy baseline/candidate xen k�
 | Chỉ một đoạn peak tốn CPU | Render sign/lớp riêng và full ASS tại cùng timestamp | Tìm layer/footprint gây tốn rồi đổi cơ chế có mục tiêu; kiểm overlap toàn cảnh sau đó |
 | Sequential nhanh, seek chậm | So cache warm và fresh renderer/process với giới hạn phép đo rõ | Đánh giá cache miss/font/setup; không hứa playback chỉ từ median warm |
 | Benchmark nhanh nhưng mất hình | So event active, alpha, font, RGBA/crop và composite | Loại candidate sai appearance trước khi đánh giá hiệu năng |
-| Overlay đúng nhưng player drop | Video không sub, baseline, candidate trên cùng đoạn | Khoanh decode/raster/blend/display; dùng [playback-diagnostics.md](playback-diagnostics.md) |
+| Overlay đúng nhưng player drop | Video không sub, baseline, candidate trên cùng đoạn | Khoanh decode/raster/blend/display (xem mục Khảo sát Playback cuối tài liệu này) |
 
 Giả thuyết tối ưu cần ghi thay đổi cụ thể và kết quả mong đợi: giảm bitmap rỗng bằng chia shape; giữ outline dùng chung để thử cache; thay nhiều event bằng native tag khi hình/clock cho phép. Mỗi thay đổi phải qua cả gate hình và phép đo liên quan. Không tích lũy các mẹo chưa đo rồi báo một tổng tốc độ không thể quy nguyên nhân.
 
@@ -63,7 +63,7 @@ Giữ input gốc, audio và FPS; map stream rõ, chỉ burn-in các cue đượ
 
 Kiểm tra output thực: duration, count/FPS, audio, frame trước/tại cut, title, kara/grade/outro và đuôi video. Encode log không có lỗi và output tồn tại chưa chứng minh sync hoặc font đúng.
 
-Các trường hợp shape lặp có thể thử reuse outline qua glyph/font nhúng rồi đo lại; đọc [playback-diagnostics.md](playback-diagnostics.md) để phân biệt giảm MB, giảm CPU và playback đúng. Không chuyển giải pháp chẩn đoán player thành lời hứa đã tối ưu chính ASS.
+Các trường hợp shape lặp có thể thử reuse outline qua glyph/font nhúng rồi đo lại; xem mục Khảo sát Playback bên dưới để phân biệt giảm MB, giảm CPU và playback đúng. Không chuyển giải pháp chẩn đoán player thành lời hứa đã tối ưu chính ASS.
 
 ## Dual-Clock FBF (near-lossless) và cảnh báo phình vector grain
 
@@ -101,3 +101,12 @@ Với matrix/palette đọc [color-palette-validation.md](color-palette-validati
 | Tương thích tag / bảo mật | Cấm `BorderStyle=4`, `Encoding=-1`, `\fay` trên dấu Việt (`libass < 0.17.5`), NUL/Automation header (`CVE-2026-92705`) | Cùng quy tắc trên + tránh attachment font > 5 MB | `ass_tools.py lint-tags --strict`, `ass_tools.py font-subset` |
 
 - **Cổng font subsetting & tuân thủ EULA (`ass_tools.py font-subset`):** trước khi subset/đổi tên font đính kèm MKV hoặc Web, kiểm tra giấy phép font (OFL/Apache/MIT cho phép subset; font thương mại có thể cấm sửa đổi hoặc giới hạn phân phối). Luôn giữ `layout_features=['*']` để không làm rơi GPOS mark-anchoring của dấu tiếng Việt và luôn render lại qua `libass_render.py --fail-on-font-fallback` sau khi subset.
+
+---
+
+## Khảo sát Playback, Drop Frame & Định lý Sync FBF Chống Dead-Zone
+
+- **Phân biệt nguyên nhân drop frame**: Tách biệt **quá tải render** (CPU/draw-call/blur lớn — kiểm bằng `mpv -v` và `libass_render.py --summary-stats`) với **rụng frame do lệch pha timestamp / dead-zone** (sự kiện FBF 10ms rơi vào khoảng chết 31.7ms giữa 2 frame 23.976fps khiến `start_ms <= pts_ms < end_ms` sai).
+- **Hai điều cấm khi sync FBF WEB ↔ BD**: (1) Cấm tính thời lượng qua số nguyên frame `round(t_end*fps) - round(t_start*fps)` làm dòng 10ms biến thành `0.00s`; (2) Cấm tự ý kéo dài duration lên `0.04s` làm đè layer animation khi chưa được phép.
+- **Định lý bao phủ Millisecond Floor Division (`ass_tools.py sync-fbf --rounding floor`)**: Với $N_{\text{target}} = \operatorname{round}(t_{\text{start\_orig}} \cdot \text{fps}) + \text{offset\_frames}$ và $\text{pts\_ms} = \operatorname{round}(N_{\text{target}} \cdot 1001000 / 24000)$, lấy $\text{Start}_{\text{cs}} = \lfloor \text{pts\_ms} / 10 \rfloor$, $\text{Start}_{\text{ms}} = 10 \cdot \text{Start}_{\text{cs}}$, $\text{End}_{\text{ms}} = \text{Start}_{\text{ms}} + \text{Duration}_{\text{orig\_ms}}$ $\implies \text{Start}_{\text{ms}} \le \text{pts\_ms} < \text{End}_{\text{ms}}$ luôn đúng 100%. Khi sync theo chuẩn Aegisub/SubKt trung điểm giữa hai frame, bật `--rounding midframe`; sync thoại theo audio dùng `shot_detect.py sync-alass`. Kiểm biên cuối exclusive `[Start, End)` để không hụt 1cs ở frame cuối.
+

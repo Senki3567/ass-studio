@@ -64,9 +64,25 @@ Mỗi lỗi trong báo cáo Perceptual Critic bắt buộc ghi ở dạng **loca
 |---|---|---|
 | 1. `spatial_alignment` | Tâm, 4 góc và baseline khớp bề mặt trong ngưỡng (`<= 1.0 px` sign tĩnh, `<= 1.5 px` track) | `compare --ruler-grid --overlay-bbox`, `motion_track.py` |
 | 2. `temporal_easing` | Cadence 1s/2s/3s và gia tốc vào/ra đúng raw; không giật 2-step hay restart `\t` | `sheet --motion-trail`, `seam-check`, `fit-curve` |
-| 3. `mask_occlusion` | Không lộ chữ gốc trong fade/motion; vật thể phía trước cắt mượt không hở seam | `compare --auto-roi`, `occlusion_clip.py` |
+| 3. `mask_occlusion` | Không lộ chữ gốc trong fade/motion; vật thể phía trước cắt mượt không hở seam | `compare --auto-roi`, `object_clip.py` |
 | 4. `photometric_blend` | Màu, `\blur` (`blur-calib`), `HF std` hạt phim và alpha hòa nền (kể cả HDR tone-map) | `compare --hf-grain`, `preview-burn --tonemap auto` |
 | 5. `vietnamese_typography` | Đủ dấu NFC, không fallback font (`--fail-on-font-fallback`), dấu không chạm viền/chồng nhau | `libass_render.py --fail-on-font-fallback`, `ass_tools.py lint-tags` |
 | 6. `visual_hierarchy_readability` | Đọc rõ trên cả nền sáng/tối: OKLab `ΔL >= 0.45` (hoặc WCAG `>= 4.5:1`) cho cặp chữ–viền và sign–vòng nền ngoài `3–8 px` | `visual_evidence.py readability-check` |
 
 Chốt candidate khi cả 6 trục của Visual Contract đạt `accepted` trong phạm vi yêu cầu, giữ các mốc/field đã khóa và tái tạo được từ nguồn editable (`scene.json` + generator/compiler). Nếu phép thử liên tiếp không giảm lỗi, xem lại dữ liệu đo/mô hình/font/clock và danh sách `falsified_hypotheses`; đổi công cụ khi có lý do cụ thể. Với điểm còn mơ hồ, lưu frame và điều cần xác minh thay vì tiếp tục thêm tham số. Thiếu khả năng xem ảnh thì chỉ có thể hoàn thành phần số/cấu trúc và phải giữ trạng thái visual QC chưa kiểm.
+
+---
+
+## Video gốc, Native PTS, VFR/SAR/HDR & Contact Sheet 100% Frame Độc Nhất
+
+- **Khảo sát & Native PTS**: Probe stream video/audio, `width×height`, `fps` rational, `start_time`, `SAR`, `rotation`, `colorspace/range`. Chỉ số frame là **0-based**; lưu kèm actual PTS vì MKV làm tròn ms và stream có thể không bắt đầu tại 0. Trích bằng `python3 scripts/video_frames.py raw.mkv --frames 0 24 48 --tonemap auto --output work/frames` (hoặc `--range a b --step k`); không bật bộ lọc nội suy `fps` trước `select`.
+- **Kiểm 100% frame độc nhất trong 1–3 ảnh (`all-unique-sheet`)**: Với shot biến dạng/FBF, tránh chỉ lấy mẫu 5–6 frame rời rạc rồi bỏ sót frame gãy ở giữa. Chạy:
+  ```bash
+  python3 scripts/visual_evidence.py preview-burn candidate.ass \
+    --video raw.mkv --all-unique-sheet --range 0 48 --roi 120,80,640,320 \
+    --crop-out work/qa_all_unique.png --max-panels-per-sheet 12 --sheet-cols 3 --force --compact
+  ```
+  Mode `--all-unique-sheet` tự dedup cadence (`--cadence-thresh`), crop đúng `--roi` và ghép cặp `[RAW | BURN]` thành 1–3 trang contact sheet để Agent quét toàn bộ 100% unique frames.
+- **Đo grade & audio**: Đăng ký chuyển động trước khi chiếu vector màu `g = clamp(dot(current-neutral, cold-neutral) / ||cold-neutral||², 0, 1)`; giữ audio làm bằng chứng speaker/onset khi truy cập được.
+- **Bẫy VFR, Display Size (SAR/Rotation) & `fingerprint`**: Xác minh CFR bằng `ffprobe -show_packets` thay vì chỉ nhìn `avg_frame_rate == r_frame_rate`; luôn quy đổi `PlayRes` theo **display size** sau khi áp `SAR` và `rotation` (`90°/270°`); định danh file lớn bằng `size + sha256(first 8 MiB + last 8 MiB)`.
+

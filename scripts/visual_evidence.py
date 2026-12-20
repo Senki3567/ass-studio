@@ -1494,17 +1494,283 @@ def _save_audit_strip(pairs, out_path, roi=None, zoom=1, grid_step=0):
     return [{'frame_index_0based': int(r[0]), 'mae_rgb_255': r[4], 'max_diff_rgb_255': r[5]} for r in rows]
 
 
+def _parse_fps_fraction(text):
+    if not text:
+        return None
+    s = str(text).strip()
+    if '/' in s:
+        a, b = s.split('/', 1)
+        try:
+            fa, fb = float(a), float(b)
+            if fb > 0 and fa > 0:
+                return fa / fb
+        except ValueError:
+            return None
+    try:
+        v = float(s)
+        return v if v > 0 else None
+    except ValueError:
+        return None
+
+
+def _load_frames_from_json(json_path):
+    """Extract sorted unique 0-based frame indices from frames.json, auto_ribbon.json, or spline_fbf.json."""
+    p = Path(json_path).resolve()
+    if not p.is_file():
+        raise ValueError(f'--frames-json file does not exist: {json_path}')
+    data = json.loads(p.read_text(encoding='utf-8-sig'))
+    rows = data.get('frames', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    out = []
+    for item in rows:
+        if isinstance(item, int):
+            out.append(int(item))
+        elif isinstance(item, dict):
+            for key in ('frame_index_0based', 'frame', 'index'):
+                if key in item and item[key] is not None:
+                    out.append(int(item[key]))
+                    break
+    out = sorted({f for f in out if f >= 0})
+    if not out:
+        raise ValueError(f'No valid frame indices found in --frames-json: {json_path}')
+    return out
+
+
+def _dedupe_unique_frames_cadence(video_path, start_frame, end_frame, roi=None, cadence_thresh=2.5):
+    """Return sorted 0-based unique frame indices in [start_frame, end_frame] by mean abs RGB diff >= cadence_thresh."""
+    start_f = max(0, int(start_frame))
+    end_f = max(start_f, int(end_frame))
+    thresh = max(0.0, float(cadence_thresh))
+    if start_f == end_f:
+        return [start_f]
+    try:
+        cv2 = _cv2()
+        np = _numpy()
+        cap = cv2.VideoCapture(str(video_path))
+        if cap.isOpened():
+            try:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                kept = []
+                last_crop = None
+                for fidx in range(start_f, end_f + 1):
+                    ok, bgr = cap.read()
+                    if not ok or bgr is None:
+                        break
+                    fh, fw = bgr.shape[:2]
+                    if roi is not None:
+                        rx, ry, rw, rh = _clip_roi_xywh(roi, fw, fh)
+                        patch = bgr[ry:ry + rh, rx:rx + rw]
+                    else:
+                        patch = bgr
+                    # Downsample large patches for fast cadence comparison
+                    if patch.shape[1] > 320:
+                        scale = 320.0 / patch.shape[1]
+                        patch = cv2.resize(
+                            patch,
+                            (320, max(1, int(round(patch.shape[0] * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    patch_f = patch.astype(np.float32)
+                    if last_crop is None:
+                        kept.append(fidx)
+                        last_crop = patch_f
+                    else:
+                        mad = float(np.mean(np.abs(patch_f - last_crop)))
+                        if mad >= thresh:
+                            kept.append(fidx)
+                            last_crop = patch_f
+                if kept:
+                    return kept
+            finally:
+                cap.release()
+    except ValueError:
+        pass
+    # Fallback when cv2 is unavailable: return every frame in range (capped safely)
+    return list(range(start_f, end_f + 1))
+
+
+def _collect_unique_frames_from_ass(ass_path, video_path, fps, roi=None, cadence_thresh=2.5, max_scan_frames=360):
+    """Discover unique 0-based frame indices from ASS Dialogue timestamps (with cadence dedupe for long static spans)."""
+    ass_tools = _sibling('ass_tools')
+    doc = ass_tools.Document.read(ass_path)
+    fps_val = float(fps) if (fps and fps > 0) else (24000.0 / 1001.0)
+    starts_ms = []
+    ends_ms = []
+    for ev in doc.events():
+        if getattr(ev, 'kind', '') != 'Dialogue':
+            continue
+        s_ms = ass_tools.parse_time_ms(ev.fields.get('Start', '0:00:00.00'))
+        e_ms = ass_tools.parse_time_ms(ev.fields.get('End', '0:00:00.00'))
+        if s_ms is not None and e_ms is not None and e_ms > s_ms:
+            starts_ms.append(int(s_ms))
+            ends_ms.append(int(e_ms))
+    if not starts_ms:
+        return [0], 'fallback_zero'
+    unique_start_frames = sorted({max(0, int(round((ms / 1000.0) * fps_val))) for ms in starts_ms})
+    # If the ASS is FBF (multiple start frames), inspect every unique event start frame.
+    if len(unique_start_frames) >= 2:
+        return unique_start_frames, 'ass_events'
+    # Single span (e.g. static or \move): cadence-dedupe across the event's active frame span.
+    f0 = max(0, int(round((min(starts_ms) / 1000.0) * fps_val)))
+    f1 = max(f0, int(round((max(ends_ms) / 1000.0) * fps_val)) - 1)
+    if f1 - f0 > max_scan_frames:
+        step = max(1, (f1 - f0) // 12)
+        return sorted(set(list(range(f0, f1 + 1, step)) + [f1])), 'ass_span_sampled'
+    return _dedupe_unique_frames_cadence(video_path, f0, f1, roi=roi, cadence_thresh=cadence_thresh), 'ass_span_cadence'
+
+
+def _save_all_unique_sheets(
+    pairs,
+    out_path,
+    roi=None,
+    zoom=None,
+    grid_step=0,
+    max_panels_per_sheet=12,
+    columns=2,
+    force=False,
+    protected=(),
+):
+    """Render 1..N paginated [RAW | BURN] contact sheets covering 100% of unique frames."""
+    Image, ImageDraw, ImageFont = imaging()
+    np = _numpy()
+    if not pairs:
+        raise ValueError('No frames available for --all-unique-sheet')
+    per_sheet = max(1, min(48, int(max_panels_per_sheet)))
+    cols = max(1, min(4, int(columns)))
+    gstep = max(0, int(grid_step or 0))
+    explicit_zoom = None if zoom is None else max(1, min(8, int(zoom)))
+
+    chunks = [pairs[i:i + per_sheet] for i in range(0, len(pairs), per_sheet)]
+    out_p = Path(out_path).resolve()
+    suffix = out_p.suffix if out_p.suffix else '.png'
+    if len(chunks) == 1:
+        sheet_paths = [out_p]
+    else:
+        sheet_paths = [
+            out_p.parent / f'{out_p.stem}_p{idx + 1:02d}{suffix}'
+            for idx in range(len(chunks))
+        ]
+    preflight(sheet_paths, list(protected), force)
+
+    gap = 8
+    inner_gap = 4
+    header_h = 20
+    resample_nn = getattr(getattr(Image, 'Resampling', Image), 'NEAREST')
+    resample_lz = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+    font = ImageFont.load_default()
+
+    all_audit = []
+    pages_meta = []
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    for page_idx, (chunk, page_path) in enumerate(zip(chunks, sheet_paths)):
+        panels = []
+        max_tile_w = 0
+        max_tile_h = 0
+        for fidx, raw_p, burn_p in chunk:
+            with Image.open(raw_p) as r_im, Image.open(burn_p) as b_im:
+                r_rgb = r_im.convert('RGB')
+                b_rgb = b_im.convert('RGB')
+                if r_rgb.size != b_rgb.size:
+                    raise ValueError('Audit raw and burned frame dimensions differ')
+                fw, fh = r_rgb.size
+                rx, ry, rw, rh = 0, 0, fw, fh
+                if roi is not None:
+                    rx, ry, rw, rh = _clip_roi_xywh(_parse_roi_xywh_tuple(roi), fw, fh)
+                    r_rgb = r_rgb.crop((rx, ry, rx + rw, ry + rh))
+                    b_rgb = b_rgb.crop((rx, ry, rx + rw, ry + rh))
+                diff = np.abs(np.asarray(r_rgb, dtype=np.float32) - np.asarray(b_rgb, dtype=np.float32))
+                mae = float(diff.mean())
+                max_d = float(diff.max())
+                all_audit.append({
+                    'frame_index_0based': int(fidx),
+                    'mae_rgb_255': mae,
+                    'max_diff_rgb_255': max_d,
+                })
+                if explicit_zoom is not None and explicit_zoom > 1:
+                    tw, th = r_rgb.width * explicit_zoom, r_rgb.height * explicit_zoom
+                    r_rgb = r_rgb.resize((tw, th), resample=resample_nn)
+                    b_rgb = b_rgb.resize((tw, th), resample=resample_nn)
+                    eff_z = explicit_zoom
+                else:
+                    # Keep each sub-tile crisp and compact (<= 480px wide) unless zoom was explicitly requested.
+                    max_sub_w = 480
+                    if r_rgb.width > max_sub_w:
+                        scale = max_sub_w / float(r_rgb.width)
+                        tw = max_sub_w
+                        th = max(1, int(round(r_rgb.height * scale)))
+                        r_rgb = r_rgb.resize((tw, th), resample=resample_lz)
+                        b_rgb = b_rgb.resize((tw, th), resample=resample_lz)
+                    eff_z = 1
+                if gstep > 0 and eff_z >= 1 and r_rgb.width == rw * eff_z:
+                    r_rgb = _draw_native_grid_pil(r_rgb, rx, ry, eff_z, gstep, ImageDraw, font)
+                    b_rgb = _draw_native_grid_pil(b_rgb, rx, ry, eff_z, gstep, ImageDraw, font)
+                panels.append((int(fidx), r_rgb, b_rgb, mae))
+                max_tile_w = max(max_tile_w, r_rgb.width)
+                max_tile_h = max(max_tile_h, r_rgb.height)
+
+        page_cols = min(cols, len(panels))
+        page_rows = (len(panels) + page_cols - 1) // page_cols
+        panel_w = max_tile_w * 2 + inner_gap
+        panel_h = header_h + max_tile_h
+        canvas_w = gap + page_cols * (panel_w + gap)
+        canvas_h = gap + page_rows * (panel_h + gap)
+        if canvas_w * canvas_h > 80_000_000:
+            shrink = math.sqrt(75_000_000.0 / float(canvas_w * canvas_h))
+            max_tile_w = max(32, int(max_tile_w * shrink))
+            max_tile_h = max(32, int(max_tile_h * shrink))
+            resized = []
+            for fidx, r_rgb, b_rgb, mae in panels:
+                r_s = r_rgb.resize((max_tile_w, max_tile_h), resample=resample_lz)
+                b_s = b_rgb.resize((max_tile_w, max_tile_h), resample=resample_lz)
+                resized.append((fidx, r_s, b_s, mae))
+            panels = resized
+            panel_w = max_tile_w * 2 + inner_gap
+            panel_h = header_h + max_tile_h
+            canvas_w = gap + page_cols * (panel_w + gap)
+            canvas_h = gap + page_rows * (panel_h + gap)
+
+        canvas = Image.new('RGB', (canvas_w, canvas_h), '#171b22')
+        draw = ImageDraw.Draw(canvas)
+        for i, (fidx, r_rgb, b_rgb, mae) in enumerate(panels):
+            c = i % page_cols
+            r = i // page_cols
+            px = gap + c * (panel_w + gap)
+            py = gap + r * (panel_h + gap)
+            draw.rectangle((px - 1, py - 1, px + panel_w, py + panel_h), outline='#2d3748', width=1)
+            draw.text((px + 3, py + 3), f'f{fidx} RAW', fill='#cbd5e1', font=font)
+            draw.text((px + max_tile_w + inner_gap + 3, py + 3), f'f{fidx} BURN (MAE {mae:.2f})', fill='#7dd3fc', font=font)
+            canvas.paste(r_rgb, (px, py + header_h))
+            canvas.paste(b_rgb, (px + max_tile_w + inner_gap, py + header_h))
+        canvas.save(page_path)
+        pages_meta.append({
+            'path': str(page_path),
+            'page': page_idx + 1,
+            'total_pages': len(chunks),
+            'frames': [p[0] for p in panels],
+            'size': [int(canvas_w), int(canvas_h)],
+        })
+
+    return {
+        'sheets': [p['path'] for p in pages_meta],
+        'pages': pages_meta,
+        'audit_records': all_audit,
+    }
+
+
 def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, crop_out=None,
                  matrix='auto', force=False, tonemap='off', tonemap_npl=100,
-                 roi=None, zoom=None, grid_step=0):
+                 roi=None, zoom=None, grid_step=0, all_unique_sheet=None,
+                 frames_json=None, frame_range=None, cadence_thresh=2.5,
+                 max_panels_per_sheet=12, sheet_cols=2):
     ass_path = Path(ass_file).resolve()
     video_path = Path(video).resolve()
     out_path = Path(out).resolve() if out else None
     font_dir_path = Path(font_dir).resolve() if font_dir else None
     crop_out_path = Path(crop_out).resolve() if crop_out else None
+    all_unique_path = Path(all_unique_sheet).resolve() if all_unique_sheet else None
 
-    if out_path is None and crop_out_path is None:
-        raise ValueError('preview-burn requires --out <preview.mp4> and/or --crop-out <audit.png>')
+    if out_path is None and crop_out_path is None and all_unique_path is None:
+        raise ValueError('preview-burn requires --out <preview.mp4>, --crop-out <audit.png>, and/or --all-unique-sheet <sheet.png>')
     if not ass_path.is_file():
         raise ValueError(f'ASS file does not exist: {ass_file}')
     if not video_path.is_file():
@@ -1520,11 +1786,16 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
     eff_grid = max(0, int(grid_step or 0))
 
     frames_to_audit = None
+    unique_frame_source = None
     if audit_frames is not None:
         frames_to_audit = sorted(set(parse_int_list(audit_frames, 'audit-frames')))
         if frames_to_audit[0] < 0:
             raise ValueError('--audit-frames must be nonnegative')
-    elif crop_out_path is not None:
+        unique_frame_source = 'audit_frames'
+    elif frames_json is not None:
+        frames_to_audit = _load_frames_from_json(frames_json)
+        unique_frame_source = 'frames_json'
+    elif crop_out_path is not None and all_unique_path is None:
         frames_to_audit = [0]
 
     outputs = ([out_path] if out_path is not None else []) + ([crop_out_path] if crop_out_path is not None else [])
@@ -1534,6 +1805,8 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
     video_frames = _sibling('video_frames')
     warnings = []
     audit_records = []
+    all_unique_sheets = []
+    all_unique_pages = []
     tonemap_vf = None
     tmp_dir = tempfile.TemporaryDirectory(prefix='ass_preview_')
     try:
@@ -1668,6 +1941,19 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
         else:
             burned_verify_src = staged_out
 
+        if all_unique_path is not None and frames_to_audit is None:
+            fps_val = _parse_fps_fraction(v0.get('avg_frame_rate')) or _parse_fps_fraction(v0.get('r_frame_rate')) or (24000.0 / 1001.0)
+            if frame_range is not None:
+                f_start, f_end = int(frame_range[0]), int(frame_range[1])
+                frames_to_audit = _dedupe_unique_frames_cadence(
+                    vid_link, f_start, f_end, roi=parsed_roi, cadence_thresh=cadence_thresh
+                )
+                unique_frame_source = 'cadence_range'
+            else:
+                frames_to_audit, unique_frame_source = _collect_unique_frames_from_ass(
+                    ass_path, vid_link, fps=fps_val, roi=parsed_roi, cadence_thresh=cadence_thresh
+                )
+
         if frames_to_audit is not None:
             burned_link = tmp / f'verify{out_ext}'
             os.symlink(burned_verify_src, burned_link)
@@ -1684,7 +1970,23 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
                     pairs, crop_out_path,
                     roi=parsed_roi, zoom=eff_zoom, grid_step=eff_grid,
                 )
-            else:
+            if all_unique_path is not None:
+                sheet_res = _save_all_unique_sheets(
+                    pairs,
+                    all_unique_path,
+                    roi=parsed_roi,
+                    zoom=zoom,
+                    grid_step=eff_grid,
+                    max_panels_per_sheet=max_panels_per_sheet,
+                    columns=sheet_cols,
+                    force=force,
+                    protected=protected,
+                )
+                all_unique_sheets = sheet_res['sheets']
+                all_unique_pages = sheet_res['pages']
+                if not audit_records:
+                    audit_records = sheet_res['audit_records']
+            if crop_out_path is None and all_unique_path is None:
                 Image, _, _ = imaging()
                 np = _numpy()
                 for idx, rp, bp in pairs:
@@ -1736,6 +2038,11 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
         'zoom': eff_zoom,
         'grid_step': eff_grid,
         'crop_out': str(crop_out_path) if crop_out_path is not None else None,
+        'all_unique_sheets': all_unique_sheets,
+        'all_unique_sheet_pages': all_unique_pages,
+        'unique_frame_source': unique_frame_source,
+        'unique_frames': list(frames_to_audit) if frames_to_audit is not None else [],
+        'unique_frame_count': len(frames_to_audit) if frames_to_audit is not None else 0,
     }
 
 
@@ -1919,13 +2226,19 @@ def main(argv=None):
     burn=commands.add_parser('preview-burn')
     burn.add_argument('ass')
     burn.add_argument('--video',required=True)
-    burn.add_argument('--out',default=None,help='Optional burned preview video path (required unless --crop-out is given)')
+    burn.add_argument('--out',default=None,help='Optional burned preview video path (required unless --crop-out or --all-unique-sheet is given)')
     burn.add_argument('--font-dir',default=None)
     burn.add_argument('--audit-frames',default=None,help='Comma-separated 0-based frame indices to audit')
     burn.add_argument('--crop-out',default=None,metavar='OUT_PNG',help='Save raw/burned/diff audit strip PNG (supports --roi and --zoom for 1-shot 2x QA)')
-    burn.add_argument('--roi',default=None,metavar='X,Y,W,H',help='Optional ROI x,y,w,h to crop audit strip around the sign/occluder')
-    burn.add_argument('--zoom',type=int,default=None,help='Nearest-neighbor zoom factor for --crop-out (1..8; defaults to 2 when --roi is set, else 1)')
-    burn.add_argument('--grid-step',type=int,default=0,help='Optional native pixel ruler grid step on --crop-out (0=off)')
+    burn.add_argument('--all-unique-sheet',default=None,metavar='OUT_PNG',help='Auto-gather 100%% of unique frames (from --frames-json, --range cadence, or ASS events) and render 1-3 paginated [RAW|BURN] contact sheets')
+    burn.add_argument('--frames-json',default=None,help='Optional frames.json / auto_ribbon.json / spline_fbf.json providing unique frame indices for --all-unique-sheet')
+    burn.add_argument('--range',dest='frame_range',nargs=2,type=int,default=None,metavar=('START','END'),help='Optional inclusive 0-based frame range for cadence deduplication in --all-unique-sheet')
+    burn.add_argument('--cadence-thresh',type=float,default=2.5,help='Mean abs RGB diff threshold for unique-frame cadence deduplication (default 2.5)')
+    burn.add_argument('--max-panels-per-sheet',type=int,default=12,help='Max [RAW|BURN] frame panels per sheet page before paginating (default 12)')
+    burn.add_argument('--sheet-cols',type=int,default=2,help='Number of [RAW|BURN] panel columns per sheet page (1..4, default 2)')
+    burn.add_argument('--roi',default=None,metavar='X,Y,W,H',help='Optional ROI x,y,w,h to crop audit strip or all-unique-sheet around the sign/occluder')
+    burn.add_argument('--zoom',type=int,default=None,help='Nearest-neighbor zoom factor for --crop-out / --all-unique-sheet (1..8; defaults to 2 for --crop-out when --roi is set)')
+    burn.add_argument('--grid-step',type=int,default=0,help='Optional native pixel ruler grid step on --crop-out / --all-unique-sheet (0=off)')
     burn.add_argument('--matrix',choices=('bt709','bt601','auto'),default='auto')
     burn.add_argument('--tonemap',choices=('off','auto'),default='off',help='HDR->BT.709 Hable tone-mapping before ASS burn')
     burn.add_argument('--tonemap-npl',type=int,default=100)
@@ -2037,9 +2350,9 @@ def main(argv=None):
         'preview-burn': {
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'visual_evidence.py preview-burn',
-            'required_args': ['ass', '--video', '--out|--crop-out'],
-            'optional_flags': ['--out', '--crop-out', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
-            'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames 0,24 --roi 1400,60,260,180 --zoom 2 --crop-out qa_2x.png --force --compact',
+            'required_args': ['ass', '--video', '--out|--crop-out|--all-unique-sheet'],
+            'optional_flags': ['--out', '--crop-out', '--all-unique-sheet', '--frames-json', '--range', '--cadence-thresh', '--max-panels-per-sheet', '--sheet-cols', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi 120,80,640,320 --all-unique-sheet qa_all.png --force --compact',
         },
         'ruler-crop': {
             'schema': 'ass-studio.cli-schema.v1',
@@ -2105,7 +2418,12 @@ def main(argv=None):
             report=preview_burn(args.ass,args.video,args.out,args.font_dir,args.audit_frames,
                                 args.crop_out,args.matrix,args.force,
                                 tonemap=args.tonemap,tonemap_npl=args.tonemap_npl,
-                                roi=args.roi,zoom=args.zoom,grid_step=args.grid_step)
+                                roi=args.roi,zoom=args.zoom,grid_step=args.grid_step,
+                                all_unique_sheet=args.all_unique_sheet,
+                                frames_json=args.frames_json,frame_range=args.frame_range,
+                                cadence_thresh=args.cadence_thresh,
+                                max_panels_per_sheet=args.max_panels_per_sheet,
+                                sheet_cols=args.sheet_cols)
             agent_io.emit_json(report,compact=args.compact)
         return 0
     except (ValueError,OSError,KeyError,TypeError,InvalidOperation,subprocess.CalledProcessError) as exc:

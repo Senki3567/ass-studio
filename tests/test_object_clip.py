@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Track 2 object-aware FBF \\clip / \\iclip pipeline (`object_clip.py` & `occlusion_clip.py`)."""
+"""Unit tests for Track 2 unified object-aware FBF \\clip / \\iclip pipeline (`object_clip.py`)."""
 from __future__ import annotations
 
 import hashlib
@@ -17,7 +17,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import ass_tools  # noqa: E402
 import object_clip  # noqa: E402
-import occlusion_clip  # noqa: E402
 
 SAMPLE_STATIC_ASS = """\ufeff[Script Info]
 Title: Object Clip Test
@@ -83,11 +82,11 @@ class TestObjectClipPipeline(unittest.TestCase):
     def test_schema_and_compact_cli_both_scripts(self):
         for cmd in (
             [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "probe", "--schema", "--compact"],
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "detect", "--schema", "--compact"],
             [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "segment", "--schema", "--compact"],
             [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "apply", "--schema", "--compact"],
             [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "qa", "--schema", "--compact"],
-            [sys.executable, str(SCRIPTS_DIR / "occlusion_clip.py"), "--schema", "--compact"],
-            [sys.executable, str(SCRIPTS_DIR / "occlusion_clip.py"), "clip", "--schema", "--compact"],
         ):
             with self.subTest(cmd=" ".join(cmd[2:])):
                 proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -479,11 +478,11 @@ class TestObjectClipPipeline(unittest.TestCase):
         self.assertEqual(rep["coalesced_removed"], 4)
         self.assertEqual(rep["generated_event_count"], 2)  # 1 coalesced active span + 1 untouched tail
 
-    def test_occlusion_clip_check_and_build_lines(self):
-        chk = occlusion_clip.probe_capabilities(None)
+    def test_unified_onnx_check_and_build_lines(self):
+        chk = object_clip.probe_capabilities(None)
         self.assertEqual(chk["schema"], "ass-studio.occlusion-clip-check.v1")
         self.assertFalse(chk["ready"])
-        lines = occlusion_clip.build_iclip_dialogue_lines(
+        lines = object_clip.build_iclip_dialogue_lines(
             [{"pts_ms": 0.0, "drawing": "m 0 0 l 10 0 10 10 0 10"}, {"pts_ms": 40.0, "drawing": ""}],
             base_text="{\\pos(10,10)}Hi",
             p_scale=2,

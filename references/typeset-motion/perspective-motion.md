@@ -2,7 +2,7 @@
 
 Đọc khi chữ phải bám một bề mặt qua camera motion, khi tâm đã đúng nhưng kích cỡ/phối cảnh sai, khi nhiều lớp bị trượt nhau, hoặc khi cần đổi vị trí trên một track đã chốt. Áp dụng cho mặt bảng, giấy, màn hình, tường và các mặt phẳng khác; không phụ thuộc vật thể hay bộ thông số của một cảnh mẫu.
 
-Tài liệu này bổ sung cách quyết định cho [visual-reasoning.md](visual-reasoning.md), không thay pipeline đo ở [motion-measurement.md](motion-measurement.md). Chỉ đọc phần phù hợp lỗi hiện tại; không buộc sign chỉ tịnh tiến phải qua toàn bộ quy trình projective.
+Tài liệu này bổ sung cách quyết định cho [visual-reasoning.md](visual-reasoning.md), không thay pipeline đo ở [typesetting-tracking.md](typesetting-tracking.md). Chỉ đọc phần phù hợp lỗi hiện tại; không buộc sign chỉ tịnh tiến phải qua toàn bộ quy trình projective.
 
 ## 1. Xác định thứ gì phải đứng yên tương đối với thứ gì
 
@@ -28,7 +28,7 @@ Chọn mẫu để bắt thay đổi: đầu/giữa/cuối, cực trị scale/g�
 
 ## 3. Chọn mô hình từ residual, không từ tên hiệu ứng
 
-Thử translation → similarity → affine → projective khi dữ liệu đòi hỏi. Cần tối thiểu lần lượt 1/2/3/4 correspondence ở cấu hình không suy biến; số tối thiểu chỉ xác định phép fit, chưa kiểm được nó đúng. Xem thêm phân bố điểm và held-out error trong [motion-measurement.md](motion-measurement.md).
+Thử translation → similarity → affine → projective khi dữ liệu đòi hỏi. Cần tối thiểu lần lượt 1/2/3/4 correspondence ở cấu hình không suy biến; số tối thiểu chỉ xác định phép fit, chưa kiểm được nó đúng. Xem thêm phân bố điểm và held-out error trong [typesetting-tracking.md](typesetting-tracking.md).
 
 | Dấu hiệu sau render | Giả thuyết cần thử | Phép kiểm phân xử |
 |---|---|---|
@@ -119,7 +119,7 @@ Chốt hình trước khi tối ưu biểu diễn. Giảm precision, đổi loca
 
 Tích hợp bằng identity/vai trò/source mapping, không chọn tất cả dòng active trong một khoảng thời gian rồi thay. Nếu người dùng muốn comment bản cũ và đặt bản mới trong fold ngay dưới, giữ payload cũ, dùng cơ chế fold/extradata thật của file và ID không trùng. Không mang style name, số fold hoặc khoảng frame của dự án mẫu sang dự án khác.
 
-Đổi sang style chuẩn của file có thể đổi thuộc tính chưa override như font, size, margins, border hoặc màu. Render lại **file đã tích hợp**, kiểm vùng overlap và so ngoài phạm vi được phép sửa; standalone đúng chưa đủ. Backup/hash guard và đọc lại output sau ghi theo [delivery-projects.md](../qc-delivery/delivery-projects.md).
+Đổi sang style chuẩn của file có thể đổi thuộc tính chưa override như font, size, margins, border hoặc màu. Render lại **file đã tích hợp**, kiểm vùng overlap và so ngoài phạm vi được phép sửa; standalone đúng chưa đủ. Backup/hash guard và đọc lại output sau ghi theo [full-scale-series-production.md](../qc-delivery/full-scale-series-production.md).
 
 ## Khi bị kẹt hoặc chuyển model
 

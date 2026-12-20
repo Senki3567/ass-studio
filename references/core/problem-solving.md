@@ -25,14 +25,14 @@ Skill này không biến Agent thành máy chạy CLI đóng kín, cũng không 
 | FX và animation | Phân tích các phase và thuộc tính; giữ clock tuyệt đối rồi quy về từng event qua `motion_studio.py compile`. Tắt từng lớp/phase để tìm xung đột; kiểm frame tại chuyển pha và nguồn editable | [geometry-animation.md](../typeset-motion/geometry-animation.md), [karaoke-design.md](../karaoke/karaoke-design.md) |
 | Màu, alpha, blur và chất liệu | Tách foreground, background, alpha, softness và pipeline. Thử từng thành phần trên cùng frame/renderer; không suy màu gốc duy nhất từ một pixel đã blend | [color-palette-validation.md](../qc-delivery/color-palette-validation.md), [render-performance.md](../qc-delivery/render-performance.md) |
 | KFX và Automation | Chọn implementation, tạo input nhỏ, đếm expansion và truy một output về source/template. Phân biệt lỗi module/selection, generator, tag và renderer | [kfx-templater-compatibility.md](../karaoke/kfx-templater-compatibility.md), [aegisub-cli.md](../karaoke/aegisub-cli.md) |
-| Motion và perspective | Đo đúng landmark/frame/PTS, khử trôi nền, fit mô hình vừa đủ (`motion_fit.py` & `motion_studio.py`), kiểm điểm ngoài fit và glyph thật. Ghi frame thiếu/ngoại suy | [visual-reasoning.md](../typeset-motion/visual-reasoning.md), [motion-measurement.md](../typeset-motion/motion-measurement.md), [perspective-motion.md](../typeset-motion/perspective-motion.md) |
-| Timing và sync | Nghe vùng có câu trước/sau, kiểm cut thật và cue split/merge. So nhiều anchor để phân biệt offset cố định, drift hoặc khác cut | [timing-practice.md](../qc-delivery/timing-practice.md), [playback-diagnostics.md](../qc-delivery/playback-diagnostics.md) |
-| OCR và rescue | Đọc đủ vùng chữ/sequence, giữ ảnh và transcript nguyên văn; phân biệt không có chữ, không đọc chắc, lỗi dịch vụ và chưa probe đủ | [ocr-source-preservation.md](../localization/ocr-source-preservation.md), [ocr-workflow.md](../localization/ocr-workflow.md) |
+| Motion và perspective | Đo đúng landmark/frame/PTS, khử trôi nền, fit mô hình vừa đủ (`motion_fit.py` & `motion_studio.py`), kiểm điểm ngoài fit và glyph thật. Ghi frame thiếu/ngoại suy | [visual-reasoning.md](../typeset-motion/visual-reasoning.md), [typesetting-tracking.md](../typeset-motion/typesetting-tracking.md), [perspective-motion.md](../typeset-motion/perspective-motion.md) |
+| Timing và sync | Nghe vùng có câu trước/sau, kiểm cut thật và cue split/merge. So nhiều anchor để phân biệt offset cố định, drift hoặc khác cut | [timing-practice.md](../qc-delivery/timing-practice.md), [render-performance.md](../qc-delivery/render-performance.md) |
+| OCR và rescue | Đọc đủ vùng chữ/sequence, giữ ảnh và transcript nguyên văn; phân biệt không có chữ, không đọc chắc, lỗi dịch vụ và chưa probe đủ | [ocr-workflow.md](../localization/ocr-workflow.md) |
 | Dịch và biên tập | Giải nghĩa trọn lượt thoại, đối chiếu chủ thể/phủ định/quan hệ, thử cách viết Việt rồi kiểm ngược nghĩa và nhịp đọc; kiểm tràn lề bằng `scan_layout_overflow.py` | [dialogue-localization.md](../localization/dialogue-localization.md), [direct-japanese-workflow.md](../localization/direct-japanese-workflow.md) |
-| Căn nguồn và split/merge | Tìm mẩu VI theo câu hỏi ngữ nghĩa của cue EN, mở rộng ngữ cảnh khi cần; kiểm thiếu/lặp/rò ý qua cue kề và provenance | [alignment-workflow.md](../localization/alignment-workflow.md), [alignment/alignment_rubric.md](../localization/alignment/alignment_rubric.md) |
-| Chỉnh sửa, sync và roundtrip | Guard hash/identity, so ba phía khi có chỉnh sửa đồng thời; dùng mapping nguồn rõ. No-edit export và sửa thử có giới hạn kiểm được việc giữ dữ liệu | [field-edits-qc.md](../qc-delivery/field-edits-qc.md), [version-sync-organization.md](../qc-delivery/version-sync-organization.md) |
+| Căn nguồn và split/merge | Tìm mẩu VI theo câu hỏi ngữ nghĩa của cue EN, mở rộng ngữ cảnh khi cần; kiểm thiếu/lặp/rò ý qua cue kề và provenance | [alignment-workflow.md](../localization/alignment-workflow.md), [map_schema.md](../localization/alignment/map_schema.md) |
+| Chỉnh sửa, sync và roundtrip | Guard hash/identity, so ba phía khi có chỉnh sửa đồng thời; dùng mapping nguồn rõ. No-edit export và sửa thử có giới hạn kiểm được việc giữ dữ liệu | [field-edits-qc.md](../qc-delivery/field-edits-qc.md), [output-organization-folds.md](../qc-delivery/output-organization-folds.md) |
 | Hiệu suất | Cô lập vùng peak/lớp gây tốn, đổi một cơ chế có giả thuyết, so hình và profile trên cùng môi trường; kiểm cả seek/cache và playback khi cần | [render-performance.md](../qc-delivery/render-performance.md) |
-| Asset, nhiều tập và bàn giao | Kiểm dependency thật, biến thể theo tập, nguồn hiện hành và target. Mở lại package/mux/encode đã giao, so hashes/track/font và kiểm đoạn ngoại lệ | [delivery-projects.md](../qc-delivery/delivery-projects.md), [production-workflow.md](production-workflow.md) |
+| Asset, nhiều tập và bàn giao | Kiểm dependency thật, biến thể theo tập, nguồn hiện hành và target. Mở lại package/mux/encode đã giao, so hashes/track/font và kiểm đoạn ngoại lệ | [full-scale-series-production.md](../qc-delivery/full-scale-series-production.md) |
 
 ## Chọn phép thử nhỏ nhưng phân xử được
 
@@ -66,3 +66,25 @@ Chọn phép kiểm đủ cho kết quả: field diff cho scope; kiểm nghĩa c
 - **VDC Tuple** cho mỗi phép kiểm định lượng: `(property, expected, measured, delta, tolerance, provenance)`.
 - **Trung thực thực thi**: trích lỗi tool **nguyên văn**; **cấm** ghi `Done (partially):` (hãy ghi hoàn thành phần nào và nêu rõ phần thiếu ở ghi chú); **cấm** mô tả bản vá chưa chạy; bước gãy không rõ nguyên nhân gắn `attribution: unresolved` thay vì chạy lại mù.
 - **Bundle-once ask & One-call anti-ceremony**: chỉ hỏi khi `(đổi output) ∧ (không suy ra được) ∧ (không probe được)`, gom thành **1 đề xuất mặc định + 1 dòng thay thế**. Bỏ pre-probe/dry-run/re-probe thừa khi tool tự kiểm I/O; chỉ chạy `studio_check.py --probe` khi gặp lỗi/thiếu tool.
+
+---
+
+## Quy trình sản xuất 1 tập từ nguồn đến bản giao (Production Workflow)
+
+1. **Khóa nguồn & hợp đồng đầu ra**: Liệt kê video, audio, timecodes/keyframes, ASS/SRT nguồn, hardsub/VobSub, font/attachment và target player; ghi hash, fps thực/PTS, SAR/DAR, matrix/range. Chọn rõ mode ngôn ngữ (OCR hardsub · Căn EN–VI · Trực dịch JP) và phân biệt source editable, ASS render được, MKV softsub và video hardsub.
+2. **Dựng cấu trúc kiểm toán được**: Đủ `[Script Info]` (`PlayRes`/`LayoutRes`), `[V4+ Styles]`, `[Events]`, giữ `Comment` làm source/note và tách 3 đồng hồ (media PTS · cue `[Start, End)` · nhịp syllable/animation tương đối). Xem [ass-model.md](ass-model.md).
+3. **Biên tập & time theo bằng chứng**: Chốt nghĩa trước line-break/CPS; timing theo tiếng nói & scene cut ([timing-practice.md](../qc-delivery/timing-practice.md)).
+4. **Sign & Karaoke**: Lập inventory sign theo cảnh, dựng mẫu kiểm 2× trên raw trước khi nhân rộng; giữ tracking data, generator/config và source tách biệt với output đã sinh ([karaoke-design.md](../karaoke/karaoke-design.md)).
+5. **QC 4 lớp & bàn giao**: Nội dung (nghĩa/xưng hô/dấu Việt) · Thời gian (onset/bleed/gap/drift) · Hình ảnh (font thật/fallback/matrix/layer/mask/biên) · Kỹ thuật (parse/fonts/mux/sync). Mở lại đúng artifact cuối (MKV/ZIP/video) để nghiệm thu thay vì chỉ tin exit 0.
+
+---
+
+## Đạo diễn & Thiết kế Motion (Original Creation)
+
+Áp dụng khi **thiết kế mới** (OP/ED KFX, title card, stylized sign); mọi ngưỡng dưới đây là mặc định và luôn ưu tiên override bằng footage/nhạc thực tế.
+
+- **Direction-Before-Keyframes**: Chốt **3 Pillars** (*Emotional intent → Visual narrative → Motion craft*), **3 tính từ tâm trạng** và chọn **1 ô duy nhất** trong ma trận Tone 2×2 (`Calm ↔ Kinetic` × `Soft ↔ Sharp`: *Calm+Soft* 0% overshoot · *Calm+Sharp* 0–3% · *Kinetic+Soft* 10–20% spring · *Kinetic+Sharp* snap đúng phách).
+- **Phân cấp 3 tầng & Kỷ luật Tiết chế**: Tối đa **1 Hero** mỗi khung; **Support** settle trễ `40–80ms`; **Texture** tương phản thấp/drift cực khẽ. Khi $N \ge 3$ phần tử, $\le 1/3$ chuyển động mạnh cùng lúc; hold tĩnh $\ge 0.3\text{s}$ sau hit; cấm loop-animate chữ đang đọc; lượt cuối *"Refine, do not add"*.
+- **Macro Arc & Bố cục**: `Establish → Develop → Climax → Resolve`; ưu tiên hard cut / Cut on Action / J-L overlap (`4–12f` in, `12–24f` out) thay vì lạm dụng `\fad(300,300)`. Lề an toàn `5%` cho chữ UI (miễn trừ sign bám cảnh).
+- **Easing & Chromatic Restraint**: Tách spatial path khỏi temporal easing; ưu tiên đuôi giảm tốc `80–90%` — Enter `cubic-bezier(0.16, 1, 0.3, 1)`, Exit `(0.7, 0, 0.84, 0)` nhanh `~0.5×` enter, Move `(0.65, 0, 0.35, 1)`, tối đa 2 easing chủ đạo mỗi OP/ED; stagger `40–80ms` (trần reveal `600–800ms`). Palette `1 primary + 1 accent + 2–3 hue-tinted neutrals`; cảnh tối `L = 0.70–0.85, C = 0.12–0.18`.
+

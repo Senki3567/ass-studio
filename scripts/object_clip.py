@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Object-aware FBF `\\clip` / `\\iclip` pipeline for ASS Studio.
+"""Object-aware FBF `\\clip` / `\\iclip` and anime occlusion/part-detection pipeline for ASS Studio.
 
-Five-stage workflow:
-  1. probe    - Inspect target ASS + frames manifest + available backends.
-  2. segment  - Segment target object (grabcut | color | diff | isnetis | masks),
-                stabilize across frames (CC tracking, morphology, temporal smoothing),
-                scale to PlayRes, and vectorize to adaptive RDP/Bezier ASS drawings.
-  3. apply    - Non-destructively inject FBF `\\clip` / `\\iclip` tags into a candidate
-                `.ass` file (static-to-FBF split, existing FBF injection, existing-clip
-                replace/intersect/difference, run-length coalescing, canonical Actor
-                `CLIP:<slug>` / `SRC:<slug>` + optional `04_CLIP` Aegisub fold).
-  4. qa       - Compute temporal/geometry mask metrics and render overlay PNGs + sheet.
+Unified workflow (incorporating ONNX BiRefNet-ToonOut / ISNetIS matting & DeepGHS part detection):
+  1. probe      - Inspect target ASS + frames manifest + available backends (CPU/ONNX/detectors).
+  2. discover   - Stage-0 subject/part proposal + Set-of-Mark grounding PNG.
+  3. detect     - Run DeepGHS YOLO anime part detection (person/head/face/hand) on a single frame.
+  4. segment    - Segment target object (`grabcut | color | diff | onnx | birefnet | isnetis | masks`),
+                  stabilize across frames (CC tracking, morphology, temporal smoothing),
+                  scale to PlayRes, and vectorize to adaptive RDP/Bezier ASS drawings.
+  5. apply      - Non-destructively inject FBF `\\clip` / `\\iclip` tags into a candidate `.ass` file.
+  6. qa         - Compute temporal/geometry mask metrics and render overlay PNGs + sheet.
+  7. safe-zones - Compute face/head/subject-avoiding placement strips from proposals.
 
 Zero new mandatory dependencies: pure Python stdlib for `apply` / `--schema` / `--help`;
 optional `cv2`, `numpy`, `PIL`, `onnxruntime`, `vtracer`, `shapely`/`pathops` are
@@ -89,7 +89,7 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
     "subcommands": {
         "probe": {
             "required_args": [],
-            "optional_flags": ["--ass", "--frames-dir", "--model", "--detector-models", "--lines", "--actor", "--style", "--compact", "--schema"],
+            "optional_flags": ["--ass", "--frames-dir", "--model", "--arch", "--detector-model", "--detector-models", "--lines", "--actor", "--style", "--compact", "--schema"],
             "output_schema": "ass-studio.object-clip-probe.v1",
         },
         "discover": {
@@ -100,6 +100,11 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
                 "--force", "--compact", "--schema",
             ],
             "output_schema": "ass-studio.subject-proposals.v1",
+        },
+        "detect": {
+            "required_args": ["--image", "--model"],
+            "optional_flags": ["--label", "--conf", "--iou", "--input-size", "--output", "--compact", "--schema"],
+            "output_schema": "ass-studio.anime-detect.v1",
         },
         "segment": {
             "required_args": ["--frames-dir", "--backend", "--output"],
@@ -150,7 +155,8 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
     "minimal_example": {
         "probe": "python3 scripts/object_clip.py probe --ass ep.ass --frames-dir frames/ --compact",
         "discover": "python3 scripts/object_clip.py discover --frames-dir frames/ --sign-roi 120,100,260,110 --out-dir disc_out/ --compact",
-        "segment": "python3 scripts/object_clip.py segment --frames-dir frames/ --backend birefnet --model models/birefnet-toonout.onnx --proposals disc_out/proposals.json --select M1 --cadence-dedup --vector-backend bezier --p-scale 2 --play-res 1920x1080 --output clip_masks.json --compact",
+        "detect": "python3 scripts/object_clip.py detect --image frames/000000.png --model models/anime_face.onnx --compact",
+        "segment": "python3 scripts/object_clip.py segment --frames-dir frames/ --backend onnx --model models/birefnet-toonout.onnx --proposals disc_out/proposals.json --select M1 --cadence-dedup --vector-backend bezier --p-scale 2 --play-res 1920x1080 --output clip_masks.json --compact",
         "apply": "python3 scripts/object_clip.py apply --ass ep.ass --masks clip_masks.json --mode iclip --slug hand --fold --output ep_clipped.ass --compact",
         "qa": "python3 scripts/object_clip.py qa --masks clip_masks.json --frames-dir frames/ --out-dir clip_qa/ --compact",
         "safe-zones": "python3 scripts/object_clip.py safe-zones --proposals disc_out/proposals.json --check-box 400,820,420,90 --compact",
@@ -421,18 +427,37 @@ from object_clip_temporal import (  # noqa: E402
     _warp_array_by_flow,
 )
 from object_clip_perception import (  # noqa: E402
+    SUPPORTED_ARCHS,
     _box_iou_xywh,
     _box_overlap_ratio,
+    _classify_yolo_output_layout,
+    _infer_detector_label,
     _load_depth_maps_for_frames,
+    _parse_roi_tokens,
+    build_iclip_dialogue_lines,
     compute_safe_zones,
+    detect_anime_parts_onnx,
+    detect_model_arch,
     evaluate_depth_order_gate,
     evaluate_subject_quality_gate,
+    nms_detections,
+    probe_capabilities,
     resolve_proposal_selection,
     run_discover,
+    run_occlusion_clip,
+    segment_frame_isnetis,
+    segment_frame_onnx,
+    segment_frames_isnetis,
+    segment_frames_onnx,
 )
 
 
-def _probe_backends(model_path: str | None = None, detector_models: Sequence[str] = ()) -> dict[str, Any]:
+def _probe_backends(
+    model_path: str | None = None,
+    detector_models: Sequence[str] = (),
+    *,
+    arch: str = "auto",
+) -> dict[str, Any]:
     caps: dict[str, Any] = {}
     for mod in ("cv2", "numpy", "PIL", "onnxruntime", "vtracer", "shapely", "pathops", "torch", "sam2", "sam3"):
         try:
@@ -442,17 +467,22 @@ def _probe_backends(model_path: str | None = None, detector_models: Sequence[str
             caps[mod] = False
     model_exists = bool(model_path and Path(model_path).is_file())
     det_ready = [str(p) for p in detector_models if p and Path(p).is_file()]
+    detected_arch = detect_model_arch(model_path, arch=arch) if model_path else (arch if arch != "auto" else "unknown")
     caps["isnetis_model_exists"] = model_exists
     caps["onnx_model_exists"] = model_exists
+    caps["detected_arch"] = detected_arch
+    caps["supported_archs"] = ["birefnet", "isnetis"]
     caps["detector_models_ready"] = det_ready
     caps["bezier_vectorizer"] = True
+    onnx_ready = bool(caps["cv2"] and caps["numpy"] and caps["onnxruntime"] and model_exists)
     caps["local_backends"] = {
         "masks": bool(caps["cv2"] and caps["numpy"]),
         "grabcut": bool(caps["cv2"] and caps["numpy"]),
         "color": bool(caps["cv2"] and caps["numpy"]),
         "diff": bool(caps["cv2"] and caps["numpy"]),
-        "isnetis": bool(caps["cv2"] and caps["numpy"] and caps["onnxruntime"] and model_exists),
-        "birefnet": bool(caps["cv2"] and caps["numpy"] and caps["onnxruntime"] and model_exists),
+        "onnx": onnx_ready,
+        "isnetis": onnx_ready,
+        "birefnet": onnx_ready,
         "sam2_local": bool(caps["torch"] and caps["sam2"]),
         "sam3_local": bool(caps["torch"] and caps["sam3"]),
     }
@@ -462,12 +492,14 @@ def _probe_backends(model_path: str | None = None, detector_models: Sequence[str
 
 def cmd_probe(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     det_list = [s.strip() for s in str(getattr(args, "detector_models", "") or "").split(",") if s.strip()]
-    caps = _probe_backends(args.model, detector_models=det_list)
+    single_det = getattr(args, "detector_model", None)
+    if single_det:
+        det_list.append(str(single_det).strip())
+    arch = getattr(args, "arch", "auto") or "auto"
+    caps = _probe_backends(args.model, detector_models=det_list, arch=arch)
     rec_backend = "grabcut"
-    if caps["local_backends"]["birefnet"] and args.model and any(k in Path(args.model).name.lower() for k in ("birefnet", "toonout")):
-        rec_backend = "birefnet"
-    elif caps["local_backends"]["isnetis"]:
-        rec_backend = "isnetis"
+    if caps["local_backends"]["onnx"]:
+        rec_backend = "onnx"
     # Note: sam2_local/sam3_local require external Colab/roto manifest export (`backend=masks`),
     # so recommended_backend only emits backends directly callable via `object_clip.py segment`.
 
@@ -604,9 +636,9 @@ def run_segment(
     from motion_track import discover_frames
 
     backend = str(backend).lower()
-    if backend not in ("grabcut", "color", "diff", "isnetis", "birefnet", "masks"):
+    if backend not in ("grabcut", "color", "diff", "onnx", "isnetis", "birefnet", "masks"):
         raise ValueError(
-            f"Unsupported backend {backend!r}; choose grabcut, color, diff, isnetis, birefnet, or masks"
+            f"Unsupported backend {backend!r}; choose grabcut, color, diff, onnx, isnetis, birefnet, or masks"
         )
 
     records: list[dict[str, Any]] = []
@@ -707,10 +739,9 @@ def run_segment(
                 diff_thresh=diff_thresh, roi=roi,
             )
             uniq_alphas = [None] * len(uniq_masks)
-        elif backend in ("isnetis", "birefnet"):
+        elif backend in ("onnx", "isnetis", "birefnet"):
             if not model_path:
                 raise ValueError(f"backend={backend} requires --model path/to/model.onnx")
-            from occlusion_clip import detect_model_arch, segment_frame_onnx
             try:
                 import onnxruntime as ort  # type: ignore[import-not-found]
             except ImportError as exc:
@@ -719,7 +750,11 @@ def run_segment(
             if not mpath.is_file():
                 raise FileNotFoundError(f"ONNX model not found: {mpath}")
             sess = ort.InferenceSession(str(mpath), providers=["CPUExecutionProvider"])
-            eff_arch = "birefnet" if backend == "birefnet" else detect_model_arch(mpath, arch=arch, session=sess)
+            eff_arch = (
+                "birefnet" if backend == "birefnet"
+                else ("isnetis" if (backend == "isnetis" and arch == "auto" and "birefnet" not in mpath.name.lower() and "toonout" not in mpath.name.lower())
+                      else detect_model_arch(mpath, arch=arch, session=sess))
+            )
             thresh_u8 = int(round(max(0.0, min(1.0, float(threshold))) * 255.0))
             uniq_masks = []
             uniq_alphas = []
@@ -1751,10 +1786,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent_io.add_schema_arg(parser)
     sub = parser.add_subparsers(dest="command", required=False)
 
-    p_probe = sub.add_parser("probe", help="Stage 1: inspect ASS, frames, and segmentation backends")
+    p_probe = sub.add_parser("probe", help="Stage 1: inspect ASS, frames, and segmentation/ONNX backends")
     p_probe.add_argument("--ass", help="Target .ass file")
     p_probe.add_argument("--frames-dir", help="Extracted frames directory (or frames.json)")
     p_probe.add_argument("--model", help="Optional path to local BiRefNet/ToonOut or ISNet-IS ONNX")
+    p_probe.add_argument("--arch", choices=SUPPORTED_ARCHS, default="auto", help="Optional ONNX model architecture: auto|birefnet|isnetis")
+    p_probe.add_argument("--detector-model", help="Optional path to single DeepGHS anime YOLO ONNX detector")
     p_probe.add_argument("--detector-models", help="Comma-separated anime part YOLO ONNX paths (person/head/face/hand)")
     p_probe.add_argument("--lines", help="1-based line selector (e.g. 12,15-20)")
     p_probe.add_argument("--actor", help="Filter events by exact Actor name")
@@ -1769,7 +1806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--sign-roi", help="Optional sign ROI x,y,w,h to prioritize overlapping subjects")
     p_disc.add_argument("--ref-frame", type=int, help="Optional 0-based ref frame (default: auto peak-activity frame)")
     p_disc.add_argument("--model", help="Optional BiRefNet-ToonOut / ISNet-IS ONNX path")
-    p_disc.add_argument("--arch", choices=["auto", "birefnet", "isnetis"], default="auto")
+    p_disc.add_argument("--arch", choices=SUPPORTED_ARCHS, default="auto")
     p_disc.add_argument("--detector-models", help="Comma-separated anime part YOLO ONNX paths (person/head/face/hand)")
     p_disc.add_argument("--min-area", type=float, default=144.0)
     p_disc.add_argument("--max-proposals", type=int, default=16)
@@ -1779,9 +1816,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent_io.add_compact_arg(p_disc)
     agent_io.add_schema_arg(p_disc)
 
+    p_det = sub.add_parser("detect", help="Detect anime person/head/face/hand boxes with DeepGHS YOLO ONNX")
+    p_det.add_argument("--image", help="Path to single image frame")
+    p_det.add_argument("--model", help="Path to DeepGHS anime YOLO ONNX model")
+    p_det.add_argument("--label", help="Explicit class label override (person|head|face|hand)")
+    p_det.add_argument("--conf", type=float, default=0.35)
+    p_det.add_argument("--iou", type=float, default=0.45)
+    p_det.add_argument("--input-size", type=int, default=640)
+    p_det.add_argument("--output", help="Optional output JSON path")
+    agent_io.add_compact_arg(p_det)
+    agent_io.add_schema_arg(p_det)
+
     p_seg = sub.add_parser("segment", help="Stage 2+3: segment object, stabilize, depth-gate, scale to PlayRes, vectorize")
     p_seg.add_argument("--frames-dir", help="Directory of video frames (or frames.json)")
-    p_seg.add_argument("--backend", choices=["grabcut", "color", "diff", "isnetis", "birefnet", "masks"])
+    p_seg.add_argument("--backend", choices=["grabcut", "color", "diff", "onnx", "isnetis", "birefnet", "masks"])
     p_seg.add_argument("--proposals", help="Stage-0 proposals.json from `object_clip.py discover`")
     p_seg.add_argument("--select", help="Comma-separated Set-of-Mark IDs from --proposals (e.g. M1,M2)")
     p_seg.add_argument("--roi", help="Target object bbox x,y,w,h")
@@ -1893,7 +1941,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.command:
         return agent_io.emit_error(
             "missing_command",
-            "Expected subcommand: probe, discover, segment, apply, qa, or safe-zones",
+            "Expected subcommand: probe, discover, detect, segment, apply, qa, or safe-zones",
             schema_cmd="python3 scripts/object_clip.py --schema",
         )
 
@@ -1902,6 +1950,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             rep, rc = cmd_probe(args)
             agent_io.emit_json(rep, compact=args.compact)
             return rc
+
+        if args.command == "detect":
+            missing = [f for f, v in (("--image", args.image), ("--model", args.model)) if not v]
+            if missing:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    f"Missing required arguments for detect: {', '.join(missing)}",
+                    schema_cmd="python3 scripts/object_clip.py detect --schema",
+                )
+            cv2, _ = _cv2_np()
+            bgr = cv2.imread(str(Path(args.image).resolve()), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise ValueError(f"Could not decode image: {args.image}")
+            dets = detect_anime_parts_onnx(
+                bgr,
+                args.model,
+                label=args.label,
+                conf_thresh=args.conf,
+                iou_thresh=args.iou,
+                input_size=args.input_size,
+            )
+            payload = {
+                "schema": "ass-studio.anime-detect.v1",
+                "image": str(Path(args.image).resolve()),
+                "model": str(Path(args.model).resolve()),
+                "detections": dets,
+                "count": len(dets),
+            }
+            if args.output:
+                op = Path(args.output).resolve()
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            agent_io.emit_json(payload, compact=args.compact, report_path=args.output)
+            return 0
 
         if args.command == "discover":
             missing = [f for f, v in (("--frames-dir", args.frames_dir), ("--out-dir", args.out_dir)) if not v]

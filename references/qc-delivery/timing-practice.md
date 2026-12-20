@@ -23,7 +23,7 @@ Một record đủ để người khác kiểm lại có thể gồm: cue identi
 - Với câu dài, đo xem người xem có đọc được ở tốc độ thực; split tại đơn vị nghĩa, không chỉ tại dấu câu hoặc một ngưỡng ký tự cố định. Sau split/merge, nghe và kiểm tra toàn vùng lân cận.
 - Snap vào cut khi ranh giới nghĩa và shot cho phép. Nếu không, giữ nhịp nói; một cut không tự chứng minh cue phải kết thúc tại đó. Kiểm tra frame trước/tại/sau cut và hiện tượng bleed.
 
-ASS Start/End lượng tử centisecond nhưng video có frame PTS riêng. Quy tắc rounding phải hướng tới frame đầu/cuối thực cần hiển thị; dùng `[Start, End)` và xác nhận bằng render ở hai phía biên. VFR không thể kiểm chứng bằng giả định `frame = round(t * fps)` cố định. TPP/lead-in/lead-out có thể cải thiện hàng loạt rồi gây overlap, clip ở cut hoặc sai cue ngắn; áp trên bản sao, xem diff thời gian và QC các ngoại lệ thay vì chạy lại mù quáng. [video-evidence.md](../typeset-motion/video-evidence.md) giải thích đo PTS và lấy frame.
+ASS Start/End lượng tử centisecond nhưng video có frame PTS riêng. Quy tắc rounding phải hướng tới frame đầu/cuối thực cần hiển thị; dùng `[Start, End)` và xác nhận bằng render ở hai phía biên. VFR không thể kiểm chứng bằng giả định `frame = round(t * fps)` cố định. TPP/lead-in/lead-out có thể cải thiện hàng loạt rồi gây overlap, clip ở cut hoặc sai cue ngắn; áp trên bản sao, xem diff thời gian và QC các ngoại lệ thay vì chạy lại mù quáng. [visual-reasoning.md](../typeset-motion/visual-reasoning.md) giải thích đo PTS và lấy frame.
 
 Nếu hai speaker ngắt nhau, phân biệt **âm thanh thực sự đồng thời** với một chuyển lượt nhanh. Khi không cần hai dòng cùng hiện để hiểu, một cue đổi ngay lúc người thứ hai bắt đầu có thể dễ đọc hơn; nếu đồng thời có ý nghĩa, giữ hai event và kiểm vị trí/layer. Đừng để TPP tự nối hai dòng độc lập rồi tạo kết luận giả về overlap. [unanimated: Timing Notes](https://unanimated.github.io/timing-notes.htm) bàn riêng tình huống này. Không lấy các con số lead/CPS trong guide làm luật cứng cho VI hay cho mọi thể loại.
 
@@ -38,7 +38,7 @@ Batch operation phải nêu invariant: shift giữ duration và quan hệ nội 
 | Chỉ nhảy sau OP/recap/cảnh chèn | Frame/câu hai bên ranh và khác biệt bản phát hành | Chia đoạn/anchor theo cut thật; giữ mapping cho vùng không đổi |
 | Một câu bị flag “cắt âm” nhưng cue kế nối tiếp ý | Audio cả lượt nói và mapping split/merge | Kiểm span tổng rồi các biên nội bộ; tránh flag mọi cue con là cutoff |
 | Chữ đọc quá gấp dù biên âm đúng | Playback thật, wording/line break và khoảng trống cảnh | Chọn ngắt/gộp, biên tập hoặc điều timing trong quyền được giao; CPS đơn lẻ không quyết định |
-| Chỉ player/preview lệch | Cùng native frame/PTS, event active, fonts và pipeline phát | Dùng [playback-diagnostics.md](playback-diagnostics.md); không đổi timing nguồn trước khi xác định nơi lệch |
+| Chỉ player/preview lệch | Cùng native frame/PTS, event active, fonts và pipeline phát | Dùng [render-performance.md](render-performance.md); không đổi timing nguồn trước khi xác định nơi lệch |
 
 Khi nghe chưa rõ vì nhạc/SFX, nghe vùng rộng hơn hoặc nguồn audio đúng/khác kênh đã được cấp nếu có; spectrogram chỉ hỗ trợ tìm vùng âm, không tự chứng minh speaker/từ. Sau mỗi kiểu sửa, kiểm vùng vừa đổi và mốc kiểm độc lập; giữ bất định cụ thể thay vì gán độ chính xác không có bằng chứng.
 

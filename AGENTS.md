@@ -4,7 +4,7 @@ Repo skill thuần Python cho biên tập, typeset, karaoke, tracking và QC ph�
 
 ## Khởi động nhanh
 
-1. Đọc [SKILL.md](SKILL.md) (< 10 KB) để nắm 6 bất biến cốt lõi và định tuyến đúng 1–2 file trong `references/`.
+1. Đọc [SKILL.md](SKILL.md) (< 10 KB) để nắm 7 bất biến cốt lõi và định tuyến đúng 1–2 file trong `references/`.
 2. Chỉ mở [references/core/cli-reference.md](references/core/cli-reference.md) khi cần tra chi tiết cờ CLI.
 3. Ưu tiên `scripts/studio_pipeline.py` và bật `--compact` (hoặc `ASS_STUDIO_COMPACT=1`) để giảm token stdout:
    - `python3 scripts/studio_pipeline.py qc <file.ass> --out-dir <dir> --compact`

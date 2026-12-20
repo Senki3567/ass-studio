@@ -7,6 +7,7 @@ ALL_TARGETS=0
 TARGETS_CSV=""
 DRY_RUN=0
 WITH_AGENTS=0
+WITH_COLAB=0
 FULL_SYNC=0
 
 ALL_NAMED_TARGETS=(claude codex opencode antigravity-ide antigravity-cli)
@@ -22,14 +23,16 @@ Usage: bash scripts/sync_skill.sh [OPTIONS] [CUSTOM_DST]
   antigravity-ide  -> ~/.gemini/config/skills/ass-studio
   antigravity-cli  -> ~/.gemini/antigravity-cli/skills/ass-studio
 
-Mặc định tự phát hiện các thư mục harness đã tồn tại trên máy và đồng bộ bản gọn
-(loại tests/, evals/, references/archive/, references/evals/, .git/, __pycache__/, .venv/).
+Mặc định tự phát hiện các thư mục harness đã tồn tại trên máy và đồng bộ bản core gọn
+(loại tests/, evals/, references/archive/, references/evals/, colab_workers/, colab_*.py,
+agents/claude|opencode, models/**/*.onnx, .git/, __pycache__/, .venv/).
 
 Options:
   --targets <csv>   Chọn đích cụ thể, cách nhau bằng dấu phẩy (ví dụ: claude,codex,opencode)
   --all-targets     Đồng bộ cả 5 đích kể cả khi thư mục cha chưa tồn tại
   --with-agents     Cài thêm 3 subagent đọc-only (chỉ copy 3 file, không xóa agent khác của bạn)
-  --full            Đồng bộ đầy đủ bao gồm tests/, evals/, references/archive/, references/evals/
+  --with-colab      Gồm thêm scripts/colab_bridge.py, colab_*_worker.py, colab_workers/ và doc Colab
+  --full            Đồng bộ đầy đủ bao gồm tests/, evals/, colab, references/archive/, references/evals/
   --dry-run         Chỉ kiểm tra pre-flight và in kế hoạch đồng bộ, không ghi lên đĩa
   -h, --help        Hiển thị hướng dẫn này
 EOF
@@ -55,6 +58,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-agents)
       WITH_AGENTS=1
+      shift
+      ;;
+    --with-colab)
+      WITH_COLAB=1
       shift
       ;;
     --full)
@@ -228,7 +235,11 @@ RSYNC_EXCLUDES=(
   --exclude '__pycache__'
   --exclude '*.pyc'
   --exclude '/.venv'
+  --exclude '/.cache'
+  --exclude '/work'
+  --exclude '/tmp'
   --exclude '*.bak.*'
+  --exclude '*.onnx'
   --exclude '/.aistudio'
   --exclude '/public'
 )
@@ -239,7 +250,23 @@ if [[ "$FULL_SYNC" -eq 0 ]]; then
     --exclude '/evals'
     --exclude '/references/archive'
     --exclude '/references/evals'
+    --exclude '/agents/claude'
+    --exclude '/agents/opencode'
+    --exclude '/.gitignore'
+    --exclude '/.gitattributes'
+    --exclude '/README.md'
+    --exclude '/scripts/sync_skill.sh'
+    --exclude '/data'
   )
+  if [[ "$WITH_COLAB" -eq 0 ]]; then
+    RSYNC_EXCLUDES+=(
+      --exclude '/scripts/colab_workers'
+      --exclude '/scripts/colab_bridge.py'
+      --exclude '/scripts/colab_embed_worker.py'
+      --exclude '/scripts/colab_vector_worker.py'
+      --exclude '/references/typeset-motion/colab-gpu-offload.md'
+    )
+  fi
 fi
 
 sync_one_dir() {
@@ -247,6 +274,8 @@ sync_one_dir() {
   local mode_label="lean"
   if [[ "$FULL_SYNC" -eq 1 ]]; then
     mode_label="full"
+  elif [[ "$WITH_COLAB" -eq 1 ]]; then
+    mode_label="lean+colab"
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[DRY-RUN] Sync skill (${mode_label}): $SRC -> $dst"
@@ -259,14 +288,21 @@ sync_one_dir() {
     rm -rf "$dst"
     mkdir -p "$dst"
     cp -R "$SRC/." "$dst/"
-    rm -rf "$dst/.git" "$dst/.venv" "$dst/.aistudio" "$dst/public"
+    rm -rf "$dst/.git" "$dst/.venv" "$dst/.cache" "$dst/work" "$dst/tmp" "$dst/.aistudio" "$dst/public"
     find "$dst" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-    find "$dst" -type f \( -name '*.pyc' -o -name '*.bak.*' \) -delete 2>/dev/null || true
+    find "$dst" -type f \( -name '*.pyc' -o -name '*.bak.*' -o -name '*.onnx' \) -delete 2>/dev/null || true
     if [[ "$FULL_SYNC" -eq 0 ]]; then
-      rm -rf "$dst/tests" "$dst/evals" "$dst/references/archive" "$dst/references/evals"
+      rm -rf "$dst/tests" "$dst/evals" "$dst/references/archive" "$dst/references/evals" \
+             "$dst/agents/claude" "$dst/agents/opencode" "$dst/data"
+      rm -f "$dst/.gitignore" "$dst/.gitattributes" "$dst/README.md" "$dst/scripts/sync_skill.sh"
+      if [[ "$WITH_COLAB" -eq 0 ]]; then
+        rm -rf "$dst/scripts/colab_workers"
+        rm -f "$dst/scripts/colab_bridge.py" "$dst/scripts/colab_embed_worker.py" \
+              "$dst/scripts/colab_vector_worker.py" "$dst/references/typeset-motion/colab-gpu-offload.md"
+      fi
     fi
   fi
-  echo "Synced $SRC -> $dst"
+  echo "Synced $SRC -> $dst (${mode_label})"
 }
 
 sync_agents_for() {
@@ -327,7 +363,30 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 PRIMARY_DST="${DEST_PATHS[0]}"
-python3 -m py_compile "$PRIMARY_DST/scripts/studio_pipeline.py" "$PRIMARY_DST/scripts/agent_io.py" "$PRIMARY_DST/scripts/colab_bridge.py" "$PRIMARY_DST/scripts/ass_studio_mcp.py" "$PRIMARY_DST/scripts/bezier_fit.py" "$PRIMARY_DST"/scripts/surface_warp*.py "$PRIMARY_DST"/scripts/object_clip*.py "$PRIMARY_DST/scripts/ass_organize.py" "$PRIMARY_DST"/scripts/font_vi_*.py "$PRIMARY_DST"/scripts/colab_workers/*.py
-echo "POST-SYNC OK: $PRIMARY_DST"
+COMPILE_LIST=(
+  "$PRIMARY_DST/scripts/studio_pipeline.py"
+  "$PRIMARY_DST/scripts/agent_io.py"
+  "$PRIMARY_DST/scripts/ass_studio_mcp.py"
+  "$PRIMARY_DST/scripts/bezier_fit.py"
+  "$PRIMARY_DST"/scripts/surface_warp*.py
+  "$PRIMARY_DST"/scripts/object_clip*.py
+  "$PRIMARY_DST/scripts/ass_organize.py"
+  "$PRIMARY_DST"/scripts/font_vi_*.py
+)
+if [[ -f "$PRIMARY_DST/scripts/colab_bridge.py" ]]; then
+  COMPILE_LIST+=("$PRIMARY_DST/scripts/colab_bridge.py")
+fi
+if [[ -d "$PRIMARY_DST/scripts/colab_workers" ]]; then
+  COMPILE_LIST+=("$PRIMARY_DST"/scripts/colab_workers/*.py)
+fi
+python3 -m py_compile "${COMPILE_LIST[@]}"
+SYNC_FILES="$(find "$PRIMARY_DST" -type f ! -path '*/__pycache__/*' | wc -l | tr -d '[:space:]')"
+SYNC_KB="$(du -sk "$PRIMARY_DST" | awk '{print $1}')"
+echo "POST-SYNC OK: $PRIMARY_DST (files=${SYNC_FILES}, size=${SYNC_KB}KB)"
+if [[ "$FULL_SYNC" -eq 0 && "$WITH_COLAB" -eq 0 ]]; then
+  if (( SYNC_FILES > 85 || SYNC_KB >= 5120 )); then
+    echo "WARN: Lean core sync exceeded budget (files=${SYNC_FILES}/85, size=${SYNC_KB}KB/5120KB)" >&2
+  fi
+fi
 python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB chưa khởi tạo trên máy này"
 python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py chưa sẵn sàng trên máy này"

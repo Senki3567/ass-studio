@@ -31,7 +31,7 @@ import font_pack
 import libass_render
 import motion_studio
 import motion_track
-import occlusion_clip
+import object_clip
 import shape_ops
 import shot_detect
 import video_frames
@@ -521,11 +521,11 @@ class TestWave3TrackOcclusionShotAndColab(unittest.TestCase):
         self.assertIn("not found", warn)
 
     def test_occlusion_clip_pure_python_iclip_builder(self):
-        caps = occlusion_clip.probe_capabilities("/nonexistent/isnetis.onnx")
+        caps = object_clip.probe_capabilities("/nonexistent/isnetis.onnx")
         self.assertFalse(caps["ready"])
         self.assertFalse(caps["model_exists"])
 
-        lines = occlusion_clip.build_iclip_dialogue_lines(
+        lines = object_clip.build_iclip_dialogue_lines(
             [
                 {"pts_ms": 0.0, "drawing": ""},
                 {"pts_ms": 40.0, "drawing": "m 10 10 l 50 10 50 50 10 50"},
@@ -1359,13 +1359,13 @@ class TestExhaustiveHardening(unittest.TestCase):
             self.assertEqual(json.loads(p7.stdout)["prune_invisible"]["removed_count"], 1)
             self.assertNotIn("Hidden", out_ass.read_text(encoding="utf-8"))
 
-            # 7. occlusion_clip check & studio_check CLI
+            # 7. object_clip probe & studio_check CLI
             p8 = subprocess.run(
-                [sys.executable, str(SCRIPTS / "occlusion_clip.py"), "check"],
+                [sys.executable, str(SCRIPTS / "object_clip.py"), "probe"],
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p8.returncode, 0, p8.stderr)
-            self.assertEqual(json.loads(p8.stdout)["schema"], "ass-studio.occlusion-clip-check.v1")
+            self.assertEqual(json.loads(p8.stdout)["schema"], "ass-studio.object-clip-probe.v1")
 
             p9 = subprocess.run(
                 [sys.executable, str(SCRIPTS / "studio_check.py")],

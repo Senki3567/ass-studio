@@ -1,6 +1,6 @@
 # Palette liên tục và bảo toàn màu khi đổi matrix
 
-Đọc khi chỉnh gradient từng char/line, palette quay vòng, hoặc mask đổi màu sau resample/migration. Phần grade theo footage đã ở [video-evidence.md](../typeset-motion/video-evidence.md); tài liệu này xử lý invariants của màu và pipeline.
+Đọc khi chỉnh gradient từng char/line, palette quay vòng, hoặc mask đổi màu sau resample/migration. Phần grade theo footage đã ở [visual-reasoning.md](../typeset-motion/visual-reasoning.md); tài liệu này xử lý invariants của màu và pipeline.
 
 ## Gradient có đủ palette và cùng phase
 

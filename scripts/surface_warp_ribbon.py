@@ -1243,6 +1243,8 @@ def run_auto_ribbon(
     bridge_open_px: int = 5,
     timing_mode: str = "midpoint",
     cols: int = 24,
+    control_points_count: int = 5,
+    export_spline_json: str | Path | None = None,
     diff_thresh: float = 2.5,
     height_mode: str = "regularized",
     height_smooth: float = 0.22,
@@ -1802,11 +1804,15 @@ def run_auto_ribbon(
             collapsed=not expanded,
         )
 
-    # Measure per-frame surface bending deformation (bend_ratio = arc/chord, sag_depth_px) & detect frame collapse
+    # Measure per-frame surface bending deformation, endpoint hook angle, center drift & compact spline control_points
+    sw_mod = _sw()
+    cp_count = max(3, min(9, int(control_points_count)))
     frame_arcs: list[tuple[int, float]] = []
     frame_hmeds: list[tuple[int, float]] = []
     bend_ratios: list[float] = []
     sag_depths: list[float] = []
+    endpoint_bends: list[tuple[int, float]] = []
+    frame_midpoints: list[tuple[int, Any]] = []
     for uf in unique_frames:
         if uf.get("empty"):
             continue
@@ -1818,6 +1824,15 @@ def run_auto_ribbon(
             frame_arcs.append((fi_u, arc_u))
         if hm_u > 0.0:
             frame_hmeds.append((fi_u, hm_u))
+        if len(ctr_u) >= 2:
+            c_arr = np.asarray(ctr_u, dtype=float)
+            uf["control_points"] = sw_mod._fit_control_points_from_centerline(c_arr, n_points=cp_count)
+            uf["height_px"] = round(hm_u, 2)
+            ep_bend = float(sw_mod._compute_centerline_endpoint_bend_deg(c_arr))
+            uf["endpoint_bend_deg"] = round(ep_bend, 2)
+            endpoint_bends.append((fi_u, ep_bend))
+            mid_pt = c_arr[len(c_arr) // 2]
+            frame_midpoints.append((fi_u, mid_pt))
         if len(ctr_u) >= 3:
             c_arr = np.asarray(ctr_u, dtype=float)
             p0, p1 = c_arr[0], c_arr[-1]
@@ -1826,13 +1841,26 @@ def run_auto_ribbon(
             if chord_len > 1e-3:
                 br = float(arc_u / chord_len) if arc_u > 0.0 else 1.0
                 bend_ratios.append(br)
-                # Max perpendicular sag distance from endpoint chord
                 rel = c_arr - p0
                 cross = np.abs(rel[:, 0] * chord_v[1] - rel[:, 1] * chord_v[0]) / chord_len
                 sag = float(np.max(cross))
                 sag_depths.append(sag)
                 uf["bend_ratio"] = round(br, 4)
                 uf["sag_depth_px"] = round(sag, 2)
+
+    # Cross-frame center drift vs adjacent-frame midpoint interpolation (detects sudden center slippage)
+    center_drifts: list[tuple[int, float]] = []
+    if len(frame_midpoints) >= 3:
+        mp_by_fi: dict[int, float] = {}
+        for idx_m in range(1, len(frame_midpoints) - 1):
+            fi_m, pt_cur = frame_midpoints[idx_m]
+            pt_interp = 0.5 * (frame_midpoints[idx_m - 1][1] + frame_midpoints[idx_m + 1][1])
+            drift_px = float(np.linalg.norm(pt_cur - pt_interp))
+            center_drifts.append((fi_m, drift_px))
+            mp_by_fi[fi_m] = round(drift_px, 2)
+        for uf in unique_frames:
+            if not uf.get("empty") and int(uf["frame_index"]) in mp_by_fi:
+                uf["center_drift_px"] = mp_by_fi[int(uf["frame_index"])]
 
     shot_med_arc = float(np.median([v for _, v in frame_arcs])) if frame_arcs else 0.0
     shot_med_h = float(np.median([v for _, v in frame_hmeds])) if frame_hmeds else 0.0
@@ -1852,6 +1880,10 @@ def run_auto_ribbon(
             if r < 0.60 and fi not in collapsed_frames:
                 collapsed_frames.append(fi)
     collapsed_frames.sort()
+    endpoint_bend_frames = [fi for fi, ang in endpoint_bends if ang > 35.0]
+    max_ep_bend = max((ang for _, ang in endpoint_bends), default=0.0)
+    max_ctr_drift = max((d for _, d in center_drifts), default=0.0)
+    center_drift_frames = [fi for fi, d in center_drifts if d > 85.0]
 
     # Strip internal image paths/numpy arrays before serializing JSON
     clean_frames = [{k: v for k, v in uf.items() if not k.startswith("_")} for uf in unique_frames]
@@ -1869,6 +1901,10 @@ def run_auto_ribbon(
         "bend_ratio_p95": round(float(np.percentile(bend_ratios, 95)), 4) if bend_ratios else 1.0,
         "bend_ratio_max": round(float(max(bend_ratios)), 4) if bend_ratios else 1.0,
         "sag_depth_max_px": round(float(max(sag_depths)), 2) if sag_depths else 0.0,
+        "max_endpoint_bend_deg": round(float(max_ep_bend), 2),
+        "endpoint_bend_frames": endpoint_bend_frames,
+        "max_center_drift_px": round(float(max_ctr_drift), 2),
+        "center_drift_frames": center_drift_frames,
         "arc_len_min_ratio": round(float(arc_min_ratio), 4),
         "height_min_ratio": round(float(h_min_ratio), 4),
         "collapsed_frame_count": len(collapsed_frames),
@@ -1889,6 +1925,7 @@ def run_auto_ribbon(
         "bridge_open_px": int(bridge_open_px),
         "timing_mode": timing_mode,
         "cols": n_cols,
+        "control_points_count": cp_count,
         "diff_thresh": float(diff_thresh),
         "height_mode": height_mode,
         "height_smooth": float(height_smooth),
@@ -1902,6 +1939,38 @@ def run_auto_ribbon(
     }
     if range_out is not None:
         doc["range"] = range_out
+    if export_spline_json:
+        sp_out = _preflight_write(export_spline_json, [frames_json, template_ass], force=force)
+        spline_doc = {
+            "schema": "ass-studio.spline-fbf.v1",
+            "surface": "spline_fbf",
+            "slug": safe_slug,
+            "image_size": [img_w, img_h],
+            "roi": [rx, ry, rw, rh],
+            "anchor": "center",
+            "scale_mode": "uniform_height",
+            "spline_basis": "natural_cubic",
+            "height_px": round(shot_med_h, 2) if shot_med_h > 0.0 else 80.0,
+            "control_points_count": cp_count,
+            "frames": [
+                {
+                    "frame_index": int(cf["frame_index"]),
+                    "time_ms": int(cf["time_ms"]),
+                    "end_ms": int(cf["end_ms"]),
+                    "control_points": cf["control_points"],
+                    "height_px": cf["height_px"],
+                }
+                for cf in clean_frames
+                if not cf.get("empty") and cf.get("control_points")
+            ],
+        }
+        sp_out.write_text(json.dumps(spline_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        doc["spline_proposal"] = {
+            "output": str(sp_out),
+            "frame_count": len(spline_doc["frames"]),
+            "control_points_count": cp_count,
+            "shot_height_px": spline_doc["height_px"],
+        }
     if paint_over:
         doc["paint_over"] = {
             "enabled": True,

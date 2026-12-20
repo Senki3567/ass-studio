@@ -15,7 +15,8 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 | Cầu / elip / bóng / mũ / má bầu / bóng bay, quay yaw/pitch/roll/nén giãn FBF | `spherical_3d` | `surface_warp.py project` (`"surface": "sphere"`) | Bảo toàn độ cong 2 trục, hỗ trợ `radius_x/y/z`, fade biên limb & shading Lambertian OKLab |
 | Biến dạng 4×4 Bézier có keyframe tay (banner uốn, nhãn cong đổi dáng) | `bicubic_fbf` | `surface_warp.py project` (`"surface": "bicubic_fbf"`) | Nội suy lưới 4×4 **row-major `[row=v_idx][col=u_idx]`** (`[0][3]` = góc trên phải `u=1,v=0`, `[3][0]` = góc dưới trái `u=0,v=1`) + tự chẻ đoạn Bézier thích ứng |
 | Lưới dày tùy ý $N_v \times N_u$ (khăn/cờ có sóng S-wave cục bộ, nếp gập nhiều đỉnh) | `dense_mesh` | `surface_warp.py project` (`"surface": "dense_mesh"`) | Nội suy `catmull_rom` C1 $O(1)$ hoặc `bilinear` qua lưới row-major `[v][u]` bất kỳ ($N_u=16\text{–}32, N_v=2\text{–}5$); không bị giới hạn 4×4 |
-| Băng rôn / khăn / ruy-băng vẫy FBF (cần đều chiều cao & khoảng cách chữ) | `ribbon_fbf` | `surface_warp.py auto-ribbon` → `surface_warp.py project` (`"surface": "ribbon_fbf"`) | Trục giữa nội tại `medial` (chống cầu nối tia sáng `--bridge-open-px` + tự fallback `columns` nếu đột biến liên frame), tham số hóa **arc-length** + **khóa đều chiều cao** (`max_height_ratio`) + tự chia chunk không gãy khớp |
+| Đường cong chữ FBF ít bậc tự do (3–5 điểm điều khiển/frame, chữ uốn trên vải tối/khăn/biển cong bất kỳ) | `spline_fbf` | `surface_warp.py spline-fbf` (hoặc `auto-ribbon --export-spline` → sửa tay frame lệch → `spline-fbf`) | **Ưu tiên số 1 cho Agent**: chỉ 3–5 điểm điều khiển/frame + `height_px` cố định, nội suy natural cubic / Bézier mịn không bao giờ ngoặt đầu chữ, dễ sửa tay 100% sau khi soi `all-unique-sheet` |
+| Băng rôn / khăn / ruy-băng vẫy FBF (đề xuất tự động / mật độ cột dày) | `ribbon_fbf` | `surface_warp.py auto-ribbon` (`--export-spline`) → `surface_warp.py project` (`"surface": "ribbon_fbf"` hoặc `"spline_fbf"`) | Dùng `auto-ribbon` làm **bộ đề xuất (proposal generator)** xuất 4–5 `control_points` gọn + cờ `endpoint_bend_deg`/`center_drift_px` để Agent kiểm tra và sửa tay những frame lệch |
 | Khối 3D phức tạp / áo giáp / mặt người / địa hình từ Depth Anything V2 hoặc Normal Map | `depth_mesh` | `colab_bridge.py run depth-surface` (hoặc `depth_png`) → `surface_warp.py project` (`"surface": "depth_mesh"`) | Tiêu thụ `ass-studio.surface-depth.v1` (`toward_camera_pos_z`, `nz > 0` hướng camera) hoặc `depth_png` cục bộ; tự cull mặt khuất/nghiêng gắt (`normal_cull_cos`) & đổ bóng Lambertian OKLab theo `dot(normal, light_dir)` |
 | Da / vai / áo ít nhăn, không có nếp gấp sắc cắt ngang nét chữ | `mild_nonrigid` | `surface_warp.py mesh-track` → `surface_warp.py adhere` (`"mode": "per-char"` hoặc `"mls_rigid"`) | Jacobian cục bộ từng grapheme + advance thật từ `fontTools` (hoặc MLS rigid bảo toàn góc/tỷ lệ chữ không méo xiên); nhẹ hơn 5–10× `\p1` |
 | Vải bay mạnh, cờ phấp phới, nếp gấp sâu cắt ngang nét chữ (Mocha PowerMesh / Lockdown) | `severe_nonrigid` | `surface_warp.py mesh-track` (hoặc Colab CoTracker3) → `surface_warp.py adhere` (`"mode": "delaunay"`, `"tps"`, hoặc `"mls_rigid"`) | `delaunay` piecewise-affine từng tam giác (`scipy` hoặc Bowyer-Watson thuần NumPy, bỏ tam giác có đỉnh che khuất chống co kéo qua nếp gấp) / TPS / Schaefer 2006 MLS Rigid/Similarity |
@@ -42,21 +43,21 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
 - **Nhánh tham số (`cylinder` / `sphere` / `bicubic_fbf` / `dense_mesh`)**:
   - Ghi keyframe `center`, `yaw_deg`, `pitch_deg`, `roll_deg`, `radius` (`radius_x/y/z`), `bend`, `scale_x/y`, `grid_4x4` hoặc `mesh_keyframes` (shape `(Nv, Nu, 2)` row-major).
   - Nếu cả vật thể còn dịch chuyển 2D (pan/zoom camera), chạy `scripts/motion_track.py` lấy `track.json` rồi gắn vào `"carrier_track_json"` để tách chuyển động mang (carrier) khỏi góc xoay bề mặt.
-- **Nhánh tự động hóa băng rôn/khăn vẫy (`auto-ribbon` → `ribbon_fbf`)**:
+- **Nhánh đề xuất đường cong (`auto-ribbon` → sửa tay `spline_fbf` hoặc `ribbon_fbf`)**:
   ```bash
   python3 scripts/surface_warp.py auto-ribbon \
     --frames-dir frames/ --frames-json frames/frames.json \
-    --range 39 128 --roi 170,0,1520,1040 \
+    --range 0 48 --roi 120,80,640,320 \
     --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 \
-    --cloth-lum-min 205 --cloth-sat-max 12 \
+    --control-points 4 --export-spline spline_proposal.json \
     --height-mode regularized --max-height-ratio 1.20 \
-    --paint-over --paint-over-ass patch.ass --slug towel_s2 \
+    --paint-over --paint-over-ass patch.ass --slug curved_sign \
     --qa-sheet auto_ribbon_qa.png --distortion-heatmap --output auto_ribbon.json --force --compact
   ```
-  - `--mask-mode`: hỗ trợ `auto` (tự cascade `external` nếu có `--mask-dir` → `bright-cloth` → `ink-band` → `source-text`), `bright-cloth`, `ink-band`, `source-text` (hình thái đa tỉ lệ black-hat/top-hat LAB tách dải chữ cong trên **mọi màu vải/họa tiết**), và `external` (đọc mask PNG hoặc `roto_manifest.json` từ SAM 2.1 / MatAnyone qua `--mask-dir`).
+  - **Vòng lặp Agent-First chuẩn cho bề mặt cong/vẫy**: `auto-ribbon --export-spline spline_proposal.json` sinh bản đề xuất gọn 4–5 điểm điều khiển/frame (`ass-studio.spline-fbf.v1`) kèm cảnh báo hình học tổng quát (`endpoint_bend_deg`, `center_drift_px`). Agent biên dịch bằng `surface_warp.py spline-fbf`, kiểm **100% unique frames** qua `visual_evidence.py preview-burn --all-unique-sheet`, chỉ sửa tay 3–5 điểm điều khiển ở những frame bị lệch/gãy rồi biên dịch lại.
+  - `--mask-mode`: hỗ trợ `auto` (tự cascade `external` nếu có `--mask-dir` → `bright-cloth` → `ink-band` → `source-text`), `bright-cloth`, `ink-band`, `source-text`, và `external` (đọc mask PNG hoặc `roto_manifest.json` từ SAM 2.1 / MatAnyone qua `--mask-dir`).
   - `--distortion-heatmap`: tô màu từng đoạn ribbon xanh→vàng→đỏ theo độ lệch chiều cao cục bộ + vẽ vạch UV chuẩn (`0, 0.25, 0.5, 0.75, 1.0`) trên QA sheet; header chữ đen nằm **PHÍA TRÊN** ô ảnh để không che mép trên.
-  - `--extract-mode medial` (mặc định): trích trục giữa nội tại (Zhang-Suen thinning + đường trắc địa 2-pass Dijkstra + cắt nhánh gập góc corner-Y/tay áo + tia pháp tuyến full-res) nên bám đúng khăn cong chữ U/nghiêng sâu; dùng `--extract-mode columns` khi cần fallback cho banner nằm ngang thẳng trục.
-  - `--bridge-open-px <px>` (mặc định `5`, tự tăng thích ứng cho vải dày; `0` để tắt): mở hình thái + giữ CC lõi để cắt cầu nối sáng 1–8px; kèm bộ canh đột biến liên frame tự thử opening mạnh hơn hoặc fallback `columns`.
+  - `--extract-mode medial` (mặc định): trích trục giữa nội tại (Zhang-Suen thinning + đường trắc địa 2-pass Dijkstra + tia pháp tuyến full-res); dùng `--extract-mode columns` khi cần fallback cho banner nằm ngang thẳng trục.
   - `--timing-mode midpoint` (mặc định): chốt ranh giới chuyển frame tại trung điểm centisecond để tránh lỗi làm tròn 23.976fps trên `libass`.
   - Trường hợp chữ cong phức tạp trên nền nhiều họa tiết, có thể gọi Colab GPU `ocr_sr_sign_scan_worker.py --task curved-text --curved-backend deepsolo|hisam|paddle_poly` xuất thẳng `ass-studio.auto-ribbon.v1`.
 - **Nhánh phi tuyến (`mild_nonrigid` / `severe_nonrigid`)**:
@@ -106,8 +107,16 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
   ```
   - `mode: "delaunay"` (kiểu Mocha PowerMesh / Lockdown): tam giác hóa Delaunay trên `src_points` (`scipy` hoặc Bowyer-Watson thuần NumPy), nội suy barycentric piecewise-affine, bỏ qua tam giác có đỉnh che khuất (`visibility`); báo cáo `delaunay_stats` + `quality_gate`.
   - `mode: "mls_rigid"` (Schaefer et al., SIGGRAPH 2006) bảo toàn tuyệt đối khoảng cách và góc cục bộ trên lưới điểm mà không làm kéo xiên/méo nét chữ; `"mls_similarity"` cho phép phóng/thu đồng đều cục bộ (`mls_alpha`, mặc định `1.0`).
+  - **Với `spline-fbf` (`surface: "spline_fbf"`)**:
+    ```bash
+    python3 scripts/surface_warp.py spline-fbf spec_spline.json \
+      --template-ass master.ass --output-ass candidate.ass \
+      --fold-title "Tên sign cong" --output report_spline.json --compact
+    ```
+    Chỉ cần 3–5 `control_points` mỗi frame/keyframe (hỗ trợ nội suy keyframe, `spline_basis: "natural_cubic" | "bezier"`, `height_px` + `lock_shot_height: true`, `anchor: "center" | "left" | "right" | float`, `scale_mode: "uniform_height" | "fit_arc"`, chạy được cả `render_mode: "vector"` và `"per-char"`).
 - Tra schema đầy đủ trước khi viết spec:
   - `python3 scripts/surface_warp.py diagnose --schema --compact`
+  - `python3 scripts/surface_warp.py spline-fbf --schema --compact`
   - `python3 scripts/surface_warp.py auto-ribbon --schema --compact`
   - `python3 scripts/surface_warp.py mesh-track --schema --compact`
   - `python3 scripts/surface_warp.py project --schema --compact`
@@ -141,7 +150,7 @@ Công cụ chính: `scripts/surface_warp.py` (kết hợp `scripts/motion_studio
    python3 scripts/libass_render.py candidate.ass --summary-stats
    python3 scripts/ass_optimize.py candidate.ass --output candidate_opt.ass --compact
    ```
-2. Visual QA trên các frame quan trọng (**đầu, giữa, góc quay cực đại, đỉnh biến dạng, cuối**) bằng `studio_pipeline.py visual-qa`.
+2. Visual QA trên **100% unique frames** của shot bằng `visual_evidence.py preview-burn --all-unique-sheet --roi x,y,w,h --crop-out qa_all_unique.png` (hoặc `studio_pipeline.py visual-qa` cho frame chọn lọc); bất kỳ frame nào gãy/lệch đều sửa trực tiếp trên `control_points` của frame đó rồi burn kiểm lại.
 3. Chạy `python3 scripts/ass_tools.py compare master.ass candidate.ass` để xác nhận không làm lệch dòng khác.
 
 ---

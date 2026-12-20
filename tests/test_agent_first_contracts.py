@@ -21,7 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import agent_io  # noqa: E402
 import ass_studio_mcp  # noqa: E402
 import motion_track  # noqa: E402
-import occlusion_clip  # noqa: E402
+import object_clip  # noqa: E402
 import scan_layout_overflow  # noqa: E402
 import surface_warp  # noqa: E402
 import visual_evidence  # noqa: E402
@@ -248,11 +248,11 @@ class TestAgentFirstContracts(unittest.TestCase):
             self.assertEqual(recs[0]["frame_index_0based"], 0)
             self.assertEqual(recs[0]["file"], f0.resolve())
 
-            # occlusion_clip accepts both standardized x,y,w,h and legacy 4-int X Y W H
-            self.assertEqual(occlusion_clip._parse_roi_tokens(["10,20,30,40"]), (10, 20, 30, 40))
-            self.assertEqual(occlusion_clip._parse_roi_tokens(["10", "20", "30", "40"]), (10, 20, 30, 40))
+            # object_clip accepts both standardized x,y,w,h and legacy 4-int X Y W H
+            self.assertEqual(object_clip._parse_roi_tokens(["10,20,30,40"]), (10, 20, 30, 40))
+            self.assertEqual(object_clip._parse_roi_tokens(["10", "20", "30", "40"]), (10, 20, 30, 40))
             with self.assertRaises(ValueError):
-                occlusion_clip._parse_roi_tokens(["10,20,0,40"])
+                object_clip._parse_roi_tokens(["10,20,0,40"])
 
             # ruler_crop accepts tuple ROI and refuses overwriting source even with force=True
             out_r = td_p / "ruler_tuple.png"
@@ -331,12 +331,12 @@ class TestAgentFirstContracts(unittest.TestCase):
             ))
             self.assertEqual(mcp_pb_err.get("ok"), False)
 
-    def test_all_29_entrypoints_top_level_and_subcmd_schema_compact_plus_guards(self):
+    def test_all_28_entrypoints_top_level_and_subcmd_schema_compact_plus_guards(self):
         all_entrypoints = [
             "studio_pipeline.py", "ass_studio_mcp.py", "colab_bridge.py", "studio_check.py",
             "video_frames.py", "visual_evidence.py", "shot_detect.py", "scan_layout_overflow.py", "libass_render.py",
             "ass_tools.py", "ass_organize.py", "ass_optimize.py", "shape_ops.py", "craft_bridge.py",
-            "motion_track.py", "motion_studio.py", "motion_fit.py", "surface_warp.py", "object_clip.py", "occlusion_clip.py",
+            "motion_track.py", "motion_studio.py", "motion_fit.py", "surface_warp.py", "object_clip.py",
             "font_db.py", "typesetting_fonts.py", "font_vi_patch.py", "font_pack.py", "cel_font.py",
             "ocr_worker.py", "alignment/sub_align.py", "kfx_inspect.py", "typesetting_subs.py",
         ]

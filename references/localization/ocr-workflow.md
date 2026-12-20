@@ -309,3 +309,13 @@ Sau `batch-rescue-apply`, `pr_merged.json` đã chứa các kết quả rescue. 
 - Không dò/in API key. Worker xử lý retry/checkpoint; agent điều phối có thể kiểm tra schema/ffmpeg diagnostics và sửa integration khi có căn cứ, không biến lỗi kỹ thuật thành thiếu lời.
 - Agent chỉ xem ảnh từ `review_report.json` khi Gemini rescue vẫn unresolved.
 - Không biến cue thiếu OCR hoặc technical failure thành `MISSING`.
+
+---
+
+## 12. Giữ đúng bản lời nguồn, khoanh lỗi trước rescue & tái dùng lyric
+
+- **Phân biệt OCR, căn cue và dịch**: Giữ tách biệt 3 lớp (ảnh/PTS chứng cứ · OCR nguyên văn · bản phân phối vào cue ASS). EN chỉ giúp phân cue khi cần, **không** trở thành nguồn câu Việt thay thế hardsub; cấm viết lại/cải thiện văn phong theo EN trong workflow OCR-only. Gate nội dung phải so bản cuối với **lời Việt trong ảnh**, không chỉ đối chiếu EN hay coverage.
+- **Chọn đúng nguồn và frame**: Xác minh video hardsub và ASS bằng số tập/scene/offset (không fuzzy-match basename khác nhóm phát hành); dùng symlink staging thay vì copy video lớn; tránh đường dẫn portal `/run/user/.../doc/...` hết hạn. Lấy frame lúc chữ rõ, tránh intro/outro/cut và vùng sub trên bị crop mất; nếu cùng cue có nhiều lời nối tiếp hoặc đồng thời, lưu sequence probe thay vì 1 frame giữa cue.
+- **Khoanh nguyên nhân trước khi rescue**: Kiểm tuần tự theo đường dữ liệu (đúng video/offset → frame rõ chữ → crop/tile còn đủ 2 dòng & dấu → request/parse thành công → cuối cùng mới xét khả năng nhận chữ). Không coi lỗi service/parse như `[EMPTY]`; không tự điền câu bằng EN/audio rồi gọi là OCR đọc được. Chỉ rescue vùng nghi vấn bằng checkpoint/cache sẵn có; không lộ key/token/credential trong log hay ví dụ.
+- **Nghiệm thu & tái dùng lyric**: Coverage `cue có text / tổng cue` không đồng nghĩa với độ chính xác OCR — phải báo riêng blank, uncertain, rescue và semantic-review; kiểm phủ định, tên riêng, từ gần dạng, dấu Việt, câu cụt, câu lặp và đảo người nói. Với lyric lặp (OP/ED), chỉ tái dùng giữa các tập sau khi xác minh hình/lời thực sự giống (không suy từ tên style vì tập ngoại lệ có thể đổi số câu/lyric), vẫn kiểm timing/offset riêng từng tập.
+

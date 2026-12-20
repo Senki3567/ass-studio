@@ -143,6 +143,6 @@ Khi kiểm tra và xử lý ngắt dòng cho phụ đề:
      - Dòng 2 (dưới): `{\pos(center_x, y_bot)}`, gán `Effect = Split_L2`.
      - Đặt `MarginL=0, MarginR=0` trên 2 event này để tránh xung đột lề với `\pos`.
 
-Với OCR và lyric editable, đọc [ocr-source-preservation.md](ocr-source-preservation.md) và [lyrics-layout-retargeting.md](../karaoke/lyrics-layout-retargeting.md) khi phù hợp.
+Với OCR và lyric editable, đọc [ocr-workflow.md](ocr-workflow.md) và [karaoke-design.md](../karaoke/karaoke-design.md) khi phù hợp.
 
 

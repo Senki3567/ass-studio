@@ -1,0 +1,14 @@
+{
+  "schema": "ass-studio.model-manifest.v1",
+  "model": "fontdna-v2",
+  "filename": "glyphdna.onnx",
+  "license": "MIT",
+  "cache_relpath": "models/fontdna-v2/glyphdna.onnx",
+  "env_override": "ASS_STUDIO_FONTDNA_MODEL",
+  "urls": [
+    "https://huggingface.co/ClosedBrain/FontDNA-V2/resolve/main/glyphdna.onnx"
+  ],
+  "sha256": null,
+  "verify_sha256": true,
+  "notes": "Lazy-downloaded on demand into $ASS_STUDIO_CACHE_DIR (or $XDG_CACHE_HOME/ass-studio or ~/.cache/ass-studio). Weights are excluded from git/skill packaging via .gitignore."
+}

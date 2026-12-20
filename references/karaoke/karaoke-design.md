@@ -51,11 +51,29 @@ Nếu dùng rung phim, chọn cadence/biên độ theo footage và kích thướ
 
 Giữ source ASS + generator + config, và output render tách rõ. Generator phải tái tạo được từ frozen input, không tự ghi đè các tập. Đo hiệu suất theo [render-performance.md](../qc-delivery/render-performance.md), rồi mới triển khai hàng loạt.
 
-Đổi lời/font/alignment trên rendered master cần thêm kiểm chứng layout và source roundtrip; xem [lyrics-layout-retargeting.md](lyrics-layout-retargeting.md). Border/blur của mỗi char phải ở dưới fill các char liên quan khi thiết kế cần, không để viền char kế che ruột char trước. Palette quay vòng/phase xuyên dòng xem [color-palette-validation.md](../qc-delivery/color-palette-validation.md).
+Đổi lời/font/alignment trên rendered master cần thêm kiểm chứng layout và source roundtrip (xem mục retarget bên dưới). Border/blur của mỗi char phải ở dưới fill các char liên quan khi thiết kế cần, không để viền char kế che ruột char trước. Palette quay vòng/phase xuyên dòng xem [color-palette-validation.md](../qc-delivery/color-palette-validation.md).
 
 ## Lưới nhịp BPM (chỉ FX) & J/L Overlap
 
 - **Quy tắc bất biến**: `sung_start/end` là ground truth — **cấm quantize `\k`** theo BPM. Lưới beat chỉ dùng để lái FX accent hoặc suy ngược BPM từ median IOI của sung onsets:
   $$f_k = \operatorname{round}\!\left(t_{\text{beat1}} \cdot \text{fps} + k \cdot \frac{60}{\text{BPM}} \cdot \text{fps}\right)$$
   (cộng dồn trước khi làm tròn để tránh trôi tích lũy; báo sai lệch residual khi snap FX trong `<= 1–2f`). Audio/SFX/onset luôn đi trước hoặc đúng nhịp — không dời sub trễ sau onset.
-- **J/L overlap & hold mặc định** (override bằng footage): dòng sau lead-in `6–12f` trước cue, dòng trước lead-out `12–24f` sau cue; dòng cuối hold `>= 0.5s`; stagger ký tự `40–80ms`, trần tổng reveal `600–800ms`. Xem thêm [motion-direction.md](../core/motion-direction.md).
+- **J/L overlap & hold mặc định** (override bằng footage): dòng sau lead-in `6–12f` trước cue, dòng trước lead-out `12–24f` sau cue; dòng cuối hold `>= 0.5s`; stagger ký tự `40–80ms`, trần tổng reveal `600–800ms`. Xem thêm [problem-solving.md](../core/problem-solving.md).
+
+---
+
+## Chọn tự động hóa: Templater, Generator, `aegisub-cli` & `motion_studio.py`
+
+- **Karaoke Templater vs Generator**: Templater hợp khi nguồn là `\k`/`\kf`/`\ko` có quy tắc lặp theo line/syllable/char và giữ template trong ASS — bắt buộc chọn đúng implementation ([kfx-templater-compatibility.md](kfx-templater-compatibility.md): Aegisub gốc vs The0x539 khác nhau ở source/output và xóa `fx` cũ). Generator Python tất định hợp khi có nhiều clock, trajectory đo trên video, màu theo grade hoặc shape phức tạp; sinh idempotent từ source có seed/config rõ, không dùng output đã sinh làm input.
+- **`aegisub-cli` & thuần Python thay thế**: `aegisub-cli` chỉ chạy macro Automation (không gọi export filter; xem [aegisub-cli.md](aegisub-cli.md)). Khi headless hoặc thiếu DependencyControl/GUI, gọi trực tiếp thuật toán tương đương trong `scripts/motion_studio.py`: `quad-to-ass3d` ($d=312.5$), `text-to-shape`, `clip-gradient --separate-border-layer` (chi tiết trong [sign-fx-recipes.md](../typeset-motion/sign-fx-recipes.md)). Với tracking từ Blender → AAE, xem [craft-apps-integration.md](../typeset-motion/craft-apps-integration.md) và [typesetting-tracking.md](../typeset-motion/typesetting-tracking.md).
+- **Ranh giới renderer**: `PlayRes` ảnh hưởng vị trí/cỡ; `LayoutRes` ảnh hưởng blur, phối cảnh `\frx`/`\fry` và độ rộng chữ. Đánh giá hiệu năng qua bitmap/cache/lớp thực tế trên `libass` ([render-performance.md](../qc-delivery/render-performance.md)), không suy từ số dòng ASS.
+
+---
+
+## Dịch lời nhạc, khôi phục source & retarget layout
+
+- **Hợp đồng lời nhạc**: Đọc trọn mạch từ ngôn ngữ gốc, giữ hình tượng/chủ thể/phủ định và cấu trúc số lượng event được giao (ví dụ đúng N event gốc khi chỉ thay lời Việt, không tự gộp dòng hay bỏ cụm upper/lower khi chưa yêu cầu).
+- **Khôi phục source & đổi số glyph**: Inventory base/highlight/border/particle/clip theo cue/syllable, giữ master nguyên làm ground truth. Khi đổi lời/font, không map mù theo tỷ lệ index làm rớt dấu/cụm âm tiết; đo advance/kerning trên chuỗi shaped liền có đủ dấu cách thay vì cộng bbox glyph rời.
+- **Tách lỗi spacing và viền**: Ưu tiên 1 chuỗi shaped liên tục nếu chỉ đổi màu theo âm tiết; khi buộc tách char/syllable, tách border/blur xuống lớp dưới để viền char B không đè lên ruột char A; không dùng `\clip` để che sai spacing.
+- **Biến thể căn lề (Layout variants)**: Căn phải/trái không chỉ đổi `Alignment` — phải dịch đồng bộ origin toàn dòng, Event `MarginL/R`, glyph, clips và particle anchors, rồi test trên câu dài/ngắn/dấu Việt trên video thật.
+

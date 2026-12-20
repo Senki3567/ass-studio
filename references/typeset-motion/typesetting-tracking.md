@@ -1,6 +1,6 @@
 # Typeset sign và tracking theo hình thật
 
-Khi agent cần tái dựng phương pháp đo từ đầu hoặc đang lặp sửa số theo cảm giác, đọc [visual-reasoning.md](visual-reasoning.md). Nếu đã có landmark qua frame, [motion-measurement.md](motion-measurement.md) hướng dẫn fit/check transform; [scene-contract.md](../core/scene-contract.md) giữ mapping nguồn để sửa tiếp.
+Khi agent cần tái dựng phương pháp đo từ đầu hoặc đang lặp sửa số theo cảm giác, đọc [visual-reasoning.md](visual-reasoning.md). Khi đã có landmark qua frame, xem mục đo transform (`motion_fit.py`) cuối tài liệu này; [scene-contract.md](../core/scene-contract.md) giữ mapping nguồn để sửa tiếp.
 
 ## Từ footage thành thiết kế
 
@@ -21,7 +21,7 @@ Bắt đầu mô hình đơn giản, nâng độ phức tạp khi residual có c
 
 Chọn landmark ổn định, tránh nét đang mọc, màu đang invert, box đổi dày và vùng occluded. Theo dõi tuyệt đối về frame tham chiếu rõ để tránh tích lũy drift; có thể dùng liên kết frame kề hỗ trợ nhưng ràng lại bằng anchor tuyệt đối. Ghi điểm đo rõ, nội suy, ngoại suy và confidence riêng. Không làm mượt nhịp rung thật chỉ vì muốn curve đẹp; cũng không giữ noise của tracker làm rung phim.
 
-Nếu lấy track từ Blender, đọc [blender-aae-motion.md](blender-aae-motion.md) để kiểm ánh xạ frame 1, Power Pin, đơn vị chuẩn hóa, smoothing và `Trim`/`Relative` khi nhập. Nếu effect có nhiều lớp/mask/fade, xem [sign-fx-recipes.md](sign-fx-recipes.md).
+Nếu lấy track từ Blender, đọc [craft-apps-integration.md](craft-apps-integration.md) (mục Blender → AAE) để kiểm ánh xạ frame 1, Power Pin, đơn vị chuẩn hóa, smoothing và `Trim`/`Relative` khi nhập. Nếu effect có nhiều lớp/mask/fade, xem [sign-fx-recipes.md](sign-fx-recipes.md).
 
 ## Một phép đo có thể tái lập
 
@@ -53,6 +53,19 @@ Mọi thành phần một title dùng chung phase và tracking clock. Khi font �
 
 Bàn giao nguồn, generator/config, tracking measurements và bản ASS target; thông số đo phải gắn đúng video/hash. Một bản tốt nhất ở frame đầu chưa phải sign hoàn tất.
 
-Với chữ phải dựng từ raw hoặc dấu Việt chưa hợp bộ chữ, đọc [font-reconstruction.md](../fonts/font-reconstruction.md). Với split/wipe và chuyển clip thành hình học, đọc [geometry-animation.md](geometry-animation.md). Khi từng frame khớp nhưng phát vẫn lệch, đọc [playback-diagnostics.md](../qc-delivery/playback-diagnostics.md) trước khi đổi tracking theo phỏng đoán.
+Với chữ phải dựng từ raw hoặc dấu Việt chưa hợp bộ chữ, đọc [font-reconstruction.md](../fonts/font-reconstruction.md). Với split/wipe và chuyển clip thành hình học, đọc [geometry-animation.md](geometry-animation.md). Khi từng frame khớp nhưng phát vẫn lệch, đọc [render-performance.md](../qc-delivery/render-performance.md) trước khi đổi tracking theo phỏng đoán.
 
 Với camera đổi góc/scale, nhiều component cùng mặt, hoặc sign vẫn nổi dù tâm đúng, đọc [perspective-motion.md](perspective-motion.md): chọn landmark theo khả năng ràng buộc, chuyển hệ tọa độ chung, tách geometry/appearance và nghiệm thu quỹ đạo.
+
+---
+
+## Đo transform theo frame từ landmark (`scripts/motion_fit.py`)
+
+- **Dữ liệu CSV đầu vào**: Cố định `reference_x/reference_y` trên frame neo trong mỗi segment, đo `x/y` theo **pixel video native** kèm `frame_index_0based` và `pts_ms` thực; đánh dấu điểm bị che bằng `status=occluded` và giữ landmark `role=check` ngoài tập fit để kiểm độc lập.
+- **Fit & đọc kết quả**:
+  ```bash
+  python3 scripts/motion_fit.py work/points.csv --model similarity --threshold-px 1.5 --output work/similarity.json
+  python3 scripts/motion_fit.py work/points.csv --model homography --ransac --seed 7 --threshold-px 2 --output work/projective.json
+  ```
+  Ma trận là **reference → current** (`[x,y,1]`); dịch gốc tọa độ khác `\pos` quanh pivot `C` (`M*C`); `rotation_clockwise_deg_y_down` cần kiểm dấu trước khi gán `\frz`. Exit `0` chỉ là đạt gate số (không thay kiểm chứng hình ảnh), exit `3` báo có frame `needs_review`/`failed`; `unmeasured_frame_intervals` không tự nội suy. Dùng `visual_evidence.py sheet ... --points-csv work/points.csv` để đối chiếu ảnh landmark.
+

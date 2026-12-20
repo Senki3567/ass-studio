@@ -36,7 +36,6 @@ LOCAL_DB_CANDIDATES = tuple(
         Path(__file__).resolve().parent.parent / "data" / "font_intel.sqlite",
         Path.home() / ".local" / "share" / "ass-studio" / "font_intel.sqlite",
         Path(__file__).resolve().parent / "font_intel.sqlite",
-        Path("/media/cuongba956/Download/Fonts DB/font_intel.sqlite"),
     ) if p is not None
 )
 

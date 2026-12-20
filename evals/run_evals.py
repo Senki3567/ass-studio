@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Executable deterministic Golden Eval suite for ASS Studio.
 
-Covers 6 core regression & multi-model reliability contracts:
+Covers 8 core regression & multi-model reliability contracts:
   1. field_edit_effect_only
   2. layoutres_3d_trap
   3. schema_self_heal
   4. tps_cloth_warp_budget
   5. visual_metrics_som
   6. mcp_and_colab_contract
+  7. agent_first_primitives
+  8. multi_surface_agent_loop (flat perspective board, dark curved spline_fbf + all-unique-sheet, passing occluder)
 """
 from __future__ import annotations
 
@@ -337,6 +339,150 @@ def _eval_agent_first_primitives() -> dict[str, Any]:
     }
 
 
+def _eval_multi_surface_agent_loop() -> dict[str, Any]:
+    """Case 8: 3 distinct surface types — flat board, dark curved surface (spline_fbf + all-unique-sheet), and passing occluder."""
+    import motion_studio
+    import object_clip
+    import surface_warp
+    import surface_warp_diagnose
+    import visual_evidence
+    from PIL import Image, ImageDraw
+
+    # Surface 1: Flat perspective board -> quad-to-ass3d
+    quad = [(320.0, 210.0), (620.0, 180.0), (660.0, 310.0), (300.0, 330.0)]
+    q3d = motion_studio.solve_ass_perspective_quad(quad, ref_w=240.0, ref_h=100.0)
+    assert q3d["z_plane_residual"] < 1e-3, q3d
+    assert "\\frx" in q3d["ass_tag_block"] and "\\fry" in q3d["ass_tag_block"]
+
+    # Surface 2: Dark curved/folded surface -> spline_fbf proposal with kink -> gate FAIL -> hand-edit -> PASS + all-unique-sheet
+    kinked_pts = [[100.0, 200.0], [200.0, 195.0], [300.0, 198.0], [320.0, 290.0]]
+    kink_deg = surface_warp._compute_centerline_endpoint_bend_deg(kinked_pts)
+    assert kink_deg > 55.0, f"Expected kink > 55 deg, got {kink_deg}"
+    gate_bad = surface_warp_diagnose.evaluate_surface_quality_gate(
+        {"max_endpoint_bend_deg": kink_deg, "max_center_drift_px": 12.0},
+    )
+    assert gate_bad["status"] == "FAIL", gate_bad
+
+    # Hand-edited smooth 4-point control curve across 3 unique frames
+    smooth_frames = [
+        {"frame_index_0based": 0, "time_ms": 0, "end_ms": 80, "control_points": [[60.0, 100.0], [130.0, 86.0], [200.0, 86.0], [270.0, 102.0]], "height_px": 34.0},
+        {"frame_index_0based": 2, "time_ms": 80, "end_ms": 160, "control_points": [[62.0, 98.0], [132.0, 82.0], [202.0, 84.0], [272.0, 100.0]], "height_px": 34.0},
+        {"frame_index_0based": 4, "time_ms": 160, "end_ms": 240, "control_points": [[64.0, 96.0], [134.0, 80.0], [204.0, 82.0], [274.0, 98.0]], "height_px": 34.0},
+    ]
+    max_fixed_bend = max(surface_warp._compute_centerline_endpoint_bend_deg(f["control_points"]) for f in smooth_frames)
+    gate_ok = surface_warp_diagnose.evaluate_surface_quality_gate(
+        {"max_endpoint_bend_deg": max_fixed_bend, "max_center_drift_px": 4.0},
+    )
+    assert gate_ok["status"] == "PASS", gate_ok
+
+    spline_rep = surface_warp.project_surface_sequence({
+        "surface": "spline_fbf",
+        "render_mode": "vector",
+        "drawing": "m 0 0 l 120 0 120 30 0 30 c",
+        "height_px": 34.0,
+        "lock_shot_height": True,
+        "anchor": "center",
+        "scale_mode": "uniform_height",
+        "spline_basis": "natural_cubic",
+        "frames": smooth_frames,
+    })
+    assert spline_rep["event_count"] == 3 and spline_rep["culled_count"] == 0
+
+    all_unique_sheets_built = 0
+    with tempfile.TemporaryDirectory(prefix="eval_multi_surf_") as td:
+        td_p = Path(td)
+        # Optionally verify all-unique-sheet end-to-end when ffmpeg/ffprobe are present
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            vid = td_p / "dark_curve.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=#1b1d24:s=320x180:d=0.25:r=24", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)],
+                capture_output=True, check=True,
+            )
+            ass_p = td_p / "spline.ass"
+            ass_lines = [
+                "[Script Info]",
+                "ScriptType: v4.00+",
+                "PlayResX: 320",
+                "PlayResY: 180",
+                "LayoutResX: 320",
+                "LayoutResY: 180",
+                "ScaledBorderAndShadow: yes",
+                "",
+                "[V4+ Styles]",
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+                "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,7,0,0,0,1",
+                "",
+                "[Events]",
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+                *[ev["ass_line"] for ev in spline_rep["events"]],
+            ]
+            ass_p.write_text("\n".join(ass_lines) + "\n", encoding="utf-8")
+            sheet_p = td_p / "all_unique.png"
+            pb = visual_evidence.preview_burn(
+                ass_p, vid,
+                all_unique_sheet=sheet_p,
+                frame_range=(0, 4),
+                cadence_thresh=0.0,
+                roi="30,40,260,100",
+                max_panels_per_sheet=6,
+                sheet_cols=2,
+                force=True,
+            )
+            assert len(pb["all_unique_sheets"]) >= 1 and Path(pb["all_unique_sheets"][0]).is_file()
+            all_unique_sheets_built = len(pb["all_unique_sheets"])
+
+        # Surface 3: Sign with passing foreground occluder via unified object_clip.py
+        p_det = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "detect", "--schema", "--compact"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(p_det.stdout)["schema"] == "ass-studio.cli-schema.v1"
+
+        occ_dir = td_p / "occ_frames"
+        occ_dir.mkdir()
+        for idx in range(3):
+            im = Image.new("RGB", (160, 100), (230, 230, 230))
+            dr = ImageDraw.Draw(im)
+            # Red foreground hand passing across the sign
+            x0 = 40 + idx * 15
+            dr.rectangle((x0, 20, x0 + 36, 80), fill=(210, 35, 35))
+            im.save(occ_dir / f"frame_{idx:04d}.png")
+
+        occ_ass = td_p / "sign.ass"
+        occ_ass.write_text(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 160\nPlayResY: 100\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Sign,Arial,20\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:00.13,Sign,SIGN:board,0,0,0,,{\\pos(80,50)}BOARD\n",
+            encoding="utf-8",
+        )
+        masks_p = td_p / "masks.json"
+        clipped_p = td_p / "sign_clipped.ass"
+        subprocess.run([
+            sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "segment",
+            "--frames-dir", str(occ_dir), "--backend", "color",
+            "--target-rgb", "#D22323", "--color-tol", "25",
+            "--ass", str(occ_ass), "--output", str(masks_p), "--compact",
+        ], capture_output=True, text=True, check=True)
+        subprocess.run([
+            sys.executable, str(SCRIPTS_DIR / "object_clip.py"), "apply",
+            "--ass", str(occ_ass), "--masks", str(masks_p),
+            "--mode", "iclip", "--output", str(clipped_p), "--compact",
+        ], capture_output=True, text=True, check=True)
+        clipped_txt = clipped_p.read_text(encoding="utf-8")
+        assert "\\iclip(" in clipped_txt
+        assert not (SCRIPTS_DIR / "occlusion_clip.py").exists()
+
+    return {
+        "surface1_flat_z_residual": round(float(q3d["z_plane_residual"]), 6),
+        "surface2_kink_caught_deg": round(float(kink_deg), 2),
+        "surface2_fixed_bend_deg": round(float(max_fixed_bend), 2),
+        "surface2_spline_events": spline_rep["event_count"],
+        "surface2_all_unique_sheets": all_unique_sheets_built,
+        "surface3_unified_object_clip_iclip": True,
+    }
+
+
 CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("field_edit_effect_only", _eval_field_edit_effect_only),
     ("layoutres_3d_trap", _eval_layoutres_3d_trap),
@@ -345,6 +491,7 @@ CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
     ("visual_metrics_som", _eval_visual_metrics_som),
     ("mcp_and_colab_contract", _eval_mcp_and_colab_contract),
     ("agent_first_primitives", _eval_agent_first_primitives),
+    ("multi_surface_agent_loop", _eval_multi_surface_agent_loop),
 ]
 
 

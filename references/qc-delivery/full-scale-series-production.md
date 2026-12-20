@@ -128,3 +128,18 @@ python3 scripts/ass_tools.py series-audit ep01.ass ep02.ass ep03.ass --strict-st
 1. **Khóa Checksum Baseline**: Mọi chỉnh sửa bắt buộc phải ghi nhận hash của file trước khi sửa (`scripts/ass_tools.py compare`).
 2. **Không Overwrite Mù Quáng**: Mọi macro, generator hoặc script tự động đều phải ghi ra file candidate trước, chạy qua 4 cổng audit và render kiểm chứng rồi mới được thay thế bản master.
 3. **Quản lý Font qua Git LFS**: File font binary (`.ttf`, `.otf`, `.ttc`) phải được quản lý qua Git LFS; không commit file font rỗng hoặc con trỏ pointer bị hỏng vào repository phát hành.
+
+---
+
+## 5. Triển Khai Qua Tập, Bản Render NC, Git/LFS & Bẫy Container
+
+- **Kiểm chính artifact sẽ giao**: Mở lại đúng ZIP/MKV/ASS/video cuối (liệt kê file, giải nén thử, so hash manifest, probe track/language/default flags, kiểm font attachment và xem đầu–giữa–cuối) thay vì chỉ tin exit 0 của lệnh đóng gói.
+- **Triển khai OP/ED/Title qua nhiều tập**: Luôn dùng frozen editable source, xác minh từng tập có cùng cut/FPS/start_time và anchor riêng; thay khối cũ qua selector rõ (style/actor/fold + nội dung), không xóa mù mọi dòng rơi trong khoảng thời gian; cập nhật đồng bộ absolute clock trong config trước khi compile; stage từng tập và kiểm baseline hash trước khi install.
+- **Render NC & Variant**: Probe mở đầu/đuôi NCOP (không giả định bắt đầu tại câu đầu bài hát), xuất standalone synced ASS không burn-in phần ngoài scope; kiểm timebase khi chuyển MKV ↔ MP4; với trần dung lượng luôn encode từ raw nguồn thay vì re-encode bản nén trước.
+- **Git & Git LFS**: Chỉ stage tài sản được giao, không lộ token/credential, dùng `git lfs track --filename` cho tên có ngoặc/khoảng trắng, kiểm pointer và object thực sau khi push.
+- **Bẫy Container, Alpha & BT.1702**:
+  - `-c copy` có thể lùi sớm tới `1 GOP`; kiểm `elst` atom và `start_time` video/audio sau remux, căn ASS theo **đầu clip thực** sau khi probe output.
+  - Xuất overlay giữ kênh alpha dùng `ProRes 4444`, `qtrle`, `PNG` hoặc `VP9` (`libvpx-vp9`), không dùng `H.264`.
+  - **BT.1702**: tránh nháy độ sáng mạnh `> 3 flashes/s` chiếm `> 25%` diện tích màn hình.
+  - **Delivery Manifest**: xác nhận độ dài sub vs video, đủ `.ass` + fonts + MKV + chapters + phiên bản `ffmpeg`/`libass`.
+

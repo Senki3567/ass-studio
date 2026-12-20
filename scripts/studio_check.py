@@ -26,7 +26,6 @@ def _find_onnxruntime(skill_root: Path) -> dict:
     venv_sites = [
         skill_root / '.venv' / 'lib' / py_tag / 'site-packages',
         Path.home() / '.local' / 'share' / 'ass-studio' / '.venv' / 'lib' / py_tag / 'site-packages',
-        Path(f'/media/cuongba956/Download/Fonts DB/.venv/lib/{py_tag}/site-packages'),
     ]
     for sp in venv_sites:
         if (sp / 'onnxruntime').is_dir():
@@ -60,12 +59,44 @@ def _resolve_font_db(skill_root: Path) -> dict:
         str(skill_root / 'data' / 'font_intel.sqlite'),
         str(Path.home() / '.local/share/ass-studio/font_intel.sqlite'),
         str(Path.cwd() / 'font_intel.sqlite'),
-        '/media/cuongba956/Download/Fonts DB/font_intel.sqlite',
     ]
     for c in cands:
         if c and Path(c).expanduser().is_file():
             return {'available': True, 'path': str(Path(c).expanduser().resolve())}
     return {'available': False, 'path': str(Path.home() / '.local/share/ass-studio/font_intel.sqlite')}
+
+
+def _resolve_fontdna_model(skill_root: Path) -> dict:
+    manifest_p = skill_root / 'models' / 'fontdna-v2' / 'manifest.json'
+    env_cache = os.environ.get('ASS_STUDIO_CACHE_DIR', '').strip()
+    if env_cache:
+        cache_dir = Path(env_cache).expanduser()
+    elif os.environ.get('XDG_CACHE_HOME', '').strip():
+        cache_dir = Path(os.environ['XDG_CACHE_HOME'].strip()).expanduser() / 'ass-studio'
+    else:
+        cache_dir = Path.home() / '.cache' / 'ass-studio'
+    cands = []
+    if os.environ.get('ASS_STUDIO_FONTDNA_MODEL', '').strip():
+        cands.append(Path(os.environ['ASS_STUDIO_FONTDNA_MODEL'].strip()).expanduser())
+    cands.extend([
+        skill_root / 'models' / 'fontdna-v2' / 'glyphdna.onnx',
+        cache_dir / 'models' / 'fontdna-v2' / 'glyphdna.onnx',
+        Path.home() / '.local' / 'share' / 'ass-studio' / 'models' / 'fontdna-v2' / 'glyphdna.onnx',
+    ])
+    for c in cands:
+        if c.is_file():
+            return {
+                'available': True,
+                'path': str(c.resolve()),
+                'manifest_available': manifest_p.is_file(),
+                'manifest_path': str(manifest_p),
+            }
+    return {
+        'available': False,
+        'path': str(cache_dir / 'models' / 'fontdna-v2' / 'glyphdna.onnx'),
+        'manifest_available': manifest_p.is_file(),
+        'manifest_path': str(manifest_p),
+    }
 
 
 def inspect_environment(probe=False):
@@ -100,8 +131,8 @@ def inspect_environment(probe=False):
 
     ff_info = _check_fontforge_sys(probe=probe)
     font_db_info = _resolve_font_db(skill_root)
-    onnx_model_p = skill_root / 'models' / 'fontdna-v2' / 'glyphdna.onnx'
-    onnx_model_ok = onnx_model_p.is_file()
+    fontdna_info = _resolve_fontdna_model(skill_root)
+    onnx_model_ok = bool(fontdna_info['available'])
 
     commands = {name: {'path': shutil.which(name)} for name in
                 ['ffmpeg', 'ffprobe', 'blender', 'aegisub-cli', 'alass', 'alass-cli', 'claude', 'opencode', 'agy']}
@@ -140,7 +171,7 @@ def inspect_environment(probe=False):
         'libass_library': libass,
         'font_assets': {
             'font_intel_sqlite': font_db_info,
-            'fontdna_onnx': {'available': onnx_model_ok, 'path': str(onnx_model_p)},
+            'fontdna_onnx': fontdna_info,
         },
         'capabilities': {
             'field_edits': True,

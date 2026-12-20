@@ -2,7 +2,7 @@
 
 Tài liệu tra cứu lệnh tầng 1 (chỉ nạp khi cần gọi script cụ thể). Chạy bằng Python 3 từ thư mục chứa `SKILL.md` (hoặc gọi đường dẫn tuyệt đối tới `scripts/`).
 
-> **Chuẩn giao diện chung trên toàn bộ 29/29 script entry-point (Lớp A/B/C/D):**
+> **Chuẩn giao diện chung trên toàn bộ 28/28 script entry-point (Lớp A/B/C/D):**
 > - `--schema [--compact]`: in JSON Schema (`ass-studio.cli-schema.v1`) + ví dụ tối thiểu rồi thoát `0` (hỗ trợ cả mức gốc `<script>.py --schema --compact` lẫn từng lệnh con `<script>.py <subcmd> --schema --compact`; tự từ chối cờ lạ kèm `--schema`).
 > - `--compact` (hoặc `ASS_STUDIO_COMPACT=1`): xuất JSON 1 dòng rút gọn kèm đường dẫn báo cáo đầy đủ.
 > - `--force`: cho phép ghi đè file output đã tồn tại (không bao giờ ghi đè file input).
@@ -15,9 +15,9 @@ Tài liệu tra cứu lệnh tầng 1 (chỉ nạp khi cần gọi script cụ t
 | Lớp | Vai trò đối với Agent | Script Entry-Point chính |
 |---|---|---|
 | **Lớp D — Orchestrators & Bridges** | Cổng gọi gọn 1-phát (ưu tiên dùng trước) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
-| **Lớp A — Visual & Measurement Primitives** | Giúp Agent *nhìn, đo tọa độ/màu, burn-in soi 2×* nhanh | `video_frames.py`, `visual_evidence.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
+| **Lớp A — Visual & Measurement Primitives** | Giúp Agent *nhìn, đo tọa độ/màu, burn-in soi 2× / all-unique-sheet* nhanh | `video_frames.py`, `visual_evidence.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
 | **Lớp B — ASS & Geometry Core Primitives** | Thao tác cấu trúc `.ass` khóa hash & toán học vector thuần | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py` |
-| **Lớp C — Batch / FBF Automation Engines** | Chỉ gọi cho phần **lặp nhiều frame** hoặc **lặp nhiều glyph** | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `occlusion_clip.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
+| **Lớp C — Batch / FBF Automation Engines** | Chỉ gọi cho phần **lặp nhiều frame** hoặc **lặp nhiều glyph** | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
 
 <details>
 <summary><strong>Module nội bộ (Agent không cần gọi trực tiếp — chạy thẳng sẽ trả JSON `internal_module` trỏ về entry-point)</strong></summary>
@@ -26,7 +26,7 @@ Tài liệu tra cứu lệnh tầng 1 (chỉ nạp khi cần gọi script cụ t
 - **Module con của `surface_warp.py`**: `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
 - **Module con của `object_clip.py`**: `object_clip_perception.py`, `object_clip_temporal.py`.
 - **Module con của `font_vi_patch.py`**: `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
-- **Module con của `alignment/sub_align.py` & kho sub**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `alignment/test_sub_align.py`, `typesetting_subs_mcp.py`.
+- **Module con của `alignment/sub_align.py` & kho sub**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `typesetting_subs_mcp.py`.
 - **Colab GPU workers** (chạy gián tiếp qua `colab_bridge.py`, trừ chế độ offline `external_depth_png`): `colab_workers/*`, `colab_embed_worker.py`, `colab_vector_worker.py`.
 
 </details>
@@ -82,6 +82,11 @@ python3 scripts/visual_evidence.py ruler-crop /path/to/frames/frame_000000.png \
 python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
   --video /path/to/video.mkv --audit-frames 0,24 --roi 1400,60,260,180 --zoom 2 \
   --crop-out /path/to/qa_2x.png --font-dir /path/to/Fonts --matrix auto --tonemap auto --force --compact
+
+# [Soi 100% frame độc nhất FBF] Tự dedup cadence + crop ROI + ghép 1–3 contact sheet [RAW | BURN]
+python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
+  --video /path/to/video.mkv --all-unique-sheet --range 0 48 --roi 120,80,640,320 \
+  --crop-out /path/to/qa_all_unique.png --max-panels-per-sheet 12 --sheet-cols 3 --force --compact
 
 # Xuất video preview MP4 đầy đủ (vẫn hỗ trợ đồng thời --audit-frames/--roi/--zoom/--crop-out)
 python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
@@ -189,31 +194,32 @@ python3 scripts/motion_studio.py align-distribute /path/to/align_spec.json
 
 ```bash
 python3 scripts/surface_warp.py diagnose --frames-dir /path/to/frames --roi 100,80,320,180 --surface-hint auto --compact
+python3 scripts/surface_warp.py spline-fbf /path/to/spline_spec.json --output-ass /path/to/spline.ass --template-ass /path/to/ep.ass --fold-title "Curved Sign" --compact
 python3 scripts/surface_warp.py mesh-track --frames-dir /path/to/frames --roi 100,80,240,120 --grid 6x6 --backend auto --anchor-frame 0 --arap-iters 6 --cadence 2 --range 0 40 --qa-sheet /path/to/mesh_qa.png --output /path/to/mesh_track.json --compact
-python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 39 128 --roi 170,0,1520,1040 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact
+python3 scripts/surface_warp.py auto-ribbon --frames-dir /path/to/frames --frames-json /path/to/frames/frames.json --range 0 48 --roi 120,80,640,320 --mask-mode auto --extract-mode medial --trim-ends 0.06 --bridge-open-px 5 --timing-mode midpoint --cols 24 --control-points 4 --export-spline /path/to/spline_proposal.json --max-height-ratio 1.20 --paint-over --paint-over-ass /path/to/patch.ass --qa-sheet /path/to/qa.png --distortion-heatmap --output /path/to/auto_ribbon.json --compact
 python3 scripts/surface_warp.py project /path/to/project_spec.json --output-ass /path/to/surface.ass --template-ass /path/to/ep.ass --fold-title "Bottle" --compact
 python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /path/to/adhere.ass --template-ass /path/to/ep.ass --actor SURF:cloth.fill --compact
 python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
 ```
 
-### C.3 Object Clip & Che Khuất FBF (`object_clip.py` & `occlusion_clip.py`)
+### C.3 Object Clip & Che Khuất FBF Hợp Nhất (`object_clip.py`)
 
 ```bash
 python3 scripts/object_clip.py discover --frames-dir /path/to/frames --sign-roi 120,100,200,120 --out-dir /path/to/disc_out --compact
 python3 scripts/object_clip.py safe-zones --proposals /path/to/disc_out/proposals.json --check-box 120,100,200,120 --compact
-python3 scripts/object_clip.py probe --ass /path/to/ep.ass --frames-dir /path/to/frames --compact
-python3 scripts/object_clip.py segment --frames-dir /path/to/frames --backend color --points "150,120;180,140" --neg-points "50,50" --include-outline --smooth-contour 1.8 --sign-roi 120,100,200,120 --cadence-dedup --vector-backend bezier --p-scale 4 --ass /path/to/ep.ass --output /path/to/masks.json --compact
+python3 scripts/object_clip.py probe --ass /path/to/ep.ass --frames-dir /path/to/frames --model /path/to/birefnet_toonout.onnx --arch auto --compact
+python3 scripts/object_clip.py detect --image /path/to/frame.png --model /path/to/anime_face.onnx --compact
+python3 scripts/object_clip.py segment --frames-dir /path/to/frames --backend onnx --model /path/to/birefnet_toonout.onnx --points "150,120;180,140" --neg-points "50,50" --include-outline --smooth-contour 1.8 --sign-roi 120,100,200,120 --cadence-dedup --vector-backend bezier --p-scale 4 --ass /path/to/ep.ass --output /path/to/masks.json --compact
 python3 scripts/object_clip.py apply --ass /path/to/ep.ass --masks /path/to/masks.json --output /path/to/ep.clipped.ass --mode iclip --soft-bands 2 --apply-mode auto --on-existing-clip intersect --slug obj --preserve-role --fold --compact
 python3 scripts/object_clip.py qa --masks /path/to/masks.json --out-dir /path/to/clip_qa --compact
-python3 scripts/occlusion_clip.py check --model /path/to/birefnet_toonout.onnx
-python3 scripts/occlusion_clip.py detect --image /path/to/frame.png --model /path/to/anime_face.onnx --compact
 ```
 
 ### C.4 Font Intelligence, Việt Hóa 2 Tầng (M7.1) & Cel-Ink
 
 ```bash
-# Tra cứu DB cục bộ + FontDNA-V2 & catalog fonts.typesetting.cc (tất cả hỗ trợ --schema --compact)
+# Tra cứu DB cục bộ + FontDNA-V2 (manifest lazy-download) & catalog fonts.typesetting.cc (tất cả hỗ trợ --schema --compact)
 python3 scripts/font_db.py inspect /path/to/font_or_family --compact
+python3 scripts/font_db.py embed-dna --vi-only --download-model --compact
 python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --remote --contact-sheet /path/to/compare.png --verify-libass --compact
 python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích" --compact
 python3 scripts/font_db.py match-image /path/to/sign_crop.png --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact

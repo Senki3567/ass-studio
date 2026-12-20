@@ -203,6 +203,50 @@ def evaluate_surface_quality_gate(metrics: dict[str, Any] | None) -> dict[str, A
                 "Try `--mask-mode source-text` for colored/patterned surfaces, or pass Colab SAM2/MatAnyone masks via `--mask-dir`.",
             )
 
+    if "max_endpoint_bend_deg" in m and m["max_endpoint_bend_deg"] is not None:
+        checked.append("max_endpoint_bend_deg")
+        eb = float(m["max_endpoint_bend_deg"])
+        eb_frames = m.get("endpoint_bend_frames") or []
+        f_note = f" at frame(s) {eb_frames[:8]}" if eb_frames else ""
+        if eb > 55.0:
+            _raise(
+                "FAIL",
+                "sharp_endpoint_bend",
+                round(eb, 2),
+                55.0,
+                f"Sharp endpoint hook/bend detected{f_note}: export `--export-spline`, inspect all-unique-sheet, and adjust those frames' 3-5 control_points in `surface_warp.py spline-fbf`.",
+            )
+        elif eb > 35.0:
+            _raise(
+                "WARN",
+                "elevated_endpoint_bend",
+                round(eb, 2),
+                35.0,
+                f"Moderate endpoint bend detected{f_note}: inspect burned frames and smooth control_points via `surface_warp.py spline-fbf`.",
+            )
+
+    if "max_center_drift_px" in m and m["max_center_drift_px"] is not None:
+        checked.append("max_center_drift_px")
+        cd = float(m["max_center_drift_px"])
+        cd_frames = m.get("center_drift_frames") or []
+        f_note = f" at frame(s) {cd_frames[:8]}" if cd_frames else ""
+        if cd > 140.0:
+            _raise(
+                "FAIL",
+                "ribbon_center_drift",
+                round(cd, 2),
+                140.0,
+                f"Abrupt cross-frame center slippage{f_note}: inspect `all-unique-sheet` and recenter control_points in `surface_warp.py spline-fbf`.",
+            )
+        elif cd > 85.0:
+            _raise(
+                "WARN",
+                "moderate_center_drift",
+                round(cd, 2),
+                85.0,
+                f"Notable cross-frame center shift{f_note}: verify anchor stability on burned `all-unique-sheet`.",
+            )
+
     if "occluded_vertex_ratio" in m and m["occluded_vertex_ratio"] is not None:
         checked.append("occluded_vertex_ratio")
         occ = float(m["occluded_vertex_ratio"])

@@ -74,7 +74,7 @@ WORKER_REGISTRY: dict[str, dict[str, Any]] = {
     "roto": {
         "rel_path": "colab_workers/mesh_track_roto_worker.py",
         "default_args": ["--task", "roto"],
-        "sibling_deps": ["occlusion_clip.py", "depctrl_craft.py"],
+        "sibling_deps": ["object_clip_perception.py", "object_clip_temporal.py", "depctrl_craft.py"],
     },
     "depth-surface": {"rel_path": "colab_workers/surface_depth_worker.py", "default_args": [], "sibling_deps": []},
     "ocr-sr": {"rel_path": "colab_workers/ocr_sr_sign_scan_worker.py", "default_args": ["--task", "ocr-sr"], "sibling_deps": []},

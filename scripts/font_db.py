@@ -36,7 +36,6 @@ DEFAULT_DB_CANDIDATES = [
     str(Path(__file__).resolve().parent.parent / "data" / "font_intel.sqlite"),
     str(Path.home() / ".local/share/ass-studio/font_intel.sqlite"),
     str(Path.cwd() / "font_intel.sqlite"),
-    "/media/cuongba956/Download/Fonts DB/font_intel.sqlite",
 ]
 
 # Full 134 Vietnamese precomposed Latin characters with diacritics
@@ -1553,18 +1552,146 @@ def _visual_distance_and_penalty(src: dict[str, Any], r: dict[str, Any]) -> tupl
     return v_dist, pen
 
 
-FONTDNA_MODEL_CANDIDATES = (
-    Path(__file__).resolve().parent.parent / "models" / "fontdna-v2" / "glyphdna.onnx",
-    Path(__file__).resolve().parent / "models" / "fontdna-v2" / "glyphdna.onnx",
-    Path.home() / ".local" / "share" / "ass-studio" / "models" / "fontdna-v2" / "glyphdna.onnx",
-    Path("/media/cuongba956/Download/Fonts DB/models/fontdna-v2/glyphdna.onnx"),
-)
+FONTDNA_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "models" / "fontdna-v2" / "manifest.json"
+
+
+def get_ass_studio_cache_dir() -> Path:
+    """Resolve portable cache directory for lazy-downloaded optional model weights."""
+    env_cache = os.environ.get("ASS_STUDIO_CACHE_DIR", "").strip()
+    if env_cache:
+        return Path(env_cache).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "ass-studio"
+    return Path.home() / ".cache" / "ass-studio"
+
+
+def load_fontdna_manifest(manifest_path: Path | str | None = None) -> dict[str, Any]:
+    """Load FontDNA-V2 download manifest JSON."""
+    mp = Path(manifest_path).expanduser() if manifest_path else FONTDNA_MANIFEST_PATH
+    if not mp.is_file():
+        return {
+            "schema": "ass-studio.model-manifest.v1",
+            "model": "fontdna-v2",
+            "filename": "glyphdna.onnx",
+            "cache_relpath": "models/fontdna-v2/glyphdna.onnx",
+            "env_override": "ASS_STUDIO_FONTDNA_MODEL",
+            "urls": [],
+            "sha256": None,
+            "verify_sha256": True,
+        }
+    return json.loads(mp.read_text(encoding="utf-8"))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _fontdna_candidate_paths(manifest: dict[str, Any] | None = None) -> tuple[Path, ...]:
+    man = manifest or load_fontdna_manifest()
+    rel = str(man.get("cache_relpath") or "models/fontdna-v2/glyphdna.onnx")
+    env_key = str(man.get("env_override") or "ASS_STUDIO_FONTDNA_MODEL")
+    cands: list[Path] = []
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        cands.append(Path(env_val).expanduser())
+    cands.extend([
+        Path(__file__).resolve().parent.parent / rel,
+        Path(__file__).resolve().parent / rel,
+        get_ass_studio_cache_dir() / rel,
+        Path.home() / ".local" / "share" / "ass-studio" / rel,
+    ])
+    return tuple(cands)
+
+
+def resolve_fontdna_model(
+    model_path: Path | str | None = None,
+    *,
+    auto_download: bool = False,
+    allow_network: bool = True,
+    manifest_path: Path | str | None = None,
+    timeout: int = 60,
+) -> Path | None:
+    """Resolve glyphdna.onnx from local/cache paths, or lazy-download via manifest with SHA-256 verification."""
+    man = load_fontdna_manifest(manifest_path)
+    expected_sha = str(man.get("sha256") or "").strip().lower()
+    verify_sha = bool(man.get("verify_sha256", True)) and len(expected_sha) == 64
+
+    if model_path:
+        mp = Path(model_path).expanduser()
+        if not mp.is_file():
+            return None
+        if verify_sha and _sha256_file(mp) != expected_sha:
+            raise ValueError(f"FontDNA model SHA-256 mismatch for {mp}")
+        return mp
+
+    for cand in _fontdna_candidate_paths(man):
+        if cand.is_file():
+            if verify_sha and _sha256_file(cand) != expected_sha:
+                raise ValueError(f"Cached FontDNA model SHA-256 mismatch for {cand}")
+            return cand
+
+    env_auto = os.environ.get("ASS_STUDIO_AUTO_DOWNLOAD_MODELS", "").strip().lower() in ("1", "true", "yes", "on")
+    if not (auto_download or env_auto):
+        return None
+    if not allow_network:
+        raise RuntimeError("FontDNA model not found locally and network download is disabled.")
+
+    urls = [str(u).strip() for u in (man.get("urls") or []) if str(u).strip()]
+    if not urls:
+        raise RuntimeError("FontDNA manifest does not list any download URLs.")
+
+    rel = str(man.get("cache_relpath") or "models/fontdna-v2/glyphdna.onnx")
+    target = get_ass_studio_cache_dir() / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + f".part.{os.getpid()}")
+
+    import urllib.request
+
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            h = hashlib.sha256()
+            req = urllib.request.Request(url, headers={"User-Agent": "ass-studio/fontdna-fetcher"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    out_f.write(chunk)
+            got_sha = h.hexdigest().lower()
+            if verify_sha and got_sha != expected_sha:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise ValueError(
+                    f"Downloaded FontDNA model SHA-256 mismatch: expected {expected_sha}, got {got_sha}"
+                )
+            os.replace(tmp_path, target)
+            return target
+        except ValueError:
+            raise
+        except Exception as exc:
+            last_err = exc
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raise RuntimeError(f"Failed to download FontDNA model from manifest URLs: {last_err}")
+
+
+FONTDNA_MODEL_CANDIDATES = _fontdna_candidate_paths()
 DEFAULT_FONTDNA_MODEL = next((p for p in FONTDNA_MODEL_CANDIDATES if p.is_file()), FONTDNA_MODEL_CANDIDATES[0])
 LOCAL_VENV_SITE_CANDIDATES = (
     Path(__file__).resolve().parent.parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
     Path(__file__).resolve().parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
     Path.home() / ".local" / "share" / "ass-studio" / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
-    Path(f"/media/cuongba956/Download/Fonts DB/.venv/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"),
 )
 DNA_WORDS_MIXED = ("Hamburgefonstiv", "QuayGlyphs", "Handwriting")
 DNA_WORDS_UPPER = ("HAMBURGEFONSTIV", "QUAYGLYPHS")
@@ -1573,13 +1700,16 @@ PHYS_FEATURES = ("width_ratio", "stroke_ratio", "slant_deg", "edge_roughness", "
 _DNA_SESS_CACHE: dict[str, Any] = {}
 
 
-def _get_dna_session(model_path: Path | None = None, threads: int = 2):
-    mp = Path(model_path) if model_path else next((p for p in FONTDNA_MODEL_CANDIDATES if p.is_file()), DEFAULT_FONTDNA_MODEL)
+def _get_dna_session(model_path: Path | None = None, threads: int = 2, *, auto_download: bool = False):
+    try:
+        mp = resolve_fontdna_model(model_path, auto_download=auto_download)
+    except Exception:
+        return None
+    if mp is None or not mp.is_file():
+        return None
     key = f"{mp}:{threads}"
     if key in _DNA_SESS_CACHE:
         return _DNA_SESS_CACHE[key]
-    if not mp.is_file():
-        return None
     try:
         import onnxruntime as ort
     except ImportError:
@@ -1809,9 +1939,23 @@ def cmd_import_embeddings(args: argparse.Namespace) -> int:
 
 def cmd_embed_dna(args: argparse.Namespace) -> int:
     """Incrementally compute FontDNA-V2 embeddings locally on CPU for unembedded faces."""
-    sess = _get_dna_session(Path(args.model) if args.model else None, threads=args.threads)
+    if getattr(args, "download_model", False) and not args.model:
+        try:
+            resolve_fontdna_model(auto_download=True)
+        except Exception as exc:
+            print(f"ERROR: failed to download glyphdna.onnx via manifest: {exc}", file=sys.stderr)
+            return 2
+    sess = _get_dna_session(
+        Path(args.model) if args.model else None,
+        threads=args.threads,
+        auto_download=bool(getattr(args, "download_model", False)),
+    )
     if sess is None:
-        print("ERROR: onnxruntime or glyphdna.onnx not available. Run via .venv/bin/python or use Colab.", file=sys.stderr)
+        print(
+            "ERROR: onnxruntime or glyphdna.onnx not available. "
+            "Pass --download-model (or set ASS_STUDIO_AUTO_DOWNLOAD_MODELS=1) to fetch via models/fontdna-v2/manifest.json.",
+            file=sys.stderr,
+        )
         return 2
     db_path = resolve_db_path(args.db)
     conn = sqlite3.connect(str(db_path))
@@ -3675,6 +3819,7 @@ def main(argv=None) -> int:
 
     p_dna = sub.add_parser("embed-dna", help="Incrementally compute FontDNA-V2 embeddings locally on CPU")
     p_dna.add_argument("--model", help="Path to glyphdna.onnx")
+    p_dna.add_argument("--download-model", action="store_true", help="Lazy-download glyphdna.onnx into local cache via models/fontdna-v2/manifest.json")
     p_dna.add_argument("--threads", type=int, default=2)
     p_dna.add_argument("--vi-only", action="store_true")
     p_dna.add_argument("--db")
@@ -3701,6 +3846,7 @@ def main(argv=None) -> int:
             "match-font": "python3 scripts/font_db.py match-font /path/to/orig.ttf --text 'Đêm Hè' --compact",
             "search": "python3 scripts/font_db.py search --vibe 'playful rounded' --no-allcaps --compact",
             "match-image": "python3 scripts/font_db.py match-image sign_crop.png --text 'Đêm Hè' --compact",
+            "embed-dna": "python3 scripts/font_db.py embed-dna --download-model --compact",
             "stats": "python3 scripts/font_db.py stats --compact",
         },
     )

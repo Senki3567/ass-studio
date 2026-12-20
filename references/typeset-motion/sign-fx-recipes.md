@@ -76,8 +76,20 @@ Các công thức fansub truyền thống (DependencyControl) đã được chu�
 | Vector hóa mask mượt không bậc thang / Boolean giữ cong Bézier | `shape_ops.py mask-to-ass --backend vtracer` / `boolean --backend pathops` | `vtracer` mặc định `hierarchical=cutout` chống double-alpha blur; `skia-pathops` giữ đường `b` |
 | SVG đầy đủ (`<rect>`, `<circle>`, `<g transform>`, `stroke`) | `craft_bridge.py svg-to-ass --parser auto --normalize-svg` | Lazy-import `picosvg` + `svgelements`; hỗ trợ sẵn cung elip `A`/`a` cả ở fallback |
 | Chữ shape tĩnh lặp lại hàng trăm lần (particle/logo/grain) | `ass_tools.py ass2ttf` (`font_pack.py`) | Đóng gói `\p1` thành `.ttf` để ăn glyph bitmap cache `libass` khi vượt ngưỡng ~500 đỉnh/lặp nhiều frame |
-| Tự cắt vật thể che (character occlusion `\iclip`) | `occlusion_clip.py clip --model isnetis.onnx` | ONNX CPU tùy chọn (`SkyTNT/anime-segmentation`); luôn kiểm rìa frame đầu/cuối; quy trình FBF đầy đủ (`probe`/`segment`/`apply`/`qa`) xem [fbf-object-clip.md](fbf-object-clip.md) |
+| Tự cắt vật thể che (character occlusion `\iclip`) | `object_clip.py segment --backend onnx --model isnetis.onnx` | ONNX CPU tùy chọn (`BiRefNet-ToonOut` / `ISNet-IS` tích hợp sẵn trong `object_clip.py`); quy trình FBF đầy đủ (`discover`/`probe`/`detect`/`segment`/`apply`/`qa`) xem [fbf-object-clip.md](fbf-object-clip.md) |
 
 ## Chuyển động và ngân sách render
 
 Native transform giữ số dòng thấp và nguồn gọn khi chuyển động đơn giản; FBF chỉ cho phần thực sự thay shape/occlusion/perspective. Nếu video hoạt họa giữ ảnh hai frame liên tiếp, có thể thử cadence tương ứng nhưng xác nhận từng span; không áp “2s” lên mọi cảnh. Khi chia FBF, dùng PTS thật, `[Start, End)` không hở/đè, chú ý cut và line đang fade. Khi nhiều band/glow/clip, benchmark vùng peak theo bitmap/cache như [render-performance.md](../qc-delivery/render-performance.md), giữ candidate dễ rollback. [Phos: Frame by Frame](https://phoscity.github.io/Phos-Fansubbing-Guide/Typesetting/Frame%20by%20Frame/) cho công cụ FBF; vẫn phải xem footage để quyết định cadence.
+
+---
+
+## Giải phẫu Thuật toán Automation Cộng đồng thuần Python (`motion_studio.py`)
+
+Khi headless hoặc không dùng `aegisub-cli`, `scripts/motion_studio.py` tái hiện chính xác toán học các macro kinh điển trên `libass`:
+
+- **Giải ngược phối cảnh 3D (`quad-to-ass3d` — `arch.Perspective`)**: Tiêu cự chuẩn `libass` $d = 312.5$, thứ tự quay nội bộ $R = R_y(-\text{fry}) \cdot R_x(-\text{frx}) \cdot R_z(-\text{frz})$ sau `\org`, `\fax`, `\fscx/\fscy`; tối ưu hóa phi tuyến khớp 4 góc $[TL, TR, BR, BL]$. Khi $|\text{frx}| > 85^\circ$ hoặc $|\text{fry}| > 85^\circ$, chuyển sang `text-to-shape` + `transform-shape` (chiếu đồng nhất $3\times 3$ giữ nguyên winding contour).
+- **Chuyển văn bản sang Vector (`text-to-shape` — `Yutils`/`Shapery`)**: Trích `glyf`/`CFF` qua `fontTools`, nâng Bézier bậc 2 lên bậc 3 ($C_1 = P_0 + \frac{2}{3}(P_1 - P_0)$, $C_2 = P_2 + \frac{2}{3}(P_1 - P_2)$), lật trục $Y$ và cộng `advanceWidth`.
+- **Cắt dải Gradient chống sọc viền (`clip-gradient`)**: Tách lớp nền `\1a&HFF&` giữ viền/bóng xuống dưới và đặt các dải ruột `\bord0\shad0` kèm `\clip` lên trên.
+- **Ngoại suy quỹ đạo (`extrapolate-track`) & Động cơ biến dạng**: Dùng LOOCV đa thức bậc $1..4$ có Occam's Razor tránh hiện tượng Runge; hỗ trợ thêm `wobble` (`camera_shake`, `inertial_overshoot` $C^1$), `wave` (góc tiếp tuyến), `path-motion` (arc-length) và `envelope-warp` (Bézier bicubic $4\times 4$).
+

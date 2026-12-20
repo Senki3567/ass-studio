@@ -48,7 +48,7 @@ Nguồn Antigravity `0c2667f7-09f9-410c-9cc2-319af79513dc`: user step 284 giao s
 
 Các con số cue, style, font và Comment trong báo cáo cũ là lời báo của agent; lần rà lịch sử không render lại toàn bộ corpus để xác nhận “bảo toàn hoàn hảo”. Tên nhiều vai agent, nhãn forensic hoặc script trả PASS không tự chứng minh đã nghe/đọc đúng nghĩa và giữ hình. Nội suy RGB từng ký tự cũng chỉ là một cơ chế đã dùng, cần đối chiếu gradient nguồn như [color-palette-validation.md](../qc-delivery/color-palette-validation.md).
 
-Nguồn nối tiếp `412ec1a4-86af-41c8-bf7f-8ba0b7eeeb93` cho thấy một thất bại khác: gallery bỏ sót/gộp sign mặc dù dự án có fold; các lần dọn/khôi phục sau đó bị user phản hồi mất chỉnh sửa chưa commit. Câu trả lời cuối của agent báo phục hồi từ các bản còn lại, nhưng không có xác nhận user rằng mọi sửa tay đã trở lại chính xác. Không dùng kết thúc này như bằng chứng quy trình rollback đã đạt. Đọc [delivery-projects.md](../qc-delivery/delivery-projects.md) và [version-sync-organization.md](../qc-delivery/version-sync-organization.md).
+Nguồn nối tiếp `412ec1a4-86af-41c8-bf7f-8ba0b7eeeb93` cho thấy một thất bại khác: gallery bỏ sót/gộp sign mặc dù dự án có fold; các lần dọn/khôi phục sau đó bị user phản hồi mất chỉnh sửa chưa commit. Câu trả lời cuối của agent báo phục hồi từ các bản còn lại, nhưng không có xác nhận user rằng mọi sửa tay đã trở lại chính xác. Không dùng kết thúc này như bằng chứng quy trình rollback đã đạt. Đọc [full-scale-series-production.md](../qc-delivery/full-scale-series-production.md) và [output-organization-folds.md](../qc-delivery/output-organization-folds.md).
 
 ## Cách tái dùng chứng cứ
 

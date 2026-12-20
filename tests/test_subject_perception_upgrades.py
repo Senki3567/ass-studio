@@ -27,7 +27,6 @@ import ass_studio_mcp
 import colab_bridge
 import mesh_track_roto_worker
 import object_clip
-import occlusion_clip
 import shape_ops
 
 HAS_CV2_NP = (
@@ -55,11 +54,11 @@ def _minimal_ass(text: str = "{\\an5\\pos(960,540)}SIGN", start: str = "0:00:00.
 
 class TestOcclusionClipUpgrades(unittest.TestCase):
     def test_detect_model_arch(self) -> None:
-        self.assertEqual(occlusion_clip.detect_model_arch("/models/BiRefNet_ToonOut_fp16.onnx"), "birefnet")
-        self.assertEqual(occlusion_clip.detect_model_arch("/models/birefnet-general.onnx"), "birefnet")
-        self.assertEqual(occlusion_clip.detect_model_arch("/models/isnetis.onnx"), "isnetis")
-        self.assertEqual(occlusion_clip.detect_model_arch("/models/custom.onnx", arch="birefnet"), "birefnet")
-        self.assertEqual(occlusion_clip.detect_model_arch("/models/custom.onnx", arch="isnetis"), "isnetis")
+        self.assertEqual(object_clip.detect_model_arch("/models/BiRefNet_ToonOut_fp16.onnx"), "birefnet")
+        self.assertEqual(object_clip.detect_model_arch("/models/birefnet-general.onnx"), "birefnet")
+        self.assertEqual(object_clip.detect_model_arch("/models/isnetis.onnx"), "isnetis")
+        self.assertEqual(object_clip.detect_model_arch("/models/custom.onnx", arch="birefnet"), "birefnet")
+        self.assertEqual(object_clip.detect_model_arch("/models/custom.onnx", arch="isnetis"), "isnetis")
 
     def test_nms_detections_class_aware(self) -> None:
         dets = [
@@ -68,7 +67,7 @@ class TestOcclusionClipUpgrades(unittest.TestCase):
             {"label": "head", "score": 0.88, "bbox": [100, 100, 82, 82]},  # different class -> keep
             {"label": "face", "score": 0.81, "bbox": [300, 100, 80, 80]},  # far face -> keep
         ]
-        kept = occlusion_clip.nms_detections(dets, iou_thresh=0.45)
+        kept = object_clip.nms_detections(dets, iou_thresh=0.45)
         self.assertEqual(len(kept), 3)
         self.assertEqual(kept[0]["score"], 0.92)
         labels = [d["label"] for d in kept]
@@ -83,7 +82,7 @@ class TestOcclusionClipUpgrades(unittest.TestCase):
             {"frame_index_0based": 1, "pts_ms": round(frame_ms, 3), "drawing": "m 10 10 l 20 10 20 20 10 20"},
             {"frame_index_0based": 2, "pts_ms": round(2 * frame_ms, 3), "drawing": "m 15 10 l 25 10 25 20 15 20"},
         ]
-        lines = occlusion_clip.build_iclip_dialogue_lines(
+        lines = object_clip.build_iclip_dialogue_lines(
             records,
             base_text="{\\pos(100,100)}SIGN",
             fps=fps,
@@ -103,36 +102,36 @@ class TestOcclusionClipUpgrades(unittest.TestCase):
 
     def test_classify_yolo_output_layout(self) -> None:
         # YOLOv8/v11 transposed [4+C, N]
-        self.assertEqual(occlusion_clip._classify_yolo_output_layout((5, 8400)), "yolov8_transposed")
-        self.assertEqual(occlusion_clip._classify_yolo_output_layout((84, 8400)), "yolov8_transposed")
+        self.assertEqual(object_clip._classify_yolo_output_layout((5, 8400)), "yolov8_transposed")
+        self.assertEqual(object_clip._classify_yolo_output_layout((84, 8400)), "yolov8_transposed")
         # Small post-NMS [K, 6] must NEVER be transposed into [6, K]
         self.assertEqual(
-            occlusion_clip._classify_yolo_output_layout((2, 6), col4_max=0.91, col5_is_int=True),
+            object_clip._classify_yolo_output_layout((2, 6), col4_max=0.91, col5_is_int=True),
             "post_nms_xyxy",
         )
         self.assertEqual(
-            occlusion_clip._classify_yolo_output_layout((100, 6), col4_max=0.88, col5_is_int=True),
+            object_clip._classify_yolo_output_layout((100, 6), col4_max=0.88, col5_is_int=True),
             "post_nms_xyxy",
         )
         # 1-class raw YOLOv5 [25200, 6] (e.g. deepghs anime face/head/hand/person) must NOT be misclassified as NMS
         self.assertEqual(
-            occlusion_clip._classify_yolo_output_layout((25200, 6), col4_max=0.95, col5_is_int=False),
+            object_clip._classify_yolo_output_layout((25200, 6), col4_max=0.95, col5_is_int=False),
             "yolov5_raw",
         )
         self.assertEqual(
-            occlusion_clip._classify_yolo_output_layout((25200, 6), col4_max=0.95, col5_is_int=True),
+            object_clip._classify_yolo_output_layout((25200, 6), col4_max=0.95, col5_is_int=True),
             "yolov5_raw",
         )
-        self.assertEqual(occlusion_clip._classify_yolo_output_layout((25200, 85)), "yolov5_raw")
+        self.assertEqual(object_clip._classify_yolo_output_layout((25200, 85)), "yolov5_raw")
 
     def test_schema_cli(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = occlusion_clip.main(["--schema", "--compact"])
+            rc = object_clip.main(["--schema", "--compact"])
         self.assertEqual(rc, 0)
         doc = json.loads(buf.getvalue())
         self.assertIn("detect", doc["subcommands"])
-        self.assertIn("--arch", doc["subcommands"]["clip"]["optional_flags"])
+        self.assertIn("--arch", doc["subcommands"]["segment"]["optional_flags"])
 
 
 class TestShapeOpsBezierAndMarchingSquares(unittest.TestCase):
@@ -504,9 +503,9 @@ class TestColabRotoWorkerPurePython(unittest.TestCase):
                 rep = json.loads(buf.getvalue())
                 self.assertEqual(rep["roto"]["status"], "UNKNOWN")
 
-    def test_colab_bridge_roto_ships_occlusion_clip_deps(self) -> None:
+    def test_colab_bridge_roto_ships_object_clip_perception_deps(self) -> None:
         deps = colab_bridge.WORKER_REGISTRY["roto"]["sibling_deps"]
-        self.assertIn("occlusion_clip.py", deps)
+        self.assertIn("object_clip_perception.py", deps)
         self.assertIn("depctrl_craft.py", deps)
 
 

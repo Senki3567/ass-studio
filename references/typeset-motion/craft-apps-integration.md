@@ -129,3 +129,11 @@ Không đợi encode toàn bộ tập phim mới phát hiện sai. Thực hiện
      Đảm bảo đường cong vector trong ASS trùng khít 100% hình dạng thiết kế ban đầu.
 3. **Hiệu năng Render**:
    * `effectcraft.cli render-frame` đạt tốc độ render GPU ~700 ms cho khung hình $1920 \times 1080$, đủ nhanh để chạy trong vòng lặp reflection lặp đi lặp lại nhiều lần mà không gây nghẽn phiên làm việc của Agent.
+
+---
+
+## 4. Quy trình Blender → AAE → Aegisub-Motion
+
+- **Thu thập track**: Khóa fps/timecodes, native size và ánh xạ frame Blender (bắt đầu **frame 1**) ↔ frame/PTS video (0-based) ↔ ASS Start; với VFR map theo PTS thực. Dùng point track cho translation/similarity, plane/corner track (Power Pin) cho phối cảnh; test thứ tự góc bằng ký hiệu bất đối xứng trước khi áp chữ thật; tắt Auto export nếu không muốn side effect.
+- **Smoothing & nhập vào ASS**: AAE `position` dùng gốc trên-trái chuẩn hóa theo chiều cao (`0..1.778` ở 16:9); `power_pin` tương đối theo position. Kiểm residual và outlier (modified Z-score > 3 chỉ là gợi ý xem frame, không tự xóa); chia section tại cut. Khi nhập Aegisub-Motion, đối chiếu frame range selection, dùng `Relative` tại frame neo đã typeset đúng, chọn đúng kênh (`x/y`, `\org`, scale/rotation, clip, border/shadow/blur) và lưu file `.blend`/AAE gốc thay vì tin `Derive Track`. Luôn render kiểm chứng frame đầu, kế, cuối, hai bên cut và điểm nghi drift với glyph thật.
+

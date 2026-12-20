@@ -1039,6 +1039,295 @@ def _interp_ribbon_frame(kf_a: dict[str, Any], kf_b: dict[str, Any], u: float) -
     return kf_a if u < 0.5 else kf_b
 
 
+def _eval_natural_cubic_spline(pts, n_samples: int = 256):
+    """Evaluate a C2 natural cubic spline (S''=0 at endpoints) with centripetal parameterization."""
+    np = _numpy()
+    p = np.asarray(pts, dtype=float)
+    if p.ndim != 2 or p.shape[1] != 2 or p.shape[0] < 2:
+        raise ValueError(f"control_points must have shape (K>=2, 2); got {p.shape}")
+    k = int(p.shape[0])
+    n = max(2, int(n_samples))
+    if k == 2:
+        ts = np.linspace(0.0, 1.0, n)[:, None]
+        return p[0][None, :] + ts * (p[1] - p[0])[None, :]
+
+    diffs = np.diff(p, axis=0)
+    seg_d = np.linalg.norm(diffs, axis=1)
+    dt = np.maximum(1e-6, np.sqrt(np.maximum(seg_d, 1e-12)))
+    knots = np.concatenate([[0.0], np.cumsum(dt)])
+    knots = knots / max(1e-9, float(knots[-1]))
+    h = np.diff(knots)
+
+    m_int = k - 2
+    A = np.zeros((m_int, m_int), dtype=float)
+    B = np.zeros((m_int, 2), dtype=float)
+    for i in range(m_int):
+        h0 = float(h[i])
+        h1 = float(h[i + 1])
+        A[i, i] = 2.0 * (h0 + h1)
+        if i > 0:
+            A[i, i - 1] = h0
+        if i + 1 < m_int:
+            A[i, i + 1] = h1
+        B[i] = 6.0 * ((p[i + 2] - p[i + 1]) / max(1e-9, h1) - (p[i + 1] - p[i]) / max(1e-9, h0))
+
+    M = np.zeros((k, 2), dtype=float)
+    M[1:-1] = np.linalg.solve(A, B)
+
+    ts = np.linspace(0.0, 1.0, n)
+    out = np.zeros((n, 2), dtype=float)
+    for idx_t, tau in enumerate(ts):
+        if tau <= 0.0:
+            out[idx_t] = p[0]
+            continue
+        if tau >= 1.0:
+            out[idx_t] = p[-1]
+            continue
+        j = int(np.searchsorted(knots, tau, side="right")) - 1
+        j = max(0, min(k - 2, j))
+        hj = max(1e-9, float(h[j]))
+        a = (knots[j + 1] - tau) / hj
+        b = (tau - knots[j]) / hj
+        out[idx_t] = (
+            a * p[j]
+            + b * p[j + 1]
+            + ((a ** 3 - a) * M[j] + (b ** 3 - b) * M[j + 1]) * (hj ** 2) / 6.0
+        )
+    return out
+
+
+def _eval_bernstein_bezier(pts, n_samples: int = 256):
+    """Evaluate a Bernstein Bezier curve of degree K-1 for K>=2 control points."""
+    np = _numpy()
+    p = np.asarray(pts, dtype=float)
+    if p.ndim != 2 or p.shape[1] != 2 or p.shape[0] < 2:
+        raise ValueError(f"control_points must have shape (K>=2, 2); got {p.shape}")
+    k = int(p.shape[0])
+    n = max(2, int(n_samples))
+    ts = np.linspace(0.0, 1.0, n)
+    deg = k - 1
+    out = np.zeros((n, 2), dtype=float)
+    for i in range(k):
+        coeff = float(math.comb(deg, i))
+        basis = coeff * (ts ** i) * ((1.0 - ts) ** (deg - i))
+        out += basis[:, None] * p[i][None, :]
+    return out
+
+
+def _compute_centerline_endpoint_bend_deg(centerline) -> float:
+    """Pure geometric metric: max turning angle (deg) at left/right endpoints.
+
+    Works on both sparse control polygons (3-6 points) and dense centerlines (>= 7 points).
+    """
+    np = _numpy()
+    c = np.asarray(centerline, dtype=float)
+    if c.ndim != 2 or c.shape[1] != 2 or c.shape[0] < 3:
+        return 0.0
+    diffs = np.diff(c, axis=0)
+    seg = np.linalg.norm(diffs, axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    total = float(s[-1])
+    if total < 1e-4:
+        return 0.0
+
+    def _pt_at(frac: float):
+        sf = max(0.0, min(1.0, float(frac))) * total
+        return np.array([
+            float(np.interp(sf, s, c[:, 0])),
+            float(np.interp(sf, s, c[:, 1])),
+        ], dtype=float)
+
+    def _angle_deg(v1, v2) -> float:
+        n1 = float(np.linalg.norm(v1))
+        n2 = float(np.linalg.norm(v2))
+        if n1 < 1e-6 or n2 < 1e-6:
+            return 0.0
+        cos_v = max(-1.0, min(1.0, float(np.dot(v1, v2) / (n1 * n2))))
+        return float(math.degrees(math.acos(cos_v)))
+
+    # For sparse control-point polygons (3-6 points), compare outer segments directly against adjacent interior segments
+    if c.shape[0] <= 6:
+        angles = [_angle_deg(diffs[0], diffs[1]), _angle_deg(diffs[-2], diffs[-1])]
+        return round(max(angles), 2)
+
+    # For dense centerlines, compare outer 12% and outer 20% endpoint chords against adjacent interior chords
+    left_outer_12 = _pt_at(0.12) - _pt_at(0.0)
+    left_inner_12 = _pt_at(0.35) - _pt_at(0.12)
+    right_inner_12 = _pt_at(0.88) - _pt_at(0.65)
+    right_outer_12 = _pt_at(1.0) - _pt_at(0.88)
+    return round(max(
+        _angle_deg(left_outer_12, left_inner_12),
+        _angle_deg(right_inner_12, right_outer_12),
+    ), 2)
+
+
+def _fit_control_points_from_centerline(centerline, n_points: int = 5) -> list[list[float]]:
+    """Extract K (3..9) smooth, low-DOF spline control points from a dense centerline.
+
+    Applies general geometric endpoint-hook damping when outer tips bend sharply (>30 deg)
+    relative to the adjacent interior tangent, so proposed spline points start clean for agent editing.
+    """
+    np = _numpy()
+    c = np.asarray(centerline, dtype=float)
+    if c.ndim != 2 or c.shape[1] != 2 or c.shape[0] < 2:
+        raise ValueError("centerline requires shape (N>=2, 2)")
+    k = max(2, min(9, int(n_points)))
+    if c.shape[0] == 2:
+        ts = np.linspace(0.0, 1.0, k)[:, None]
+        pts = c[0][None, :] + ts * (c[1] - c[0])[None, :]
+        return [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
+
+    # Resample to uniform arc length first
+    diffs = np.diff(c, axis=0)
+    seg = np.linalg.norm(diffs, axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    total = float(s[-1])
+    if total < 1e-4:
+        return [[round(float(c[0, 0]), 2), round(float(c[0, 1]), 2)] for _ in range(k)]
+
+    n_u = max(48, c.shape[0] * 2)
+    su = np.linspace(0.0, total, n_u)
+    cu = np.stack([np.interp(su, s, c[:, 0]), np.interp(su, s, c[:, 1])], axis=1)
+
+    # Gentle geometric smoothing to suppress single-column medial jitter
+    cu_sm = _smooth_1d_gaussian(cu, max(1.0, n_u * 0.03))
+
+    # Dampen sharp endpoint hooks (>30 deg) by blending tip toward interior tangent continuation
+    i_l1 = max(1, int(round(0.12 * (n_u - 1))))
+    i_l2 = max(i_l1 + 1, int(round(0.32 * (n_u - 1))))
+    v_lo = cu_sm[i_l1] - cu_sm[0]
+    v_li = cu_sm[i_l2] - cu_sm[i_l1]
+    n_lo, n_li = float(np.linalg.norm(v_lo)), float(np.linalg.norm(v_li))
+    if n_lo > 1e-5 and n_li > 1e-5:
+        ang_l = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(v_lo, v_li) / (n_lo * n_li))))))
+        if ang_l > 30.0:
+            cu_sm[0] = cu_sm[i_l1] - (v_li / n_li) * n_lo
+
+    i_r1 = min(n_u - 2, int(round(0.88 * (n_u - 1))))
+    i_r2 = min(i_r1 - 1, int(round(0.68 * (n_u - 1))))
+    v_ro = cu_sm[-1] - cu_sm[i_r1]
+    v_ri = cu_sm[i_r1] - cu_sm[i_r2]
+    n_ro, n_ri = float(np.linalg.norm(v_ro)), float(np.linalg.norm(v_ri))
+    if n_ro > 1e-5 and n_ri > 1e-5:
+        ang_r = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(v_ro, v_ri) / (n_ro * n_ri))))))
+        if ang_r > 30.0:
+            cu_sm[-1] = cu_sm[i_r1] + (v_ri / n_ri) * n_ro
+
+    # Sample K evenly spaced control points along smoothed arc length
+    d2 = np.linalg.norm(np.diff(cu_sm, axis=0), axis=1)
+    s2 = np.concatenate([[0.0], np.cumsum(d2)])
+    t2 = float(s2[-1])
+    if t2 < 1e-4:
+        return [[round(float(cu_sm[0, 0]), 2), round(float(cu_sm[0, 1]), 2)] for _ in range(k)]
+    sk = np.linspace(0.0, t2, k)
+    xk = np.interp(sk, s2, cu_sm[:, 0])
+    yk = np.interp(sk, s2, cu_sm[:, 1])
+    return [[round(float(x), 2), round(float(y), 2)] for x, y in zip(xk, yk)]
+
+
+def _build_spline_table(
+    frame_spline: dict[str, Any],
+    *,
+    default_height: float = 80.0,
+    spline_basis: str = "natural_cubic",
+    flip_normal: bool = False,
+    dense_samples: int = 256,
+) -> dict[str, Any]:
+    """Build exact arc-length lookup table from 3..5 (or K>=2) spline control points + uniform/per-point height."""
+    np = _numpy()
+    raw_pts = frame_spline.get("control_points")
+    if raw_pts is None:
+        raw_pts = frame_spline.get("centerline")
+    if raw_pts is None:
+        raise ValueError("spline_fbf frame requires 'control_points' (list of [x, y] pairs, K>=2)")
+    pts = np.asarray(raw_pts, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 2:
+        raise ValueError(f"spline_fbf control_points must have shape (K>=2, 2); got {pts.shape}")
+
+    basis = str(spline_basis or "natural_cubic").lower()
+    n_dense = max(int(dense_samples), int(pts.shape[0]) * 32)
+    if basis == "natural_cubic":
+        c_dense = _eval_natural_cubic_spline(pts, n_samples=n_dense)
+    elif basis == "bezier":
+        c_dense = _eval_bernstein_bezier(pts, n_samples=n_dense)
+    else:
+        raise ValueError(f"Unsupported spline_basis {spline_basis!r} (choose natural_cubic or bezier)")
+
+    h_val = frame_spline.get("height_px", frame_spline.get("height", default_height))
+    if h_val is None:
+        h_val = default_height
+    if np.ndim(h_val) == 0:
+        h_scalar = max(1.0, float(h_val))
+        h_dense = np.full((n_dense,), h_scalar, dtype=float)
+    else:
+        h_arr = np.maximum(1.0, np.asarray(h_val, dtype=float))
+        if h_arr.shape[0] == 1:
+            h_dense = np.full((n_dense,), float(h_arr[0]), dtype=float)
+        else:
+            t_h = np.linspace(0.0, 1.0, h_arr.shape[0])
+            t_d = np.linspace(0.0, 1.0, n_dense)
+            h_dense = np.interp(t_d, t_h, h_arr)
+
+    diffs = np.diff(c_dense, axis=0)
+    seg_lens = np.linalg.norm(diffs, axis=1)
+    s_grid = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_len = float(s_grid[-1])
+    if total_len < 1e-4:
+        raise ValueError("spline_fbf control_points have zero arc length")
+
+    tang = np.zeros_like(c_dense)
+    tang[0] = c_dense[1] - c_dense[0]
+    tang[-1] = c_dense[-1] - c_dense[-2]
+    if n_dense > 2:
+        tang[1:-1] = c_dense[2:] - c_dense[:-2]
+    tang = tang / np.maximum(1e-9, np.linalg.norm(tang, axis=1, keepdims=True))
+
+    normals = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
+    if float(np.median(normals[:, 1])) < 0.0:
+        normals = -normals
+    if flip_normal:
+        normals = -normals
+
+    return {
+        "s_grid": s_grid,
+        "length": total_len,
+        "center": c_dense,
+        "tangent": tang,
+        "normal": normals,
+        "height": h_dense,
+        "height_median": float(np.median(h_dense)),
+        "height_raw_median": float(np.median(h_dense)),
+        "endpoint_bend_deg": _compute_centerline_endpoint_bend_deg(c_dense),
+    }
+
+
+def _interp_spline_frame(kf_a: dict[str, Any], kf_b: dict[str, Any], u: float, *, default_height: float = 80.0, spline_basis: str = "natural_cubic") -> dict[str, Any]:
+    """Interpolate two spline_fbf keyframes (resampling cleanly if control point counts differ)."""
+    np = _numpy()
+    if u <= 0.0:
+        return kf_a
+    if u >= 1.0:
+        return kf_b
+    pa = np.asarray(kf_a.get("control_points", kf_a.get("centerline")), dtype=float)
+    pb = np.asarray(kf_b.get("control_points", kf_b.get("centerline")), dtype=float)
+    if pa.shape != pb.shape:
+        k_tgt = max(int(pa.shape[0]), int(pb.shape[0]))
+        ta = _build_spline_table(kf_a, default_height=default_height, spline_basis=spline_basis, dense_samples=64)
+        tb = _build_spline_table(kf_b, default_height=default_height, spline_basis=spline_basis, dense_samples=64)
+        sa = np.linspace(0.0, ta["length"], k_tgt)
+        sb = np.linspace(0.0, tb["length"], k_tgt)
+        pa = np.stack([np.interp(sa, ta["s_grid"], ta["center"][:, 0]), np.interp(sa, ta["s_grid"], ta["center"][:, 1])], axis=1)
+        pb = np.stack([np.interp(sb, tb["s_grid"], tb["center"][:, 0]), np.interp(sb, tb["s_grid"], tb["center"][:, 1])], axis=1)
+    ha = kf_a.get("height_px", kf_a.get("height", default_height))
+    hb = kf_b.get("height_px", kf_b.get("height", default_height))
+    ha_f = float(np.median(ha)) if np.ndim(ha) > 0 else float(ha if ha is not None else default_height)
+    hb_f = float(np.median(hb)) if np.ndim(hb) > 0 else float(hb if hb is not None else default_height)
+    return {
+        "control_points": (pa + u * (pb - pa)).tolist(),
+        "height_px": ha_f + u * (hb_f - ha_f),
+    }
+
+
 def _point_in_poly_even_odd(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
     inside = False
     n = len(poly)
@@ -1375,16 +1664,16 @@ def _resolve_base_drawing(spec: dict[str, Any], p_scale: int, precision: int) ->
 def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     """Project text or vector drawing onto a curved 3D/non-rigid surface FBF.
 
-    Supported `surface` values: `cylinder`, `sphere`, `bicubic_fbf`, `dense_mesh`, `ribbon_fbf`, `depth_mesh`.
+    Supported `surface` values: `cylinder`, `sphere`, `bicubic_fbf`, `dense_mesh`, `ribbon_fbf`, `spline_fbf`, `depth_mesh`.
     Automatically splits vector drawings exceeding `max_cmds_per_frame` into balanced,
     hole-safe glyph chunks that ALL warp through the exact same unified surface & UV layout.
     """
     np = _numpy()
     ms = _motion_studio()
     surface = str(spec.get("surface", "cylinder")).lower()
-    if surface not in ("cylinder", "sphere", "bicubic_fbf", "dense_mesh", "ribbon_fbf", "depth_mesh"):
+    if surface not in ("cylinder", "sphere", "bicubic_fbf", "dense_mesh", "ribbon_fbf", "spline_fbf", "depth_mesh"):
         raise ValueError(
-            f"Unsupported surface {surface!r} (choose cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, depth_mesh)"
+            f"Unsupported surface {surface!r} (choose cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, spline_fbf, depth_mesh)"
         )
     render_mode = str(spec.get("render_mode", "vector")).lower()
     if render_mode not in ("vector", "per-char"):
@@ -1432,6 +1721,24 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
                 }
                 for rf in loaded_ribbon_doc["frames"]
                 if not rf.get("empty", False)
+            ]
+
+    # Load spline_json directly if provided (ass-studio.spline-fbf.v1 OR ass-studio.auto-ribbon.v1)
+    loaded_spline_doc: dict[str, Any] | None = None
+    if surface == "spline_fbf" and spec.get("spline_json"):
+        sj_path = Path(str(spec["spline_json"])).resolve()
+        loaded_spline_doc = json.loads(sj_path.read_text(encoding="utf-8"))
+        raw_sframes = loaded_spline_doc.get("frames") or loaded_spline_doc.get("spline_keyframes") or []
+        if not spec.get("frames") and raw_sframes:
+            spec = dict(spec)
+            spec["frames"] = [
+                {
+                    "frame_index": int(sf.get("frame_index", i)),
+                    "time_ms": int(sf["time_ms"]),
+                    "end_ms": int(sf.get("end_ms", int(sf["time_ms"]) + 42)),
+                }
+                for i, sf in enumerate(raw_sframes)
+                if not sf.get("empty", False)
             ]
 
     # Load depth_json / depth_frames / depth_png directly if surface == "depth_mesh"
@@ -1722,6 +2029,113 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
             normal_mode=ribbon_normal_mode,
         )
 
+    # Resolve spline_fbf keyframes & controls (low-DOF 3-5 control points + uniform height + anchor)
+    spline_kfs: list[dict[str, Any]] = []
+    spline_basis = str(spec.get("spline_basis", (loaded_spline_doc or {}).get("spline_basis", "natural_cubic"))).lower()
+    spline_scale_mode = str(spec.get("scale_mode", (loaded_spline_doc or {}).get("scale_mode", "uniform_height"))).lower()
+    if spline_scale_mode not in ("uniform_height", "fit_arc"):
+        raise ValueError(f"Unsupported spline_fbf scale_mode {spline_scale_mode!r} (choose uniform_height or fit_arc)")
+    spline_anchor_raw = spec.get("anchor", (loaded_spline_doc or {}).get("anchor", "center"))
+    if isinstance(spline_anchor_raw, (int, float)):
+        spline_anchor_mode = "fraction"
+        spline_anchor_u = max(0.0, min(1.0, float(spline_anchor_raw)))
+    else:
+        spline_anchor_mode = str(spline_anchor_raw or "center").lower()
+        if spline_anchor_mode not in ("center", "left", "right"):
+            raise ValueError(f"Unsupported spline_fbf anchor {spline_anchor_raw!r} (choose center, left, right, or float in [0, 1])")
+        spline_anchor_u = {"left": 0.0, "center": 0.5, "right": 1.0}[spline_anchor_mode]
+    spline_flip_normal = bool(spec.get("flip_normal", (loaded_spline_doc or {}).get("flip_normal", False)))
+    spline_lock_height = bool(spec.get("lock_shot_height", False))
+    spline_default_h = float(
+        spec.get("height_px")
+        if spec.get("height_px") is not None
+        else ((loaded_spline_doc or {}).get("height_px") if (loaded_spline_doc or {}).get("height_px") is not None else spec.get("fontsize", 80.0))
+    )
+    spline_v_scale = float(
+        spec.get("v_scale")
+        if spec.get("v_scale") is not None
+        else (0.78 if (loaded_spline_doc and loaded_spline_doc.get("schema") == "ass-studio.auto-ribbon.v1") else 1.0)
+    )
+    if surface == "spline_fbf":
+        raw_skfs = spec.get("spline_keyframes") or spec.get("keyframes")
+        if not raw_skfs and spec.get("frames") and any(
+            isinstance(f, dict) and (f.get("control_points") is not None or f.get("centerline") is not None)
+            for f in spec["frames"]
+        ):
+            raw_skfs = [f for f in spec["frames"] if not f.get("empty", False)]
+        if not raw_skfs and loaded_spline_doc is not None:
+            src_list = loaded_spline_doc.get("frames") or loaded_spline_doc.get("spline_keyframes") or []
+            raw_skfs = []
+            for rf in src_list:
+                if rf.get("empty", False):
+                    continue
+                entry = dict(rf)
+                if entry.get("control_points") is None and entry.get("centerline") is not None:
+                    entry["control_points"] = _fit_control_points_from_centerline(entry["centerline"], n_points=5)
+                if entry.get("height_px") is None and entry.get("height_median") is not None:
+                    entry["height_px"] = float(entry["height_median"])
+                raw_skfs.append(entry)
+        if not raw_skfs and spec.get("control_points") is not None:
+            raw_skfs = [{
+                "time_ms": frames[0]["time_ms"],
+                "control_points": spec["control_points"],
+                "height_px": spline_default_h,
+            }]
+        if not raw_skfs:
+            raise ValueError("spline_fbf requires 'spline_json', 'spline_keyframes', 'frames' with 'control_points', or top-level 'control_points'")
+        spline_kfs = sorted(raw_skfs, key=lambda k: float(k.get("time_ms", 0)))
+        if spline_lock_height:
+            h_vals = [
+                float(np.median(kf["height_px"])) if np.ndim(kf["height_px"]) > 0 else float(kf["height_px"])
+                for kf in spline_kfs
+                if kf.get("height_px") is not None
+            ]
+            if h_vals:
+                spline_default_h = float(np.median(h_vals))
+
+    def _interp_spline_table(t_ms: float) -> dict[str, Any]:
+        if len(spline_kfs) == 1 or t_ms <= float(spline_kfs[0].get("time_ms", 0)):
+            kf = spline_kfs[0]
+        elif t_ms >= float(spline_kfs[-1].get("time_ms", 0)):
+            kf = spline_kfs[-1]
+        else:
+            kf = spline_kfs[-1]
+            for a, b in zip(spline_kfs[:-1], spline_kfs[1:]):
+                ta, tb = float(a.get("time_ms", 0)), float(b.get("time_ms", 0))
+                if ta <= t_ms <= tb:
+                    u = (t_ms - ta) / max(1e-9, tb - ta)
+                    kf = _interp_spline_frame(a, b, u, default_height=spline_default_h, spline_basis=spline_basis)
+                    break
+        if spline_lock_height or (spec.get("height_px") is not None and kf.get("height_px") is None):
+            kf = dict(kf)
+            kf["height_px"] = spline_default_h
+        return _build_spline_table(
+            kf,
+            default_height=spline_default_h,
+            spline_basis=spline_basis,
+            flip_normal=spline_flip_normal,
+        )
+
+    def _spline_layout(stable: dict[str, Any], obj_w: float, obj_h: float) -> tuple[float, float, float]:
+        total_len = stable["length"]
+        h_med = max(1.0, stable["height_median"])
+        l_use = total_len * (ribbon_u1 - ribbon_u0)
+        h_use = h_med * spline_v_scale
+        if spline_scale_mode == "fit_arc":
+            px_scale = min(l_use / max(1e-6, obj_w), h_use / max(1e-6, obj_h))
+        else:
+            px_scale = h_use / max(1e-6, obj_h)
+        text_arc = obj_w * px_scale
+        if spline_anchor_mode == "left":
+            s_start = ribbon_u0 * total_len
+        elif spline_anchor_mode == "right":
+            s_start = ribbon_u1 * total_len - text_arc
+        else:
+            anchor_s = (ribbon_u0 + spline_anchor_u * (ribbon_u1 - ribbon_u0)) * total_len
+            s_start = anchor_s - 0.5 * text_arc
+        h_scale_eff = (px_scale * obj_h) / h_med
+        return px_scale, s_start, h_scale_eff
+
     events: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     max_cmd_seen = 0
@@ -1730,10 +2144,11 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
     culled_count = 0
     refit_cmd_before = 0
     refit_cmd_after = 0
+    spline_bend_max_seen = 0.0
 
     if render_mode == "per-char":
         if surface in ("bicubic_fbf", "dense_mesh", "ribbon_fbf"):
-            raise ValueError(f"render_mode='per-char' supports 'cylinder', 'sphere', and 'depth_mesh'; use 'vector' for {surface}")
+            raise ValueError(f"render_mode='per-char' supports 'cylinder', 'sphere', 'spline_fbf', and 'depth_mesh'; use 'vector' for {surface}")
         if spec.get("chars"):
             char_items = [{"char": str(c["char"]), "x_center": float(c["x"]), "y_center": float(c.get("y", 0.0))} for c in spec["chars"]]
         elif spec.get("text"):
@@ -1764,12 +2179,25 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
             l_len = float(np.linalg.norm(lvec))
             lvec = lvec / max(1e-9, l_len)
             cur_depth = _interp_depth_frame(t0) if surface == "depth_mesh" else None
+            cur_spline = _interp_spline_table(t0) if surface == "spline_fbf" else None
+            sp_px_scale, sp_s_start, sp_h_scale = (
+                _spline_layout(cur_spline, ref_w, ref_h) if cur_spline is not None else (1.0, 0.0, 1.0)
+            )
+            if cur_spline is not None:
+                spline_bend_max_seen = max(spline_bend_max_seen, float(cur_spline.get("endpoint_bend_deg", 0.0)))
             dm_u_range = spec.get("u_range", [0.05, 0.95]) if surface == "depth_mesh" else [0.0, 1.0]
             dm_v_range = spec.get("v_range", [0.25, 0.75]) if surface == "depth_mesh" else [0.0, 1.0]
             dm_u0, dm_u1 = float(dm_u_range[0]), float(dm_u_range[1])
             dm_v0, dm_v1 = float(dm_v_range[0]), float(dm_v_range[1])
 
             def _map_xy(ux: float, vy: float) -> tuple[float, float, float, float]:
+                if surface == "spline_fbf" and cur_spline is not None:
+                    s_pt = sp_s_start + (float(ux) + 0.5 * ref_w) * sp_px_scale
+                    v_off = float(vy) / max(1e-6, ref_h)
+                    sx, sy = _eval_ribbon_point(cur_spline, s_pt, v_off, h_scale=sp_h_scale)
+                    if cmat is not None:
+                        sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                    return sx, sy, -1.0, 1.0
                 if surface == "depth_mesh" and cur_depth is not None:
                     u01 = dm_u0 + ((ux + 0.5 * ref_w) / max(1e-6, ref_w)) * (dm_u1 - dm_u0)
                     v01 = dm_v0 + ((vy + 0.5 * ref_h) / max(1e-6, ref_h)) * (dm_v1 - dm_v0)
@@ -2043,6 +2471,21 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
 
                 center_nz = -1.0
                 center_lamb = 1.0
+            elif surface == "spline_fbf":
+                stable = _interp_spline_table(t0)
+                spline_bend_max_seen = max(spline_bend_max_seen, float(stable.get("endpoint_bend_deg", 0.0)))
+                px_scale, s_start, h_scale_eff = _spline_layout(stable, ref_w, ref_h)
+
+                def _warp_fn(pt):
+                    s_pt = s_start + (float(pt[0]) + 0.5 * ref_w) * px_scale
+                    v_off = float(pt[1]) / max(1e-6, ref_h)
+                    sx, sy = _eval_ribbon_point(stable, s_pt, v_off, h_scale=h_scale_eff)
+                    if cmat is not None:
+                        sx, sy = _apply_carrier_matrix(cmat, sx, sy)
+                    return [sx, sy]
+
+                center_nz = -1.0
+                center_lamb = 1.0
             else:
                 def _warp_fn(pt):
                     sx, sy, _, _ = _project_curved_point(
@@ -2196,6 +2639,12 @@ def project_surface_sequence(spec: dict[str, Any]) -> dict[str, Any]:
         "events": events,
         "lines": [e["ass_line"] for e in events],
     }
+    if surface == "spline_fbf":
+        proj_gate_metrics["max_endpoint_bend_deg"] = round(spline_bend_max_seen, 2)
+        out_proj["spline_basis"] = spline_basis
+        out_proj["scale_mode"] = spline_scale_mode
+        out_proj["anchor"] = spline_anchor_raw
+        out_proj["max_endpoint_bend_deg"] = round(spline_bend_max_seen, 2)
     if surface == "depth_mesh":
         out_proj["uv_mode"] = eff_dm_uv_mode
         out_proj["depth_jump_thresh"] = depth_jump_thresh
@@ -3357,7 +3806,7 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "output_schema": "ass-studio.auto-ribbon.v1",
         "required_args": ["--frames-dir"],
         "optional_flags": [
-            "--frames-json", "--range", "--roi", "--mask-mode", "--mask-dir", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--diff-thresh",
+            "--frames-json", "--range", "--roi", "--mask-mode", "--mask-dir", "--extract-mode", "--trim-ends", "--bridge-open-px", "--timing-mode", "--cols", "--control-points", "--export-spline", "--diff-thresh",
             "--height-mode", "--height-smooth", "--max-height-ratio", "--spatial-smooth",
             "--temporal-smooth", "--max-temporal-disp", "--cloth-lum-min", "--cloth-sat-max",
             "--ink-lum-max", "--ink-sat-max", "--paint-over", "--paint-over-ass",
@@ -3368,29 +3817,66 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "minimal_example": {
             "frames_dir": "frames/",
             "frames_json": "frames/frames.json",
-            "range": [39, 128],
-            "roi": "220,10,1300,1010",
+            "range": [0, 48],
+            "roi": "120,80,640,320",
             "mask_mode": "auto",
             "extract_mode": "medial",
             "trim_ends": 0.06,
             "timing_mode": "midpoint",
             "cols": 24,
+            "control_points": 5,
+            "export_spline": "spline_proposal.json",
             "height_mode": "regularized",
             "max_height_ratio": 1.2,
-            "paint_over": True,
-            "paint_over_ass": "patch.ass",
             "qa_sheet": "auto_ribbon_qa.png",
             "distortion_heatmap": True,
             "output": "auto_ribbon.json",
         },
         "notes": {
+            "proposal_role": "Treat auto-ribbon as an initial proposal generator: inspect all-unique-sheet / qa-sheet, then edit compact 3-5 control_points in --export-spline and render cleanly via `surface_warp.py spline-fbf`.",
             "mask_mode": "auto | bright-cloth | ink-band | source-text (multi-scale stroke morphology for colored/patterned surfaces) | external (uses --mask-dir from SAM2/MatAnyone).",
             "extract_mode": "Default 'medial' extracts the intrinsic curved skeleton spine (Zhang-Suen + weighted geodesic path + corner-Y pruning + perpendicular ray-cast) for U-shaped/tilted ribbons; 'columns' keeps legacy vertical x-slicing for axis-aligned horizontal banners.",
-            "bridge_open_px": "Default 5 (adaptive for thick ribbons; 0 disables). Applies morphological opening + core-CC retention before skeletonization to sever thin sparkle bridges to bright sky blobs, plus temporal continuity outlier guard.",
+            "bridge_open_px": "Default 5 (adaptive for thick ribbons; 0 disables). Applies morphological opening + core-CC retention before skeletonization to sever thin bridges, plus temporal continuity outlier guard.",
             "timing_mode": "Default 'midpoint' snaps interior frame transitions to round(0.5*(prev_pts+cur_pts)/10)*10 ms so 23.976fps transitions never land 10ms late on libass (pass 'raw' for exact integer PTS).",
             "cadence": "Deduplicates static anime holds inside ROI via mean abs pixel diff >= --diff-thresh; preserves exact hold durations start_ms..end_ms.",
             "height_regularization": "Guarantees max(h)/min(h) <= --max-height-ratio per frame so sleeves/hands/folds never balloon letters.",
             "temporal_smooth": "Default 1 (off) for snappy 3s anime jumps; when >1, motion-adaptive blending only merges frames shifting <= --max-temporal-disp px.",
+        },
+    },
+    "spline-fbf": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "surface_warp.py spline-fbf",
+        "output_schema": "ass-studio.surface-project.v1",
+        "required_args": ["spec_json"],
+        "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
+        "spec_fields": {
+            "spline_json": "Path to editable ass-studio.spline-fbf.v1 proposal (or ass-studio.auto-ribbon.v1 JSON)",
+            "spline_keyframes": "List of {frame_index?, time_ms, end_ms?, control_points: [[x,y],...], height_px?}",
+            "control_points": "3-5 (or K>=2) [x, y] centerline points for single-frame or static curve",
+            "height_px": "Normalized ribbon/text band height in px (scalar locks uniform height; eliminates pumping)",
+            "anchor": "center (default) | left | right | float in [0, 1] along u_range",
+            "scale_mode": "uniform_height (default, zero size pumping) | fit_arc",
+            "lock_shot_height": "Boolean (default false); locks all frames to shot median height_px",
+            "spline_basis": "natural_cubic (default, C2 zero-curvature endpoints) | bezier",
+            "render_mode": "vector (default) | per-char",
+            "u_range": "[u_min, u_max] arc-length fraction (default [0, 1])",
+            "v_scale": "Vertical height fraction around centerline (default 1.0)",
+            "drawing": "ASS drawing string (alternative to text+font)",
+            "text": "UTF-8 sign text (used with font)",
+            "font": "Path to .ttf/.otf/.ttc font",
+            "fontsize": "Font size in px (default 64.0)",
+        },
+        "minimal_example": {
+            "render_mode": "vector",
+            "drawing": "m 0 0 l 240 0 240 48 0 48 c",
+            "height_px": 72.0,
+            "anchor": "center",
+            "scale_mode": "uniform_height",
+            "spline_basis": "natural_cubic",
+            "frames": [
+                {"frame_index": 0, "time_ms": 0, "end_ms": 83, "control_points": [[200, 300], [360, 275], [520, 290], [680, 320]]},
+                {"frame_index": 2, "time_ms": 83, "end_ms": 167, "control_points": [[200, 305], [360, 290], [520, 305], [680, 315]]},
+            ],
         },
     },
     "project": {
@@ -3400,8 +3886,8 @@ COMMAND_SCHEMAS: dict[str, dict[str, Any]] = {
         "required_args": ["spec_json"],
         "optional_flags": ["--output-ass", "--output", "--template-ass", "--actor", "--fold-title", "--expanded", "--force", "--compact"],
         "spec_fields": {
-            "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf | depth_mesh",
-            "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector; depth_mesh supports both)",
+            "surface": "cylinder | sphere | bicubic_fbf | dense_mesh | ribbon_fbf | spline_fbf | depth_mesh",
+            "render_mode": "vector | per-char (bicubic_fbf/dense_mesh/ribbon_fbf require vector; spline_fbf/depth_mesh support both)",
             "depth_json": "depth_mesh: path to ass-studio.surface-depth.v1 JSON (normal_convention: toward_camera_pos_z)",
             "depth_frames": "depth_mesh: inline list of {frame_index, time_ms, end_ms, pts_2d, normals, pts_3d?, visibility?}",
             "depth_png": "depth_mesh: local CPU mode — path (or list) to 8/16-bit depth PNG (+ roi, fx, fy, depth_scale, invert_depth)",
@@ -3589,6 +4075,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--bridge-open-px", type=int, default=5, help="Morphological opening px before skeletonization to sever sparkle bridges (default: 5; 0 disables)")
     p_ar.add_argument("--timing-mode", choices=("midpoint", "raw"), default="midpoint", help="Snap interior transitions to centisecond midpoints (default: midpoint, fixes 23.976fps late switch)")
     p_ar.add_argument("--cols", type=int, default=24, help="Number of ribbon sample columns (default: 24)")
+    p_ar.add_argument("--control-points", type=int, default=5, help="Compact editable spline control points per frame (3..9, default: 5)")
+    p_ar.add_argument("--export-spline", default=None, help="Optional output path for editable ass-studio.spline-fbf.v1 proposal JSON")
     p_ar.add_argument("--diff-thresh", type=float, default=2.5, help="Mean abs pixel diff threshold for unique cadence frames (default: 2.5)")
     p_ar.add_argument("--height-mode", choices=("regularized", "constant", "raw"), default="regularized")
     p_ar.add_argument("--height-smooth", type=float, default=0.22, help="Normalized Gaussian sigma for height regularization")
@@ -3617,7 +4105,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ar.add_argument("--force", action="store_true")
 
     for cname, chelp in (
-        ("project", "Project text/vector onto FBF surface (cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, depth_mesh)"),
+        ("spline-fbf", "Agent-First low-DOF 3-5 control-point spline FBF projection (uniform height, smooth endpoints)"),
+        ("project", "Project text/vector onto FBF surface (cylinder, sphere, bicubic_fbf, dense_mesh, ribbon_fbf, spline_fbf, depth_mesh)"),
         ("adhere", "End-to-end non-rigid mesh adhesion with ROI/UV glyph alignment"),
         ("shade-fbf", "Generate multi-frame FBF OKLab fold luminance strips, shadow-layer, or anime cel-shadow"),
     ):
@@ -3726,6 +4215,8 @@ def main(argv: list[str] | None = None) -> int:
                 bridge_open_px=args.bridge_open_px,
                 timing_mode=args.timing_mode,
                 cols=args.cols,
+                control_points_count=args.control_points,
+                export_spline_json=args.export_spline,
                 diff_thresh=args.diff_thresh,
                 height_mode=args.height_mode,
                 height_smooth=args.height_smooth,
@@ -3770,6 +4261,8 @@ def main(argv: list[str] | None = None) -> int:
                     "outlier_fallback_frames": res["outlier_fallback_frames"],
                     "output": res.get("output"),
                 }
+                if "spline_proposal" in res:
+                    summary["spline_proposal"] = res["spline_proposal"]
                 if "paint_over" in res:
                     summary["paint_over"] = res["paint_over"]
                 if "qa_sheet" in res:
@@ -3791,7 +4284,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.actor:
             spec["actor"] = args.actor
 
-        if cmd == "project":
+        if cmd == "spline-fbf":
+            spec = dict(spec)
+            spec["surface"] = "spline_fbf"
+            res = project_surface_sequence(spec)
+        elif cmd == "project":
             res = project_surface_sequence(spec)
         elif cmd == "adhere":
             res = adhere_surface_sequence(spec)

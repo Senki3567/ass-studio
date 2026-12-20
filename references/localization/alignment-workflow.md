@@ -14,10 +14,7 @@ Skill này chỉ tạo **bản Việt chuẩn hóa theo EN** từ phụ đề Vi
 
 ## Công cụ và tham chiếu
 
-Dùng scripts/alignment/sub_align.py để kiểm tra cặp nguồn, đồng bộ, tạo lô đối chiếu, biên dịch quyết định và xuất theo EN. Đọc:
-- [alignment_rubric.md](alignment/alignment_rubric.md) khi ghép khác cue, gặp nguồn thiếu hoặc cần rà phong cách.
-- [map_schema.md](alignment/map_schema.md) khi ghi map hoặc xử lý lỗi xuất.
-- [vietnamese_grammar_rules.md](alignment/vietnamese_grammar_rules.md) khi biên tập câu Việt/ngắt dòng.
+Dùng `scripts/alignment/sub_align.py` để kiểm tra cặp nguồn, đồng bộ, tạo lô đối chiếu, biên dịch quyết định và xuất theo EN. Đọc thêm [map_schema.md](alignment/map_schema.md) khi ghi map hoặc xử lý lỗi xuất. Quy tắc đối chiếu ngữ nghĩa theo từng cue EN và quy chuẩn câu chữ/ngắt dòng tiếng Việt nằm ở hai mục cuối của tài liệu này.
 
 Giữ các lô nhỏ đủ ngữ cảnh hội thoại. Không nạp nguyên nhiều tập tham chiếu; tạo bảng giọng/thuật ngữ/lời lặp ngắn và chỉ mở rộng vùng khó. Rà đủ mọi cue thoại dù đã có vẻ khớp. Bảo toàn timing, thứ tự, style, actor và tag chức năng theo EN master.
 
@@ -38,3 +35,23 @@ python3 scripts/alignment/sub_align.py export --en-file /path/en.ass --in-data /
 `--offset none` trong ví dụ không thay khảo sát lệch giờ; chọn auto/giây đã kiểm chứng nếu cần. Cluster/review chỉ giúp tìm ứng viên, không tự xác nhận match. Agent điền quyết định từng cue với source_parts và reviewed sau khi đọc nghĩa. Script compile/export xác nhận schema/source identity/coverage và giữ structural fields của EN; các cờ true không là phép tự nghiệm thu ngôn ngữ.
 
 Bản tích hợp giữ nguyên code căn hiện có. Trước export, kiểm tra format hỗ trợ bằng parser ở input thật và so structural fields sau export; không dùng nó thay helper field-edit để chỉnh tùy ý một ASS typeset phức tạp. Khi gặp custom Format hoặc inline tag có chức năng chưa bảo toàn, giữ nguồn và xử lý theo ass-model/field-edits-qc thay vì ép parser cho qua. Source VI có thể ASS/SRT; nguồn SRT không làm output mất khung ASS master.
+
+---
+
+## Cách đối chiếu theo từng cue EN (Alignment Rubric)
+
+Đơn vị cần giải quyết luôn là cue EN; VI là nơi tìm bằng chứng dịch tương ứng.
+
+1. **Vòng quyết định cho một cue EN**: Đọc EN hiện tại và ngữ cảnh EN liền kề/đồng thời (ý chính, người nói, lượt thoại mới hay tiếp nối; không lấy độ dài/style làm đại diện nội dung). Xem các VI gần thời gian kể cả trước/sau và mở rộng nếu cần (`cluster` không bao trùm mọi khả năng). Đối chiếu ý và chức năng lời thoại thay vì số từ; chọn nguồn nguyên cue, một đoạn hoặc nhiều đoạn. Cue VI chưa dùng không phải lý do để gán cho EN đang xét. Sau khi duyệt mọi EN, đọc lại mạch thoại để phát hiện ý mất, lặp hoặc đặt sai chỗ.
+2. **Khi ranh giới hai bản khác nhau**: Tách theo phần nghĩa thực sự có trong nguồn VI, không tách bằng số ký tự hoặc vì số cue hai bên khác nhau. Không tự tạo câu VI mới chỉ để mỗi EN có một dòng chữ. Tham chiếu cả cue chỉ cần `vi_id`; một phần cue ghi `[start,end)` theo `source_text` đúng thứ tự nguồn và không cấp trùng ký tự VI cho hai EN.
+3. **Cue chồng thời gian và người nói**: Khi nhiều EN dùng chung vùng VI, đọc thành nhóm để phân biệt người nói rồi trả kết quả về từng EN ID. Giữ dấu `-` khi cue EN tương ứng có nhiều người nói, bỏ khi EN hiện tại chỉ có một người.
+4. **Chưa tìm thấy lời VI (`missing`)**: Chỉ dùng `missing` sau khi đã tìm rộng quanh thời gian dự kiến, xét độ lệch timing và đối chiếu EN kề/đồng thời. `Effect` (`split`/`merge`/`missing`) do script tính từ tham chiếu nguồn thực tế; cờ `missing_review` / `semantic_review` không phải bằng chứng tự tạo.
+5. **Rà phong cách và xác minh bằng JP**: Rút ghi chú gọn theo nhân vật/quan hệ từ tập Việt đã duyệt (xưng hô, thuật ngữ, khẩu ngữ, nhịp). JP dùng xác nhận nghĩa và giải quyết chỗ EN lệch, không thay VI nguồn. Giữ EN ẩn và nhãn ghép/tách trong bản Full auditable; chỉ dọn provenance khi người dùng yêu cầu riêng bản biên tập cuối.
+
+---
+
+## Quy chuẩn câu chữ & ngắt dòng tiếng Việt (Wording & Line Breaks)
+
+- **Bảo toàn bản dịch nguồn**: Giữ đúng nghĩa, mức lịch sự và xưng hô đã xác lập; không viết lại bản Việt chỉ để giống cấu trúc câu EN. Sửa lỗi chính tả/dấu câu rõ ràng, bỏ khoảng trắng thừa nhưng giữ nguyên ASS tags và nội dung có chủ đích. Không thêm nội dung không có trong nguồn VI.
+- **Chọn điểm ngắt dòng (`\N`) dễ đọc**: Ưu tiên ranh giới cụm/mệnh đề tự nhiên; tránh tách đôi từ, tên riêng, số kèm đơn vị hoặc cụm từ gắn liền. Cân bằng độ rộng dòng, tốc độ đọc và nhịp hình thay vì ép một ngưỡng ký tự cứng. Chỉ giữ gạch đầu dòng phân vai `-` khi một cue đích thật sự chứa hai người nói. Khi không cần sửa chữ/reflow, giữ nguyên văn phần nguồn đã chọn.
+

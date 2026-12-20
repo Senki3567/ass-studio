@@ -1170,7 +1170,7 @@ def run_mesh_track_roto(
             else:
                 import cv2  # type: ignore
                 import onnxruntime as ort  # type: ignore
-                import occlusion_clip
+                import object_clip_perception
                 from PIL import Image
 
                 ref_img_path = str(records[ref_frame]["file"])
@@ -1184,7 +1184,7 @@ def run_mesh_track_roto(
                     else ["CPUExecutionProvider"]
                 )
                 sess = ort.InferenceSession(str(mpath), providers=providers)
-                seed_m = occlusion_clip.segment_frame_onnx(
+                seed_m = object_clip_perception.segment_frame_onnx(
                     ref_bgr,
                     sess,
                     arch="birefnet",
