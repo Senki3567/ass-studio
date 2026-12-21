@@ -40,6 +40,19 @@ ffmpeg -i input.mp4 \
 
 Kiểm chứng gamma số bằng **test-patch 50% grey (`RGB 128`)** (nhảy lên `150+` chứng tỏ lệch gamma Rec.709 `2.4` vs sRGB `2.2` vs QuickTime `~1.96`; không duyệt màu trên QuickTime). Nếu đường dẫn chứa `[brackets]` hoặc dấu cách, tạo symlink tạm trong thư mục sạch (hoặc dùng `scripts/visual_evidence.py preview-burn`).
 
+### Cân màu mask & nghiệm thu `YCbCr Matrix`: bắt buộc đo bằng `mpv` thật (cấm dùng `ffmpeg -vf ass`)
+
+- **Tách bạch hai mục đích:** chuỗi FFmpeg ở trên (kể cả `visual_evidence.py preview-burn`) chỉ dùng để **preview bố cục, tracking, cadence và encode hardsub** — **cấm dùng `ffmpeg -vf ass` làm thước đo cân màu mask** hoặc nghiệm thu `YCbCr Matrix`.
+- **Bẫy lệch ma trận 601→709 của FFmpeg:** `ffmpeg -vf ass` (nhất là chạy trực tiếp) thường chuyển màu ASS theo BT.601 rồi ép lên khung BT.709, làm màu nóng/bão hòa (như cam) bị đẩy sáng giả khoảng `+9..10 R, +9 G` chỉ riêng trong FFmpeg. Ngay cả khi bọc qua `format=rgb24`, `vf_subtitles` vẫn bỏ qua header `YCbCr Matrix` trong file ASS và chịu thêm sai số nén `yuv420p`/H.264. Nếu kéo tối màu mask xuống để đạt `Δ=0` trong FFmpeg, khi mở bằng `mpv` hoặc Aegisub thật (đọc đúng `YCbCr Matrix: TV.709`) vùng mask sẽ tụt ngược `-9..10 RGB` thành mảng tối/đỏ sậm.
+- **Chuẩn đo & cân màu mask:** luôn render khung PNG trực tiếp bằng `mpv` sạch (tắt config/shader cá nhân để tránh lệch color-management) tại đúng timestamp cần đo, rồi so màu mask với vùng nền liền kề ngay trên ảnh đó:
+
+```bash
+mpv --no-config --vo=image --vo-image-format=png --vo-image-outdir=work/mpv_qc \
+  --sub-file=candidate.ass --start=00:01:23.450 --frames=1 raw.mkv
+```
+
+Nếu máy không có `mpv`, lấy ảnh xuất trực tiếp từ Aegisub hoặc player đích và ghi rõ renderer đã dùng trong báo cáo QC.
+
 ## Tìm nguyên nhân sai màu, alpha và softness
 
 Giữ cùng frame, renderer, font và background, rồi thử từng thành phần. Màu composite có thể đổi do foreground, alpha, border/glow hoặc video pipeline. Mô hình blend đơn giản `C = alpha*F + (1-alpha)*B` giúp nhận ra rằng một pixel C không xác định duy nhất cả F và alpha; color management/gamma/host còn có thể làm phép so phức tạp hơn. Lấy vùng opaque để đo màu fill, mép/halo để xét blur và nhiều nền tương ứng để xét alpha nếu có dữ liệu. Đừng đổi palette cả bài để chữa một mask bán trong chỉ sai trên một nền.

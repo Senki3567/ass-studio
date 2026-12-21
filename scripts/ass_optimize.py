@@ -368,8 +368,10 @@ def parse_dialogue_event(ev, styles, keep_actor_re, keep_layers):
                     val = float(tm.group(1))
                 except ValueError:
                     continue
-                if key in ('an', 'p'):
-                    setattr(pe, key, int(val))
+                if key == 'p':
+                    pe.p_scale = int(val)
+                elif key == 'an':
+                    pe.an = int(val)
                 else:
                     setattr(pe, key, val)
                 if key in ('frz', 'frx', 'fry', 'fscx', 'fscy', 'fax', 'fay'):
@@ -1100,6 +1102,663 @@ def coalesce_gradient_lines(doc, tol=1e-3):
     }
 
 
+_KARAOKE_TAG_RE = re.compile(r'\\(?:k[fo]?|K|kt)\s*-?\d')
+_HEX_ZERO_PREFIX_RE = re.compile(r'(\\[1-4]?c&H)00([0-9A-Fa-f]{6}&)')
+_BE_TAG_RE = re.compile(r'\\be(?![a-zA-Z])\s*(\d+(?:\.\d+)?)')
+_FRAC_SHAD_RE = re.compile(r'\\[xy]?shad\s*([-+]?\d*\.\d*[1-9]\d*)')
+_ALPHA3_FF_RE = re.compile(r'\\3a&HFF&', re.IGNORECASE)
+_BORD_ZERO_RE = re.compile(r'\\(?:[xy]?bord)\s*0(?:\.0+)?(?![0-9.])')
+_RESET_TAG_RE = re.compile(r'\\r(?![a-zA-Z])')
+_PBO_NONZERO_RE = re.compile(r'\\pbo\s*[-+]?(?:0*\.0*[1-9]|[1-9])')
+
+
+def _try_rect_from_vector_clip(cinfo, tol=1e-4):
+    r"""Convert an axis-aligned 4-vertex vector \clip/\iclip into rectangular \clip(x1,y1,x2,y2)."""
+    if not cinfo or cinfo.get('mode') != 'vec':
+        return None
+    cmds = cinfo['cmds']
+    if any(c not in ('m', 'l', 'P') for c in cmds):
+        return None
+    coords = list(cinfo['coords'])
+    if len(coords) >= 5 and math.hypot(coords[0][0] - coords[-1][0], coords[0][1] - coords[-1][1]) <= tol:
+        coords = coords[:-1]
+    if len(coords) != 4:
+        return None
+    # Every edge must be horizontal or vertical.
+    for idx in range(4):
+        x0, y0 = coords[idx]
+        x1, y1 = coords[(idx + 1) % 4]
+        if abs(x1 - x0) > tol and abs(y1 - y0) > tol:
+            return None
+    xs = [p[0] for p in coords]
+    ys = [p[1] for p in coords]
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    if x_max - x_min <= tol or y_max - y_min <= tol:
+        return None
+    # All 4 distinct rectangle corners must be present.
+    corners = {(x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max)}
+    matched = set()
+    for px, py in coords:
+        for cx, cy in corners:
+            if abs(px - cx) <= tol and abs(py - cy) <= tol:
+                matched.add((cx, cy))
+    if len(matched) != 4:
+        return None
+    s_factor = float(2 ** (cinfo['scale'] - 1))
+    return (
+        f"\\{cinfo['kind']}("
+        f"{_fmt_num(x_min / s_factor)},{_fmt_num(y_min / s_factor)},"
+        f"{_fmt_num(x_max / s_factor)},{_fmt_num(y_max / s_factor)})"
+    )
+
+
+def _merge_adjacent_blocks(text):
+    """Merge adjacent {...}{...} override blocks unless either contains karaoke tags."""
+    out = []
+    i = 0
+    n = len(text)
+    merges = 0
+    while i < n:
+        if text[i] == '{':
+            end = text.find('}', i + 1)
+            if end == -1:
+                out.append(text[i:])
+                break
+            body = text[i + 1:end]
+            j = end + 1
+            while j < n and text[j] == '{':
+                end2 = text.find('}', j + 1)
+                if end2 == -1:
+                    break
+                body2 = text[j + 1:end2]
+                if _KARAOKE_TAG_RE.search(body) or _KARAOKE_TAG_RE.search(body2):
+                    break
+                body += body2
+                j = end2 + 1
+                merges += 1
+            if body:
+                out.append('{' + body + '}')
+            i = j
+        else:
+            nxt = text.find('{', i)
+            if nxt == -1:
+                out.append(text[i:])
+                break
+            out.append(text[i:nxt])
+            i = nxt
+    return ''.join(out), merges
+
+
+def _strip_style_default_tags(block_body, style_def):
+    """Remove single-occurrence static override tags identical to the event's Style defaults."""
+    if not style_def or FORBIDDEN_TAG_RE.search(block_body) or _RESET_TAG_RE.search(block_body):
+        return block_body, 0
+    checks = [
+        ('bord', 'Outline', re.compile(rf'\\bord({_NUM})(?![0-9.])')),
+        ('shad', 'Shadow', re.compile(rf'\\shad({_NUM})(?![0-9.])')),
+        ('fscx', 'ScaleX', re.compile(rf'\\fscx({_NUM})(?![0-9.])')),
+        ('fscy', 'ScaleY', re.compile(rf'\\fscy({_NUM})(?![0-9.])')),
+        ('frz', 'Angle', re.compile(rf'\\frz?({_NUM})(?![0-9.])')),
+        ('fsp', 'Spacing', re.compile(rf'\\fsp({_NUM})(?![0-9.])')),
+    ]
+    removed = 0
+    cur = block_body
+    for _, field_name, pat in checks:
+        raw_def = style_def.get(field_name)
+        if raw_def is None:
+            continue
+        try:
+            def_val = float(str(raw_def).strip())
+        except ValueError:
+            continue
+        matches = list(pat.finditer(cur))
+        if len(matches) != 1:
+            continue
+        try:
+            tag_val = float(matches[0].group(1))
+        except ValueError:
+            continue
+        # Strict exact equality only — NEVER use epsilon tolerance around 0!
+        # ASS has discontinuous zero-branches (e.g. fansub shadow trick \ko0\shad0.0001
+        # or \shad1e-7, tiny \bord0.0001 switching blur target); rounding/stripping tiny
+        # nonzero values to 0 breaks rendered output completely.
+        if tag_val == def_val:
+            cur = cur[:matches[0].start()] + cur[matches[0].end():]
+            removed += 1
+    return cur, removed
+
+
+def minify_document(doc):
+    """100% lossless ASS syntax minification, vector-rect clip downgrade, and libass advisories."""
+    out_lines = list(doc.lines)
+    blocks_merged = 0
+    hex_shortened = 0
+    style_tags_stripped = 0
+    rect_clips_downgraded = 0
+    drawings_cleaned = 0
+    be_lines = []
+    hidden_outline_lines = []
+    frac_shad_lines = []
+    drawing_counts = Counter()
+
+    for line_no in sorted(doc.events):
+        ev = doc.events[line_no]
+        if ev.kind != 'Dialogue':
+            continue
+        row = ev.data()
+        orig_text = row['Text']
+        style_def = doc.styles.get(row.get('Style', '').strip(), {})
+
+        text, m_cnt = _merge_adjacent_blocks(orig_text)
+        blocks_merged += m_cnt
+
+        # Process override blocks.
+        parts = []
+        last_end = 0
+        block_idx = 0
+        is_drawing = False
+        for m in BLOCK_RE.finditer(text):
+            parts.append(text[last_end:m.start()])
+            body = m.group(1)
+            if _BE_TAG_RE.search(body):
+                be_lines.append(line_no)
+            if _FRAC_SHAD_RE.search(body):
+                frac_shad_lines.append(line_no)
+            try:
+                st_out = float(str(style_def.get('Outline', '0')).strip())
+            except ValueError:
+                st_out = 0.0
+            if st_out > 0 and _ALPHA3_FF_RE.search(body) and not _BORD_ZERO_RE.search(body):
+                hidden_outline_lines.append(line_no)
+
+            # Shorten &H00BBGGRR& color tags.
+            body, h_cnt = _HEX_ZERO_PREFIX_RE.subn(r'\1\2', body)
+            hex_shortened += h_cnt
+
+            # Downgrade axis-aligned 4-vertex vector \clip/\iclip to rect \clip/\iclip.
+            def _clip_repl(cm):
+                nonlocal rect_clips_downgraded
+                cinfo = _parse_clip(cm.group(1), cm.group(2))
+                rect_str = _try_rect_from_vector_clip(cinfo)
+                if rect_str is not None:
+                    rect_clips_downgraded += 1
+                    return rect_str
+                return cm.group(0)
+
+            if not FORBIDDEN_TAG_RE.search(body):
+                body = CLIP_RE.sub(_clip_repl, body)
+
+            if block_idx == 0:
+                body, s_cnt = _strip_style_default_tags(body, style_def)
+                style_tags_stripped += s_cnt
+
+            if any(int(v) >= 1 for v in TAG_NUM_PATTERNS['p'].findall(body)):
+                is_drawing = True
+            if body:
+                parts.append('{' + body + '}')
+            last_end = m.end()
+            block_idx += 1
+        tail = text[last_end:]
+        if is_drawing:
+            cleaned_tail = ' '.join(tail.split())
+            if cleaned_tail != tail:
+                drawings_cleaned += 1
+                tail = cleaned_tail
+            if len(tail) >= 40:
+                drawing_counts[tail] += 1
+        parts.append(tail)
+        new_text = ''.join(parts)
+        if new_text != orig_text:
+            fidx = {name: k for k, name in enumerate(ev.fields)}
+            vals = list(ev.values)
+            vals[fidx['Text']] = new_text
+            out_lines[line_no - 1] = ev.render(vals)
+
+    new_bytes = doc.serialize(out_lines)
+    new_doc = Document(new_bytes, encoding=doc.encoding)
+    ass2ttf_cands = [
+        {'drawing_len': len(d), 'occurrences': cnt, 'approx_bytes': len(d) * cnt}
+        for d, cnt in drawing_counts.most_common(10) if cnt >= 5
+    ]
+    return new_doc, {
+        'enabled': True,
+        'mode': 'lossless',
+        'bytes_before': len(doc.raw),
+        'bytes_after': len(new_bytes),
+        'bytes_saved': len(doc.raw) - len(new_bytes),
+        'blocks_merged': blocks_merged,
+        'hex_shortened': hex_shortened,
+        'style_tags_stripped': style_tags_stripped,
+        'rect_clips_downgraded': rect_clips_downgraded,
+        'drawings_cleaned': drawings_cleaned,
+        'advisories': {
+            'be_tag_lines': sorted(set(be_lines))[:20],
+            'hidden_outline_lines': sorted(set(hidden_outline_lines))[:20],
+            'fractional_shadow_lines': sorted(set(frac_shad_lines))[:20],
+            'ass2ttf_candidates': ass2ttf_cands,
+        },
+    }
+
+
+_FACTOR_TAG_SPECS = [
+    ('fn', 'Fontname', re.compile(r'\\fn([^\\}]+)')),
+    ('fs', 'Fontsize', re.compile(rf'\\fs(?![cp])({_NUM})(?![0-9.])')),
+    ('bord', 'Outline', re.compile(rf'\\bord({_NUM})(?![0-9.])')),
+    ('shad', 'Shadow', re.compile(rf'\\shad({_NUM})(?![0-9.])')),
+    ('an', 'Alignment', re.compile(r'\\an([1-9])(?![0-9])')),
+    ('fscx', 'ScaleX', re.compile(rf'\\fscx({_NUM})(?![0-9.])')),
+    ('fscy', 'ScaleY', re.compile(rf'\\fscy({_NUM})(?![0-9.])')),
+    ('fsp', 'Spacing', re.compile(rf'\\fsp({_NUM})(?![0-9.])')),
+    ('frz', 'Angle', re.compile(rf'\\frz?({_NUM})(?![0-9.])')),
+]
+
+
+def factor_styles(doc, min_group_size=10, min_bytes_saved=128):
+    """100% lossless Style factoring: hoist repeated static FBF override tags into [V4+ Styles]."""
+    style_format = None
+    last_style_idx = None
+    existing_styles = set(doc.styles.keys())
+    in_styles = False
+    for idx, raw_ln in enumerate(doc.lines):
+        s = raw_ln.strip()
+        if s.startswith('[') and s.endswith(']'):
+            in_styles = s.lower() in ('[v4+ styles]', '[v4 styles]')
+            continue
+        if in_styles:
+            if s.lower().startswith('format:'):
+                style_format = [c.strip() for c in s.split(':', 1)[1].split(',')]
+            elif s.lower().startswith('style:'):
+                last_style_idx = idx
+    if not style_format or last_style_idx is None:
+        return doc, {'enabled': True, 'mode': 'lossless', 'styles_created': 0, 'events_updated': 0, 'bytes_saved': 0}
+
+    groups = defaultdict(list)
+    for line_no in sorted(doc.events):
+        ev = doc.events[line_no]
+        if ev.kind != 'Dialogue':
+            continue
+        row = ev.data()
+        base_style = row.get('Style', '').strip()
+        if base_style not in doc.styles:
+            continue
+        text = row['Text']
+        if not text.startswith('{'):
+            continue
+        end_b = text.find('}')
+        if end_b == -1:
+            continue
+        body = text[1:end_b]
+        if FORBIDDEN_TAG_RE.search(body) or _RESET_TAG_RE.search(text):
+            continue
+        # Extract static style-representable tags appearing once in the first override block.
+        found = {}
+        spans = []
+        for tag_key, style_col, pat in _FACTOR_TAG_SPECS:
+            if style_col not in style_format:
+                continue
+            ms = list(pat.finditer(body))
+            if len(ms) == 1:
+                val = ms[0].group(1).strip()
+                if val:
+                    found[style_col] = val
+                    spans.append((ms[0].start(), ms[0].end()))
+        if len(found) < 2:
+            continue
+        key = (base_style, tuple(sorted(found.items())))
+        groups[key].append((line_no, ev, end_b, spans))
+
+    out_lines = list(doc.lines)
+    new_style_lines = []
+    styles_created = 0
+    events_updated = 0
+    nl = '\r\n' if '\r\n' in ''.join(doc.lines[:10]) else '\n'
+
+    for (base_style, tag_items), members in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        if len(members) < min_group_size:
+            continue
+        saved_per_ev = sum(e - s for s, e in members[0][3])
+        if saved_per_ev * len(members) < min_bytes_saved:
+            continue
+        idx_n = 1
+        new_name = f'{base_style}_opt{idx_n}'
+        while new_name in existing_styles:
+            idx_n += 1
+            new_name = f'{base_style}_opt{idx_n}'
+        existing_styles.add(new_name)
+        base_def = dict(doc.styles[base_style])
+        base_def['Name'] = new_name
+        for col, val in tag_items:
+            base_def[col] = val
+        style_row = 'Style: ' + ','.join(str(base_def.get(col, '')) for col in style_format) + nl
+        new_style_lines.append(style_row)
+        styles_created += 1
+        for line_no, ev, end_b, spans in members:
+            fidx = {name: k for k, name in enumerate(ev.fields)}
+            vals = list(ev.values)
+            vals[fidx['Style']] = new_name
+            text = vals[fidx['Text']]
+            body = text[1:end_b]
+            for s0, s1 in sorted(spans, reverse=True):
+                body = body[:s0] + body[s1:]
+            rest = text[end_b + 1:]
+            vals[fidx['Text']] = (('{' + body + '}') if body else '') + rest
+            out_lines[line_no - 1] = ev.render(vals)
+            events_updated += 1
+
+    if not new_style_lines:
+        return doc, {'enabled': True, 'mode': 'lossless', 'styles_created': 0, 'events_updated': 0, 'bytes_saved': 0}
+
+    out_lines[last_style_idx + 1:last_style_idx + 1] = new_style_lines
+    new_bytes = doc.serialize(out_lines)
+    new_doc = Document(new_bytes, encoding=doc.encoding)
+    return new_doc, {
+        'enabled': True,
+        'mode': 'lossless',
+        'styles_created': styles_created,
+        'events_updated': events_updated,
+        'bytes_before': len(doc.raw),
+        'bytes_after': len(new_bytes),
+        'bytes_saved': len(doc.raw) - len(new_bytes),
+    }
+
+
+def _split_drawing_subpaths(drawing_str):
+    r"""Split an ASS \p drawing string into individual 'm ...' subpath strings with bboxes."""
+    tokens = DRAW_TOK_RE.findall(drawing_str)
+    if not tokens:
+        return []
+    subpaths = []
+    cur = []
+    for tok in tokens:
+        if tok == 'm' and cur:
+            subpaths.append(cur)
+            cur = ['m']
+        else:
+            cur.append(tok)
+    if cur:
+        subpaths.append(cur)
+    out = []
+    for sp in subpaths:
+        if sp[0] != 'm':
+            return []
+        nums = [float(t) for t in sp if t not in 'mnlbspc']
+        if len(nums) < 4 or len(nums) % 2 != 0:
+            return []
+        xs, ys = nums[0::2], nums[1::2]
+        out.append({'text': ' '.join(sp), 'bbox': (min(xs), min(ys), max(xs), max(ys))})
+    return out
+
+
+def split_drawing_islands(doc, sparsity_thresh=0.35, min_bbox_area=40000):
+    r"""100% lossless render speedup: split disjoint sparse \p1 islands to defeat 'Bitmaps are Rectangles'."""
+    out_lines = []
+    events_split = 0
+    islands_created = 0
+    area_before = 0.0
+    area_after = 0.0
+    event_by_line = {ln: ev for ln, ev in doc.events.items() if ev.kind == 'Dialogue'}
+
+    for line_no, raw_ln in enumerate(doc.lines, 1):
+        ev = event_by_line.get(line_no)
+        if ev is None:
+            out_lines.append(raw_ln)
+            continue
+        pe = parse_dialogue_event(ev, doc.styles, None, set())
+        if (pe.p_scale < 1 or pe.an != 7 or pe.has_transform
+                or abs(pe.fscx - 100.0) > 1e-6 or abs(pe.fscy - 100.0) > 1e-6
+                or FORBIDDEN_TAG_RE.search(pe.text) or _PBO_NONZERO_RE.search(pe.text)):
+            out_lines.append(raw_ln)
+            continue
+        # Only split single-block leading override + drawing body.
+        m_first = BLOCK_RE.match(pe.text)
+        if not m_first or BLOCK_RE.search(pe.text, m_first.end()):
+            out_lines.append(raw_ln)
+            continue
+        prefix_block = pe.text[:m_first.end()]
+        drawing_body = pe.text[m_first.end():].strip()
+        subpaths = _split_drawing_subpaths(drawing_body)
+        if len(subpaths) < 2:
+            out_lines.append(raw_ln)
+            continue
+
+        s_factor = float(2 ** (pe.p_scale - 1))
+        style_def = doc.styles.get(pe.style.strip(), {})
+        try:
+            bord = float(str(style_def.get('Outline', '0')).strip())
+        except ValueError:
+            bord = 0.0
+        bm = re.findall(rf'\\bord({_NUM})', prefix_block)
+        if bm:
+            bord = float(bm[-1])
+        pad = (4.0 * max(0.0, pe.blur) + max(0.0, bord) + 2.0) * s_factor
+
+        # Union-find connected components on pad-expanded bboxes so holes & blur tails never split.
+        n_sp = len(subpaths)
+        parent = list(range(n_sp))
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for i in range(n_sp):
+            ax0, ay0, ax1, ay1 = subpaths[i]['bbox']
+            for j in range(i + 1, n_sp):
+                bx0, by0, bx1, by1 = subpaths[j]['bbox']
+                if not (ax1 + pad < bx0 - pad or bx1 + pad < ax0 - pad or ay1 + pad < by0 - pad or by1 + pad < ay0 - pad):
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+
+        comp_map = defaultdict(list)
+        for i in range(n_sp):
+            comp_map[_find(i)].append(subpaths[i])
+        if len(comp_map) < 2:
+            out_lines.append(raw_ln)
+            continue
+
+        island_areas = []
+        ux0 = min(sp['bbox'][0] for sp in subpaths)
+        uy0 = min(sp['bbox'][1] for sp in subpaths)
+        ux1 = max(sp['bbox'][2] for sp in subpaths)
+        uy1 = max(sp['bbox'][3] for sp in subpaths)
+        union_area_px = ((ux1 - ux0) / s_factor) * ((uy1 - uy0) / s_factor)
+        island_strings = []
+        for comp in comp_map.values():
+            ix0 = min(sp['bbox'][0] for sp in comp)
+            iy0 = min(sp['bbox'][1] for sp in comp)
+            ix1 = max(sp['bbox'][2] for sp in comp)
+            iy1 = max(sp['bbox'][3] for sp in comp)
+            island_areas.append(((ix1 - ix0) / s_factor) * ((iy1 - iy0) / s_factor))
+            island_strings.append(' '.join(sp['text'] for sp in comp))
+        sum_area_px = sum(island_areas)
+        sparsity = (sum_area_px / union_area_px) if union_area_px > 0 else 1.0
+        if sparsity >= sparsity_thresh or (pe.blur <= 0.0 and union_area_px < min_bbox_area):
+            out_lines.append(raw_ln)
+            continue
+
+        fidx = {name: k for k, name in enumerate(ev.fields)}
+        for istr in island_strings:
+            vals = list(ev.values)
+            vals[fidx['Text']] = prefix_block + istr
+            out_lines.append(ev.render(vals))
+        events_split += 1
+        islands_created += len(island_strings)
+        area_before += union_area_px
+        area_after += sum_area_px
+
+    if events_split == 0:
+        return doc, {'enabled': True, 'mode': 'lossless', 'events_split': 0, 'islands_created': 0, 'bbox_area_reduction_pct': 0.0}
+    new_bytes = doc.serialize(out_lines)
+    new_doc = Document(new_bytes, encoding=doc.encoding)
+    red_pct = round(100.0 * (area_before - area_after) / area_before, 2) if area_before > 0 else 0.0
+    return new_doc, {
+        'enabled': True,
+        'mode': 'lossless',
+        'events_split': events_split,
+        'islands_created': islands_created,
+        'bbox_area_before_px': round(area_before, 1),
+        'bbox_area_after_px': round(area_after, 1),
+        'bbox_area_reduction_pct': red_pct,
+    }
+
+
+def _rdp_indices(pts, max_err):
+    """Ramer-Douglas-Peucker in (t_ms, x, y) returning kept endpoint indices."""
+    if len(pts) <= 2:
+        return [0, len(pts) - 1] if len(pts) == 2 else [0]
+    t0, x0, y0 = pts[0]
+    t1, x1, y1 = pts[-1]
+    dt = float(t1 - t0)
+    worst_idx = -1
+    worst_err = -1.0
+    for i in range(1, len(pts) - 1):
+        ti, xi, yi = pts[i]
+        frac = (ti - t0) / dt if dt > 0 else 0.0
+        ex = x0 + (x1 - x0) * frac
+        ey = y0 + (y1 - y0) * frac
+        err = math.hypot(xi - ex, yi - ey)
+        if err > worst_err:
+            worst_err = err
+            worst_idx = i
+    if worst_err > max_err and worst_idx > 0:
+        left = _rdp_indices(pts[:worst_idx + 1], max_err)
+        right = _rdp_indices(pts[worst_idx:], max_err)
+        return left[:-1] + [worst_idx + r for r in right]
+    return [0, len(pts) - 1]
+
+
+def fit_move_trajectories(doc, max_px_err=0.15, max_gap_ms=0, keep_fbf_actor=None, keep_fbf_layer=None):
+    r"""Near-lossless RDP piecewise \move compression for contiguous translational FBF spans."""
+    keep_actor_re = re.compile(keep_fbf_actor) if keep_fbf_actor else None
+    keep_layers = set(int(x) for x in (keep_fbf_layer or []))
+    parsed = []
+    for ln in sorted(doc.events):
+        ev = doc.events[ln]
+        if ev.kind == 'Dialogue':
+            parsed.append(parse_dialogue_event(ev, doc.styles, keep_actor_re, keep_layers))
+
+    # Index same-layer lines for blending-order guard (l0.ASSWipe v0.3.2 lesson).
+    layer_lines = defaultdict(list)
+    for pe in parsed:
+        layer_lines[pe.layer].append((pe.line, pe.start_ms, pe.end_ms))
+
+    buckets = defaultdict(list)
+    for pe in parsed:
+        if not pe.eligible or not pe.has_pos or pe.has_clip or pe.org is not None:
+            continue
+        if pe.end_ms <= pe.start_ms:
+            continue
+        buckets[pe.sig_key].append(pe)
+
+    out_lines = list(doc.lines)
+    segments_created = 0
+    lines_removed = 0
+    modified_samples = []
+    max_fit_err = 0.0
+
+    for items in buckets.values():
+        items.sort(key=lambda e: (e.start_ms, e.end_ms, e.line))
+        # Partition into contiguous runs with blending-order safety.
+        runs = []
+        cur_run = []
+        for pe in items:
+            if not cur_run:
+                cur_run = [pe]
+                continue
+            prev = cur_run[-1]
+            gap = pe.start_ms - prev.end_ms
+            # Check no intervening event on same layer overlaps this pair's time window.
+            blocked = False
+            if gap < 0 or gap > max_gap_ms:
+                blocked = True
+            else:
+                lo_ln, hi_ln = min(prev.line, pe.line), max(prev.line, pe.line)
+                win_s, win_e = prev.start_ms, pe.end_ms
+                for o_ln, o_s, o_e in layer_lines[pe.layer]:
+                    if lo_ln < o_ln < hi_ln and o_s < win_e and o_e > win_s:
+                        blocked = True
+                        break
+            if blocked:
+                runs.append(cur_run)
+                cur_run = [pe]
+            else:
+                cur_run.append(pe)
+        if cur_run:
+            runs.append(cur_run)
+
+        for run in runs:
+            if len(run) < 3:
+                continue
+            pts = [((e.start_ms + e.end_ms) * 0.5, e.pos[0], e.pos[1]) for e in run]
+            kn = _rdp_indices(pts, max_px_err)
+            # Convert RDP knot intervals into non-overlapping segments covering every frame exactly once.
+            seg_ranges = []
+            start_idx = 0
+            for k_pos in range(1, len(kn)):
+                end_idx = kn[k_pos]
+                # If not the last knot, end this segment at end_idx - 1 unless length < 3.
+                seg_end = end_idx if k_pos == len(kn) - 1 else end_idx - 1
+                if seg_end >= start_idx:
+                    seg_ranges.append((start_idx, seg_end))
+                    start_idx = seg_end + 1
+            if start_idx < len(run):
+                seg_ranges.append((start_idx, len(run) - 1))
+
+            for s_i, e_i in seg_ranges:
+                seg = run[s_i:e_i + 1]
+                if len(seg) < 3:
+                    continue
+                first, last = seg[0], seg[-1]
+                t1 = int(round((first.start_ms + first.end_ms) * 0.5)) - first.start_ms
+                t2 = int(round((last.start_ms + last.end_ms) * 0.5)) - first.start_ms
+                x0, y0 = first.pos
+                x1, y1 = last.pos
+                # Verify max error on this exact segment.
+                dt = float(t2 - t1)
+                seg_worst = 0.0
+                for mem in seg:
+                    tm = (mem.start_ms + mem.end_ms) * 0.5 - first.start_ms
+                    frac = max(0.0, min(1.0, (tm - t1) / dt)) if dt > 0 else 0.0
+                    err = math.hypot(mem.pos[0] - (x0 + (x1 - x0) * frac), mem.pos[1] - (y0 + (y1 - y0) * frac))
+                    if err > seg_worst:
+                        seg_worst = err
+                if seg_worst > max_px_err + 1e-6:
+                    continue
+                max_fit_err = max(max_fit_err, seg_worst)
+                move_tag = f'\\move({_fmt_num(x0)},{_fmt_num(y0)},{_fmt_num(x1)},{_fmt_num(y1)},{t1},{t2})'
+                ev = first.ev
+                fidx = {name: k for k, name in enumerate(ev.fields)}
+                vals = list(ev.values)
+                vals[fidx['Start']] = first.start_str
+                vals[fidx['End']] = last.end_str
+                ps0, ps1 = first.pos_span
+                vals[fidx['Text']] = first.text[:ps0] + move_tag + first.text[ps1:]
+                out_lines[first.line - 1] = ev.render(vals)
+                for drop in seg[1:]:
+                    out_lines[drop.line - 1] = None
+                    lines_removed += 1
+                    modified_samples.append((seg_worst, (drop.start_ms + drop.end_ms) // 2))
+                segments_created += 1
+
+    if segments_created == 0:
+        return doc, {'enabled': True, 'mode': 'near-lossless', 'segments_created': 0, 'lines_removed': 0, 'max_fit_err_px': 0.0}, []
+    final_lines = [ln for ln in out_lines if ln is not None]
+    new_bytes = doc.serialize(final_lines)
+    new_doc = Document(new_bytes, encoding=doc.encoding)
+    return new_doc, {
+        'enabled': True,
+        'mode': 'near-lossless',
+        'max_px_err': float(max_px_err),
+        'segments_created': segments_created,
+        'lines_removed': lines_removed,
+        'max_fit_err_px': round(max_fit_err, 6),
+        'bytes_before': len(doc.raw),
+        'bytes_after': len(new_bytes),
+        'bytes_saved': len(doc.raw) - len(new_bytes),
+    }, modified_samples
+
+
 def _select_sample_times(parsed_events, modified_samples, count):
     times = []
     seen = set()
@@ -1281,16 +1940,21 @@ def main(argv=None):
         'optional_flags': [
             '--max-px-err', '--keep-fbf-actor', '--keep-fbf-layer', '--max-gap-ms',
             '--verify-rgba', '--ref-res', '--max-mae', '--font-dir', '--verify-samples',
-            '--prune-invisible', '--prune-mode', '--coalesce-gradients', '--report',
-            '--only-suspects', '--max-items', '--force', '--compact', '--schema',
+            '--prune-invisible', '--prune-mode', '--coalesce-gradients',
+            '--minify', '--factor-styles', '--split-islands', '--fit-move',
+            '--report', '--only-suspects', '--max-items', '--force', '--compact', '--schema',
         ],
-        'minimal_example': 'python3 scripts/ass_optimize.py --input ep_fbf.ass --output ep_opt.ass --verify-rgba --force --compact',
+        'minimal_example': 'python3 scripts/ass_optimize.py --input ep_fbf.ass --output ep_opt.ass --minify --factor-styles --split-islands --verify-rgba --force --compact',
     }
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
         return agent_io.emit_schema(_schema_doc, compact=('--compact' in raw_argv))
 
     parser.add_argument('--coalesce-gradients', action='store_true', help='Merge adjacent identical-color rectangular \\clip gradient strips')
+    parser.add_argument('--minify', action='store_true', help='Lossless ASS syntax cleanup, Style-default strip, rect-clip downgrade & libass advisories')
+    parser.add_argument('--factor-styles', action='store_true', help='Lossless Style factoring: hoist repeated static FBF override tags to [V4+ Styles]')
+    parser.add_argument('--split-islands', action='store_true', help='Lossless render speedup: split disjoint sparse \\p1 islands to shrink libass bitmap area')
+    parser.add_argument('--fit-move', action='store_true', help='Near-lossless RDP piecewise \\move compression for contiguous translational FBF spans')
     parser.add_argument('--report', help='Optional JSON report output path')
     parser.add_argument('--force', action='store_true', help='Overwrite existing output/report')
     agent_io.add_compact_arg(parser)
@@ -1322,13 +1986,31 @@ def main(argv=None):
         work_doc = doc
         prune_report = None
         coalesce_report = None
+        minify_report = None
+        factor_report = None
+        split_report = None
+        fit_move_report = None
+        extra_samples = []
         if args.prune_invisible:
             ref_res_prune = _parse_res(args.ref_res)
             work_doc, prune_report = prune_invisible_events(
                 work_doc, mode=args.prune_mode, ref_res=ref_res_prune, font_dirs=args.font_dir
             )
+        if args.minify:
+            work_doc, minify_report = minify_document(work_doc)
         if args.coalesce_gradients:
             work_doc, coalesce_report = coalesce_gradient_lines(work_doc)
+        if args.split_islands:
+            work_doc, split_report = split_drawing_islands(work_doc)
+        if args.fit_move:
+            work_doc, fit_move_report, move_samples = fit_move_trajectories(
+                work_doc,
+                max_px_err=args.max_px_err,
+                max_gap_ms=args.max_gap_ms,
+                keep_fbf_actor=args.keep_fbf_actor,
+                keep_fbf_layer=keep_layers,
+            )
+            extra_samples.extend(move_samples)
 
         new_bytes, report, modified_samples = optimize_document(
             work_doc,
@@ -1337,10 +2019,24 @@ def main(argv=None):
             keep_fbf_layer=keep_layers,
             max_gap_ms=args.max_gap_ms,
         )
+        modified_samples = list(modified_samples) + extra_samples
+        if args.factor_styles:
+            factored_doc, factor_report = factor_styles(Document(new_bytes, encoding=doc.encoding))
+            new_bytes = factored_doc.raw
+            report['bytes_after'] = len(new_bytes)
+            report['byte_reduction_pct'] = round((100.0 * (len(doc.raw) - len(new_bytes)) / len(doc.raw)), 2) if doc.raw else 0.0
         if prune_report is not None:
             report['prune_invisible'] = prune_report
+        if minify_report is not None:
+            report['minify'] = minify_report
         if coalesce_report is not None:
             report['coalesce_gradients'] = coalesce_report
+        if split_report is not None:
+            report['split_islands'] = split_report
+        if fit_move_report is not None:
+            report['fit_move'] = fit_move_report
+        if factor_report is not None:
+            report['factor_styles'] = factor_report
         report['input'] = str(src)
         report['output'] = str(dst)
 

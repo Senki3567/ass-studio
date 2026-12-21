@@ -224,13 +224,16 @@ class Renderer:
         head = self.a.ass_render_frame(self.renderer, self.track, timestamp, C.byref(changed))
         elapsed = (time.perf_counter() - start) * 1000
         width, height = self.size
-        count, area, colored = 0, 0, 0
+        count, area, colored, max_single = 0, 0, 0, 0
         min_x, min_y, max_x, max_y = width, height, 0, 0
         cursor = head
         while cursor:
             z = cursor.contents
             if z.w > 0 and z.h > 0:
-                count += 1; area += z.w * z.h
+                bm_area = z.w * z.h
+                count += 1; area += bm_area
+                if bm_area > max_single:
+                    max_single = bm_area
                 if (z.color & 255) != 255:
                     left, top = max(z.x, 0), max(z.y, 0)
                     right, bottom = min(z.x + z.w, width), min(z.y + z.h, height)
@@ -242,8 +245,11 @@ class Renderer:
                         if bottom > max_y: max_y = bottom
             cursor = z.next
         tight_bbox = [int(min_x), int(min_y), int(max_x), int(max_y)] if (max_x > min_x and max_y > min_y) else None
+        screen_area = max(1, int(width) * int(height))
         return head, {'time_ms': timestamp, 'libass_cpu_ms': elapsed,
                       'bitmap_count': count, 'bitmap_area_pixels': area,
+                      'max_single_bitmap_area_pixels': max_single,
+                      'overdraw_ratio': round(area / screen_area, 4),
                       'nontransparent_color_bitmap_area_pixels': colored,
                       'has_visible_pixels': tight_bbox is not None,
                       'tight_bbox': tight_bbox,
@@ -338,15 +344,59 @@ def stats(values):
 def summarize_samples(samples):
     if not samples:
         return {'cache_hit_ratio': 0.0, 'peak_bitmap_area_pixels': 0,
+                'peak_single_bitmap_area_pixels': 0, 'peak_overdraw_ratio': 0.0,
                 'median_cpu_ms': 0.0, 'p95_cpu_ms': 0.0}
     cpu = stats([r['libass_cpu_ms'] for r in samples])
     hits = sum(1 for r in samples if r.get('change_flag') == 0)
     return {
         'cache_hit_ratio': round(hits / len(samples), 4),
         'peak_bitmap_area_pixels': max(r['bitmap_area_pixels'] for r in samples),
+        'peak_single_bitmap_area_pixels': max(r.get('max_single_bitmap_area_pixels', 0) for r in samples),
+        'peak_overdraw_ratio': round(max(r.get('overdraw_ratio', 0.0) for r in samples), 4),
         'median_cpu_ms': cpu['median_ms'],
         'p95_cpu_ms': cpu['p95_ms'],
     }
+
+
+def profile_hotspots(doc, renderer, peak_ms, group_by='layer', top_n=10):
+    """Isolate and rank active Dialogue groups by layer/actor/style at a peak timestamp."""
+    from ass_tools import timestamp_ms
+    field_map = {'layer': 'Layer', 'actor': 'Name', 'style': 'Style'}
+    col = field_map[group_by]
+    dialogue_set = {ln for ln, ev in doc.events.items() if ev.kind == 'Dialogue'}
+    if not dialogue_set:
+        return []
+    first_dlg = min(dialogue_set)
+    prefix = ''.join(ln for idx, ln in enumerate(doc.lines, 1) if idx < first_dlg and idx not in dialogue_set)
+    suffix = ''.join(ln for idx, ln in enumerate(doc.lines, 1) if idx >= first_dlg and idx not in dialogue_set)
+    buckets = {}
+    for ln in sorted(dialogue_set):
+        ev = doc.events[ln]
+        row = ev.data()
+        s_ms = timestamp_ms(row['Start'].strip())
+        e_ms = timestamp_ms(row['End'].strip())
+        if s_ms <= peak_ms < e_ms:
+            key = row.get(col, '').strip()
+            buckets.setdefault(key, []).append(doc.lines[ln - 1])
+    ranked = []
+    for key, lines in buckets.items():
+        body = ''.join(ln if ln.endswith(('\n', '\r')) else ln + '\n' for ln in lines)
+        sub_bytes = (prefix + body + suffix).encode('utf-8')
+        renderer.reset()
+        renderer.load(sub_bytes)
+        _, m = renderer.render(peak_ms)
+        ranked.append({
+            'group_by': group_by,
+            'group': key,
+            'active_events': len(lines),
+            'libass_cpu_ms': round(m['libass_cpu_ms'], 3),
+            'bitmap_count': m['bitmap_count'],
+            'bitmap_area_pixels': m['bitmap_area_pixels'],
+            'max_single_bitmap_area_pixels': m['max_single_bitmap_area_pixels'],
+            'overdraw_ratio': m['overdraw_ratio'],
+        })
+    ranked.sort(key=lambda r: (-r['bitmap_area_pixels'], -r['libass_cpu_ms'], r['group']))
+    return ranked[:max(1, int(top_n))]
 
 
 def main():
@@ -388,6 +438,7 @@ def main():
         agent_io = _AgentIOFallback
 
     p.add_argument('--summary-stats', action='store_true', help='Append aggregate summary_stats to JSON report')
+    p.add_argument('--hotspot-by', choices=('layer', 'actor', 'style'), help='Isolate and rank active groups at the peak frame by layer, actor, or style')
     p.add_argument('--fail-on-font-fallback', action='store_true', help='Exit non-zero if libass logs any font fallback or missing glyph')
     agent_io.add_compact_arg(p)
     if hasattr(agent_io, 'add_schema_arg'):
@@ -400,8 +451,8 @@ def main():
         'command': 'libass_render.py',
         'description': 'Portable libass RGBA overlay rendering and CPU profiling at exact timestamps.',
         'required_args': ['ass', '--size', '--times-ms'],
-        'optional_flags': ['--storage-size', '--pixel-aspect', '--font-dir', '--png-dir', '--report', '--cache-mb', '--fresh', '--summary-stats', '--fail-on-font-fallback', '--force', '--compact'],
-        'minimal_example': 'python3 scripts/libass_render.py ep.ass --size 1920x1080 --times-ms 1000 2000 --png-dir rgba/ --report render.json --compact',
+        'optional_flags': ['--storage-size', '--pixel-aspect', '--font-dir', '--png-dir', '--report', '--cache-mb', '--fresh', '--summary-stats', '--hotspot-by', '--fail-on-font-fallback', '--force', '--compact'],
+        'minimal_example': 'python3 scripts/libass_render.py ep.ass --size 1920x1080 --times-ms 1000 2000 --summary-stats --hotspot-by layer --compact',
     }
     raw_argv = sys.argv[1:]
     if '--schema' in raw_argv and set(raw_argv).issubset({'--schema', '--compact'}):
@@ -456,6 +507,10 @@ def main():
                   'method': 'CPU ass_render_frame only; excludes setup, PNG/compositor, decoder/player/display. Fresh renderer keeps library/fonts/track; not a full-process cold start.'}
         if args.summary_stats:
             report['summary_stats'] = summarize_samples(samples)
+        if args.hotspot_by and samples:
+            peak_row = max(samples, key=lambda r: (r['bitmap_area_pixels'], r['libass_cpu_ms']))
+            report['hotspot_peak_ms'] = peak_row['time_ms']
+            report['hotspots'] = profile_hotspots(doc, renderer, peak_row['time_ms'], group_by=args.hotspot_by)
         if args.report:
             dest = Path(args.report); dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')

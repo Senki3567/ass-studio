@@ -46,10 +46,11 @@ Danh mục CLI 4 lớp & 28 entry-point (đọc 40 dòng đầu hoặc chạy `-
 ## 4. Bẫy "Trông Đúng Nhưng Sai"
 
 - `\an5`/`\fr*` có `(xmin,ymin)!=(0,0)` · `\p1` mở bị auto-close · FBF `\t`/`\fad` restart → [geometry-animation.md](references/typeset-motion/geometry-animation.md).
-- `\t(\c)` 8-bit đục giữa · OKLCH cầu vồng khi `C<0.02` · FFmpeg 7.1+ `-colorspace`/`tv` vs `pc` → [color-palette-validation.md](references/qc-delivery/color-palette-validation.md).
+- `\t(\c)` 8-bit đục giữa · OKLCH cầu vồng khi `C<0.02` · **cấm cân/đo màu mask bằng `ffmpeg -vf ass`** (lệch ma trận 601/709 ~10 RGB so với player thật → đo trực tiếp bằng `mpv --no-config --vo=image`) · FFmpeg 7.1+ `-colorspace`/`tv` vs `pc` → [color-palette-validation.md](references/qc-delivery/color-palette-validation.md).
 - VFR / SAR / rotation / HDR PQ-HLG (`--tonemap auto`) → [visual-reasoning.md](references/typeset-motion/visual-reasoning.md).
 - `\fay` trên tiếng Việt có dấu lệch ở `libass < 0.17.5` → `lint-tags` hoặc bake vector.
 - Render tạm thiếu `LayoutResX/Y` hay `ScaledBorderAndShadow` lệch `\frx`/`\fry`/`\org` → copy nguyên `[Script Info]` từ master.
+- `libass` gộp mỗi run thành **1 bitmap chữ nhật** + `\blur S` phình lề `~7×S` px · cấm `\be` · cắt contour/bake clip từng frame trên shape lặp làm **phá cache** · **cấm làm tròn/xóa tag giá trị siêu nhỏ** (như shadow trick `\ko0\shad0.0001`, `\bord0.0001`, `\k0` có nhánh nhảy bậc tại `0`) → [render-performance.md](references/qc-delivery/render-performance.md).
 
 ## 5. Bàn Giao
 

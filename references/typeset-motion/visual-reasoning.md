@@ -67,7 +67,7 @@ Mỗi lỗi trong báo cáo Perceptual Critic bắt buộc ghi ở dạng **loca
 | 1. `spatial_alignment` | Tâm, 4 góc và baseline khớp bề mặt trong ngưỡng (`<= 1.0 px` sign tĩnh, `<= 1.5 px` track) | `compare --ruler-grid --overlay-bbox`, `motion_track.py` |
 | 2. `temporal_easing` | Cadence 1s/2s/3s và gia tốc vào/ra đúng raw; không giật 2-step hay restart `\t` | `sheet --motion-trail`, `seam-check`, `fit-curve` |
 | 3. `mask_occlusion` | Không lộ chữ gốc trong fade/motion; vật thể phía trước cắt mượt không hở seam | `compare --auto-roi`, `object_clip.py` |
-| 4. `photometric_blend` | Màu, `\blur` (`blur-calib`), `HF std` hạt phim và alpha hòa nền (kể cả HDR tone-map) | `compare --hf-grain`, `preview-burn --tonemap auto` |
+| 4. `photometric_blend` | Màu, `\blur` (`blur-calib`), `HF std` hạt phim và alpha hòa nền (kể cả HDR tone-map); cân màu mask khớp trên player thật (không lệch ma trận 601/709) | `mpv --no-config --vo=image` (cân màu mask), `compare --hf-grain`, `preview-burn --tonemap auto` |
 | 5. `vietnamese_typography` | Đủ dấu NFC, không fallback font (`--fail-on-font-fallback`), dấu không chạm viền/chồng nhau | `libass_render.py --fail-on-font-fallback`, `ass_tools.py lint-tags` |
 | 6. `visual_hierarchy_readability` | Đọc rõ trên cả nền sáng/tối: OKLab `ΔL >= 0.45` (hoặc WCAG `>= 4.5:1`) cho cặp chữ–viền và sign–vòng nền ngoài `3–8 px` | `visual_evidence.py readability-check` |
 

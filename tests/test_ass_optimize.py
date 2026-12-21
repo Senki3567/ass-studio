@@ -244,6 +244,154 @@ class AssOptimizeTests(unittest.TestCase):
             )
             self.assertEqual(proc_ex.returncode, 2)
 
+    def test_minify_lossless_and_advisories(self):
+        long_draw = 'm 0 0 l 100 0 l 100 100 l 0 100 l 50 50 l 0 0'
+        lines = [
+            HEADER,
+            _dlg(0, 0, 1000, '{\\an7}{\\bord0\\shad0\\1c&H00112233&\\clip(m 10 20 l 110 20 l 110 80 l 10 80)}Hello'),
+            _dlg(0, 1000, 2000, '{\\k20}{\\k30}Karaoke'),
+            _dlg(0, 2000, 3000, '{\\be2\\shad1.5}Warn'),
+        ] + [
+            _dlg(0, 3000 + i * 40, 3000 + (i + 1) * 40, f'{{\\an7\\p1}}   {long_draw}   ')
+            for i in range(6)
+        ]
+        doc = Document(''.join(lines).encode('utf-8'))
+        new_doc, rep = ass_optimize.minify_document(doc)
+        self.assertEqual(rep['blocks_merged'], 1)  # Karaoke blocks not merged
+        self.assertEqual(rep['hex_shortened'], 1)
+        self.assertEqual(rep['style_tags_stripped'], 2)  # \bord0 and \shad0 match Default
+        self.assertEqual(rep['rect_clips_downgraded'], 1)
+        self.assertEqual(rep['drawings_cleaned'], 6)
+        self.assertIn('\\clip(10,20,110,80)', new_doc.raw.decode('utf-8'))
+        self.assertIn('{\\k20}{\\k30}Karaoke', new_doc.raw.decode('utf-8'))
+        self.assertEqual(len(rep['advisories']['be_tag_lines']), 1)
+        self.assertEqual(len(rep['advisories']['fractional_shadow_lines']), 1)
+        self.assertEqual(len(rep['advisories']['ass2ttf_candidates']), 1)
+
+    def test_minify_preserves_zero_discontinuity_fansub_tricks(self):
+        lines = [
+            HEADER,
+            _dlg(0, 0, 1000, '{\\ko0\\shad0.0001\\4c&H0000FF&}ShadowTrick1'),
+            _dlg(0, 1000, 2000, '{\\1a&HFF&\\shad0.0000001\\4c&H00FF00&}ShadowTrickTiny'),
+            _dlg(0, 2000, 3000, '{\\bord0.0000001\\blur3}TinyBordBlur'),
+        ]
+        doc = Document(''.join(lines).encode('utf-8'))
+        new_doc, rep = ass_optimize.minify_document(doc)
+        out = new_doc.raw.decode('utf-8')
+        self.assertEqual(rep['style_tags_stripped'], 0)
+        self.assertIn('\\ko0\\shad0.0001', out)
+        self.assertIn('\\shad0.0000001', out)
+        self.assertIn('\\bord0.0000001', out)
+
+    def test_factor_styles_lossless(self):
+        lines = [HEADER] + [
+            _dlg(0, i * 40, (i + 1) * 40, f'{{\\fnDejaVu Sans\\fs42\\bord0\\shad0\\an7\\pos({100 + i},50)}}S')
+            for i in range(15)
+        ]
+        doc = Document(''.join(lines).encode('utf-8'))
+        new_doc, rep = ass_optimize.factor_styles(doc)
+        self.assertEqual(rep['styles_created'], 1)
+        self.assertEqual(rep['events_updated'], 15)
+        self.assertGreater(rep['bytes_saved'], 0)
+        self.assertIn('Default_opt1', new_doc.styles)
+        self.assertEqual(new_doc.styles['Default_opt1']['Fontname'], 'DejaVu Sans')
+        self.assertEqual(new_doc.styles['Default_opt1']['Fontsize'], '42')
+
+    def test_split_islands_libass_pixel_exact_and_preserves_holes(self):
+        # Disjoint sparse islands with blur -> must split & match 0 pixel diff in libass.
+        sparse_line = _dlg(
+            0, 0, 2000,
+            '{\\an7\\pos(100,50)\\blur2\\p1}m 10 20 l 50 20 l 50 60 l 10 60 m 300 200 l 340 200 l 340 240 l 300 240'
+        )
+        # Nested hole contour -> bboxes overlap -> must NOT split.
+        hole_line = _dlg(
+            0, 2000, 4000,
+            '{\\an7\\pos(100,50)\\blur2\\p1}m 0 0 l 200 0 l 200 200 l 0 200 m 50 50 l 50 150 l 150 150 l 150 50'
+        )
+        doc = Document((HEADER + sparse_line + hole_line).encode('utf-8'))
+        new_doc, rep = ass_optimize.split_drawing_islands(doc)
+        self.assertEqual(rep['events_split'], 1)
+        self.assertEqual(rep['islands_created'], 2)
+        self.assertGreater(rep['bbox_area_reduction_pct'], 80.0)
+
+        # Verify bit-exact libass output at t=1000ms and massive bitmap_area drop.
+        from libass_render import Renderer
+        r1 = Renderer((640, 360), (640, 360), [])
+        r2 = Renderer((640, 360), (640, 360), [])
+        try:
+            r1.load(doc.raw); r2.load(new_doc.raw)
+            h1, m1 = r1.render(1000)
+            h2, m2 = r2.render(1000)
+            self.assertLess(m2['bitmap_area_pixels'], m1['bitmap_area_pixels'] // 5)
+            def _dump(head):
+                buf = bytearray(640 * 360)
+                c = head
+                while c:
+                    z = c.contents
+                    for y in range(z.h):
+                        yy = z.y + y
+                        if 0 <= yy < 360:
+                            for x in range(z.w):
+                                xx = z.x + x
+                                if 0 <= xx < 640:
+                                    v = z.bitmap[y * z.stride + x]
+                                    if v and v > buf[yy * 640 + xx]:
+                                        buf[yy * 640 + xx] = v
+                    c = z.next
+                return buf
+            self.assertEqual(_dump(h1), _dump(h2))
+        finally:
+            r1.close(); r2.close()
+
+    def test_fit_move_rdp_and_blending_order_guard(self):
+        # Smooth 10-frame linear pan -> compresses to 1 \move segment.
+        pan_lines = [HEADER] + [
+            _dlg(0, i * 40, (i + 1) * 40, f'{{\\an7\\pos({100.0 + i * 2.5:.2f},{50.0 + i * 1.0:.2f})}}Pan')
+            for i in range(10)
+        ]
+        doc = Document(''.join(pan_lines).encode('utf-8'))
+        new_doc, rep, _ = ass_optimize.fit_move_trajectories(doc, max_px_err=0.15)
+        self.assertEqual(rep['segments_created'], 1)
+        self.assertEqual(rep['lines_removed'], 9)
+        self.assertLessEqual(rep['max_fit_err_px'], 0.05)
+        self.assertIn('\\move(100,50,122.5,59,20,380)', new_doc.raw.decode('utf-8'))
+
+        # Intervening overlapping event on same layer must block merging across it.
+        blocked_lines = [
+            HEADER,
+            _dlg(0, 0, 40, '{\\an7\\pos(100,50)}A'),
+            _dlg(0, 40, 80, '{\\an7\\pos(102,50)}A'),
+            _dlg(0, 0, 200, '{\\an7\\pos(100,50)}Blocker'),
+            _dlg(0, 80, 120, '{\\an7\\pos(104,50)}A'),
+            _dlg(0, 120, 160, '{\\an7\\pos(106,50)}A'),
+        ]
+        _, rep_b, _ = ass_optimize.fit_move_trajectories(Document(''.join(blocked_lines).encode('utf-8')), max_px_err=0.15)
+        self.assertEqual(rep_b['segments_created'], 0)
+
+    def test_libass_render_hotspot_and_overdraw(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ass_p = Path(tmp) / 'hot.ass'
+            lines = [
+                HEADER,
+                _dlg(1, 0, 2000, '{\\an7\\pos(10,10)\\p1}m 0 0 l 20 0 l 20 20 l 0 20'),
+                _dlg(2, 0, 2000, '{\\an7\\pos(10,10)\\blur4\\p1}m 0 0 l 400 0 l 400 200 l 0 200'),
+            ]
+            ass_p.write_text(''.join(lines), encoding='utf-8')
+            proc = subprocess.run(
+                [
+                    sys.executable, str(SKILL_ROOT / 'scripts' / 'libass_render.py'),
+                    str(ass_p), '--size', '640x360', '--times-ms', '1000',
+                    '--summary-stats', '--hotspot-by', 'layer', '--compact',
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            rep = json.loads(proc.stdout)
+            self.assertGreater(rep['summary_stats']['peak_overdraw_ratio'], 0.0)
+            self.assertGreater(rep['summary_stats']['peak_single_bitmap_area_pixels'], 80000)
+            self.assertEqual(rep['hotspots'][0]['group'], '2')
+            self.assertEqual(rep['hotspots'][1]['group'], '1')
+
 
 if __name__ == '__main__':
     unittest.main()

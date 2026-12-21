@@ -1,10 +1,25 @@
 # Render và hiệu suất softsub
 
-> **Quick-Start**: Ưu tiên giảm tổng diện tích bitmap `libass`, tránh `\t(\blur)` đổi từng frame (dùng cross-fade `\alpha` 2 lớp tĩnh) · tối ưu FBF với `ass_optimize.py --verify-rgba --compact` · chẩn đoán giật bằng `bisect-to-isolate` và `libass_render.py --summary-stats`.
+> **Quick-Start**: Tách rõ **giảm bytes** với **giảm chi phí render** · ưu tiên giữ hit 5 tầng cache `libass` và cắt diện tích bitmap hình chữ nhật · tránh `\be` và `\t(\blur)` (dùng cross-fade `\alpha` 2 lớp tĩnh) · tối ưu tự động qua `ass_optimize.py --minify --factor-styles --split-islands --coalesce-gradients --prune-invisible --verify-rgba --compact` · tìm nút thắt máy yếu bằng `libass_render.py --summary-stats --hotspot-by layer --cache-mb 16`.
 
-## Mô hình chi phí cần dùng
+## Mô hình chi phí & 5 tầng cache của `libass`
 
-libass xuất các bitmap alpha và màu để player blend lên video. Tổng diện tích bitmap là chỉ số quan trọng; số event/byte ASS không đủ kết luận. **Phân lớp chi phí thuộc tính `libass`**: *rẻ* (`\pos`, `\frz`, `\alpha`, rect `\clip`) · *đắt* (`\blur`/`\be` biến thiên theo frame, `\bord` lớn động, `\p` nhiều đỉnh, vector `\clip` đổi từng frame) · *bậc hai* (chồng nhiều lớp blur). Khi cần animate độ mờ, ưu tiên **Static-Layer Alpha Cross-Fade** (cross-fade `\alpha` giữa 1 lớp nét tĩnh và 1 lớp pre-blurred tĩnh thay vì chạy `\t(\blur)` mỗi frame phá bitmap cache). Khi chẩn đoán lag, dùng **`bisect-to-isolate`** (tắt nửa số layer/style/khoảng event) và soi `0.25×` slow-mo / 6 frame đầu-cuối tween. Nguồn giải thích: [arch1t3cht — renderer internals](https://gist.github.com/arch1t3cht/8cb1793beb72d30e334c7c46ff8c1080).
+`libass` xuất danh sách `ASS_Image` (mỗi node là 1 bitmap alpha đơn sắc + 1 màu RGBA + tọa độ `x, y`) để player blend lên video. **Tổng diện tích bitmap và tỷ lệ hit cache** quyết định tốc độ trên máy yếu; số event hay byte ASS nhỏ chưa chắc đã render nhanh hơn. Nguồn tham chiếu nền tảng: [arch1t3cht — renderer internals](https://gist.github.com/arch1t3cht/8cb1793beb72d30e334c7c46ff8c1080).
+
+| Tầng pipeline `libass` | Khóa cache (đổi = **cache miss**) | Đổi vẫn **hit cache** | Nút thắt & quy tắc thực chiến |
+|---|---|---|---|
+| **1. Parse & Shape** | Chuỗi text/tag, tọa độ `\p` | — | File FBF 30–70 MB làm chậm load/seek & ngốn RAM; `\p1` đổi đỉnh từng frame = parse lại liên tục. |
+| **2. `outline_cache`** | Glyph/`\p`, `\fn`, `\fs`, `\fsc*`, `\fr*`, `\fa*`, `\bord`, `\shad` | `\pos` nguyên, `\move`, `\c`, `\alpha`, rect `\clip` | Animate `\fsc*`/`\fr*`/`\bord` từng frame buộc vector-stroking lại mỗi frame. Ẩn viền bằng `\3a&HFF&` khi `Outline>0` vẫn tốn stroke thừa → luôn đặt `\bord0` trong Style. |
+| **3. `bitmap_cache`** | Tầng 2 + **pha subpixel** + `\blur`/`\be` | `\pos` nguyên, `\c`, `\alpha`, rect `\clip` | Dịch chuyển subpixel (`\pos` thập phân lẻ đổi mỗi frame) phá tái sử dụng bitmap. `\blur` chi phí/pixel gần **$O(1)$ theo độ mạnh `S`**, nhưng **phình rộng/cao bitmap thêm `~7 × S` px** (scale theo `DisplayRes/LayoutRes`). **Cấm dùng `\be`** (chậm dần theo độ mạnh và lỗi scale). |
+| **4. `composite_cache` & `\clip`** | Gộp run + `\blur` + trừ fill + `\shad` lẻ + vector `\clip` | Rect `\clip(x1,y1,x2,y2)`, `\shad` nguyên (theo pixel hiển thị) | **`\shad` nguyên** chỉ dịch tọa độ `(x,y)` (miễn phí); `\shad` lẻ phải copy/shift pixel. **Cấm dùng vector `\clip` hình chữ nhật** (hạ xuống rect `\clip`); giữ vector `\clip` nhỏ nhất có thể. |
+| **5. `ASS_Image` overdraw** | Tổng số node & tổng diện tích blend | — | Gradient 100 dải `\clip` 1px hay nhiều lớp chồng tạo overdraw lớn, nghẽn iGPU cũ và Web WASM (`JASSUB`). |
+
+**4 quy tắc ngược trực giác bắt buộc nhớ:**
+1. **Bitmaps are Rectangles:** `libass` gộp toàn bộ glyph/shape trong cùng 1 *run* thành **một bitmap hình chữ nhật duy nhất** trước khi chạy `\blur`. Text chéo (`\frz45`), 2 cụm chữ cách xa nhau bởi `\N`/dấu cách trong cùng run, hoặc `\p1` có nhiều đảo tách rời đều buộc blur chạy trên cả khoảng trống rỗng ở giữa → tách đảo (`ass_optimize.py --split-islands`) để cắt 5–20× diện tích bitmap mà giữ nguyên 0 pixel sai lệch.
+2. **Nghịch lý "Nén file có thể làm chậm render" (Cache Sharing):** Cắt bỏ contour ẩn của `\p1` *khác nhau theo từng frame* (kiểu `ASSWipe`) biến 1 shape dùng chung (hit cache) thành `N` shape khác nhau (miss cache 100%). Tương tự, **Bake vector `\clip` vào `\p1`** chỉ nên làm cho sign tĩnh/ít frame (nhanh hơn + blur được mép); với shape tĩnh lặp nhiều frame bị che bởi vector `\clip` động, **giữ nguyên shape gốc** (hoặc đóng gói `ass2ttf`) để hit cache.
+3. **Static-Layer Alpha Cross-Fade:** Khi cần animate độ mờ, cross-fade `\alpha` giữa 1 lớp nét tĩnh và 1 lớp pre-blurred tĩnh thay vì chạy `\t(\blur)` mỗi frame phá `bitmap_cache`. Khi có `\bord > 0`, `libass` blur **outline**; khi `\bord0`, nó mới blur **fill**.
+4. **Bẫy độ phân giải cửa sổ 4K/HiDPI:** Khi phát video 1080p trên màn 4K không bật `--blend-subtitles=video`, `mpv` render ASS ở độ phân giải cửa sổ (4× diện tích bitmap, 2× lề padding `\blur`). Đo nút thắt bằng `libass_render.py --summary-stats --hotspot-by layer --cache-mb 16` (và thử thêm `--size 3840x2160` nếu phát màn HiDPI) hoặc `bisect-to-isolate`.
+5. **Cấm làm tròn về `0` hay xóa tag chỉ bằng nhìn số (*Zero-Discontinuity & Fansub Tricks*):** Nhiều tag ASS có **nhánh nhảy bậc tại đúng `0`** — giá trị `0` tắt hẳn một lớp render, còn bất kỳ số dương cực nhỏ nào (`0.0001`, `1e-7`) đều bật cả nhánh đó. Ví dụ kinh điển của cộng đồng FS: **shadow trick** (`\ko0\shad0.0001` hoặc `\1a&HFF&\shad0.0001` để dựng lớp shadow `\4c`/`\4a` chồng khít không lệch), `\k0`/`\ko0`/`\kf0` (đổi trạng thái màu/viền tức thì, không phải tag rác), `\bord0.0001` (bật nhánh outline và đổi đích `\blur` từ fill sang outline), hoặc `\frz0.0001`/`\fsp0.0001`. **Luật cứng:** không bao giờ tự làm tròn số nhỏ về `0` hay dùng sai số epsilon để xóa tag trùng Style (chỉ xóa khi bằng chính xác `==` mặc định Style); mọi phép tối ưu nghi ngờ ảnh hưởng hình phải kiểm chứng pixel trực tiếp trên `libass` (`--verify-rgba` / `inspect_frame`) và rollback ngay nếu lệch.
 
 ## Render đúng môi trường
 
@@ -81,6 +96,16 @@ Các trường hợp shape lặp có thể thử reuse outline qua glyph/font nh
   5. **Guard độ sắc nét & smooth-pan judder:** không dùng ngưỡng `> 0.10 px` khi `\blur < 1.5` **hoặc** khi phát hiện vận tốc đơn điệu (pan mượt) qua `>= 4` frame liên tiếp; ngưỡng `0.25 px` chỉ an toàn trên mask mềm (`\blur >= 2.0`) có rung nhiễu nhẹ, nếu không bước nhảy ~`0.45 px` sẽ lộ giật 2s/3s.
 
 Luôn chạy cổng kiểm chứng RGBA diff (`libass_render.py` + `visual_evidence.py compare`) trên các frame mẫu trước/sau khi gom và ghi rõ kết quả là **near-lossless**.
+
+### Bộ pass tối ưu tự động trong `ass_optimize.py` & Profiler điểm nghẽn trong `libass_render.py`
+
+| Cờ CLI | Bản chất | Tác dụng chính |
+|---|---|---|
+| `ass_optimize.py --minify` | **Lossless 100%** | Gộp `{...}{...}` liền kề (tránh `\k*`), xóa tag trùng Style/bị ghi đè, rút gọn hex `&H00...&` & số thập phân, chuẩn hóa `\p1`, **hạ vector `\clip` chữ nhật 4 đỉnh → rect `\clip`**, phát hiện `\be`, `Outline>0` + `\3a&HFF&`, `\shad` lẻ và ứng viên `ass2ttf`. |
+| `ass_optimize.py --factor-styles` | **Lossless 100%** | Rút cụm tag tĩnh lặp lại ở đầu nhóm FBF lớn (`>= 10` dòng) lên `[V4+ Styles]` để giảm dung lượng mà giữ nguyên cây render. |
+| `ass_optimize.py --split-islands` | **Lossless 100%** | Tách các subpath `m ...` tách rời có khoảng trống rỗng lớn (sparsity `< 0.35`, guard an toàn cả biên `\blur`/`\bord`) trong `\p1` thành nhiều dòng nhỏ để cắt 5–20× diện tích raster/blur. |
+| `ass_optimize.py --fit-move` | **Near-lossless** | Nén chuỗi FBF tịnh tiến thành các đoạn `\move(x0,y0,x1,y1,t1,t2)` bằng thuật toán RDP theo `--max-px-err` (giữ guard thứ tự blend cùng layer), cắt mạnh dung lượng và giữ hit `outline_cache`. |
+| `libass_render.py --hotspot-by layer\|actor\|style` | **Profiler** | Tự cô lập và xếp hạng nhóm ngốn CPU, `bitmap_area_pixels`, `max_single_bitmap_area_pixels` và `overdraw_ratio` tại frame peak thay cho bisect thủ công. |
 
 ## Encode với giới hạn dung lượng hoặc nguồn tách rời
 
