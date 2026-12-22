@@ -1892,7 +1892,8 @@ def _parse_layer_csv(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', required=True, help='Input .ass file')
+    parser.add_argument('input_pos', nargs='?', help='Input .ass file (positional alias for --input)')
+    parser.add_argument('--input', dest='input_flag', help='Input .ass file')
     parser.add_argument('--output', required=True, help='Output near-lossless .ass file')
     parser.add_argument('--max-px-err', type=float, default=0.25, help='Max subpixel error px (default: 0.25)')
     parser.add_argument('--keep-fbf-actor', help='Regex of Actor/Name values excluded from merging')
@@ -1965,7 +1966,10 @@ def main(argv=None):
     if getattr(args, 'schema', False):
         return agent_io.emit_schema(_schema_doc, compact=args.compact)
     try:
-        src = Path(args.input).resolve()
+        raw_input = args.input_flag or args.input_pos
+        if not raw_input:
+            raise ValueError('Input .ass path is required (pass positional <file> or --input <file>)')
+        src = Path(raw_input).resolve()
         dst = Path(args.output).resolve()
         if not src.is_file():
             raise ValueError(f'Input ASS does not exist: {src}')

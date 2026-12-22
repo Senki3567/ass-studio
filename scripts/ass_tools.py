@@ -650,11 +650,32 @@ def lint_event_text(text, duration_ms=None):
             issues.append({'issue': 'trailing_backslash_before_brace_close', 'block_index': b_idx, 'block': blk})
         if '\\' not in blk:
             continue
-        # Check nested \t(...)
-        for t_match in re.finditer(r'\\t\(([^()]*|\([^()]*\))*\)', blk):
-            inner = t_match.group(0)[3:-1]
+        # Check nested and unclosed \t(...) in linear O(N) time (no ReDoS backtracking)
+        t_pos = 0
+        while True:
+            t_start = blk.find('\\t(', t_pos)
+            if t_start == -1:
+                break
+            p_depth = 1
+            j = t_start + 3
+            while j < len(blk) and p_depth > 0:
+                if blk[j] == '(':
+                    p_depth += 1
+                elif blk[j] == ')':
+                    p_depth -= 1
+                j += 1
+            if p_depth > 0:
+                issues.append({
+                    'issue': 'unclosed_transform_tag',
+                    'severity': 'error',
+                    'block_index': b_idx,
+                    'detail': 'Unclosed \\t( missing matching closing parenthesis ")" before "}"',
+                })
+                break
+            inner = blk[t_start + 3:j - 1]
             if '\\t(' in inner:
                 issues.append({'issue': 'nested_transform_tag', 'block_index': b_idx})
+            t_pos = j
         # Check negative or inverted \move timestamps
         for mv_m in MOVE_TAG_RE.finditer(blk):
             t1_s, t2_s = mv_m.group(5), mv_m.group(6)
@@ -670,7 +691,7 @@ def lint_event_text(text, duration_ms=None):
                     })
         # Track active \fay state left-to-right (resets on \r or \rStyleName; tracks animated \t(...\fay...))
         for fm in re.finditer(
-            r'\\t\((?:[^()]*|\([^()]*\))*\)|\\r[^\\}]*|\\fay([-+]?(?:\d+\.?\d*|\.\d+))',
+            r'\\t\([^()]*(?:\([^()]*\)[^()]*)*\)|\\r[^\\}]*|\\fay([-+]?(?:\d+\.?\d*|\.\d+))',
             blk,
         ):
             tok_f = fm.group(0)
@@ -688,14 +709,74 @@ def lint_event_text(text, duration_ms=None):
             if re.search(rf'\\{htag}(?![a-zA-Z])', blk):
                 issues.append({'issue': 'hallucinated_override_tag', 'tag': htag, 'block_index': b_idx})
         # Check duplicate singleton tags outside \t(...)
-        stripped_no_t = re.sub(r'\\t\((?:[^()]*|\([^()]*\))*\)', '', blk)
+        stripped_no_t = re.sub(r'\\t\([^()]*(?:\([^()]*\)[^()]*)*\)', '', blk)
         for stag in SINGLETON_BLOCK_TAGS:
             hits = re.findall(rf'\\{stag}(?![a-zA-Z])', stripped_no_t)
             if len(hits) > 1:
                 issues.append({'issue': 'duplicate_singleton_tag_in_block', 'tag': stag, 'count': len(hits), 'block_index': b_idx})
-        # Track FBF restart tags on single-frame cues
+        # Flag bare argument-less numeric override tags (e.g. \blur immediately followed by \ or })
+        for em in re.finditer(r'\\(blur|be|bord|xbord|ybord|shad|xshad|yshad|fs|fscx|fscy|fsp|frx|fry|frz|fax|fay)(?=\\|$)', stripped_no_t):
+            issues.append({
+                'issue': 'empty_numeric_tag_arg',
+                'severity': 'warning',
+                'tag': f'\\{em.group(1)}',
+                'block_index': b_idx,
+                'detail': f'Numeric tag \\{em.group(1)} has no argument before next tag or closing brace',
+            })
+        # Flag scalar numeric tags given parenthesized args (e.g. \fsp(25.7,1) from buggy exporters)
+        for pm in re.finditer(r'\\(blur|be|bord|xbord|ybord|shad|xshad|yshad|fs|fscx|fscy|fsp|frx|fry|frz|fax|fay)\(', blk):
+            issues.append({
+                'issue': 'parenthesized_scalar_arg',
+                'severity': 'warning',
+                'tag': f'\\{pm.group(1)}',
+                'block_index': b_idx,
+                'detail': f'Scalar numeric tag \\{pm.group(1)} does not accept parenthesized arguments; libass/VSFilter resets it to 0',
+            })
+        # Flag malformed hex color/alpha tags missing H (e.g. \alpha&FF&, \3a&85&) or double ampersand (&H85&&)
+        for hm in re.finditer(r'\\([1-4]?[ca]|alpha)&([0-9A-Fa-f]{2,8}&|H[0-9A-Fa-f]{1,8}&&)', blk):
+            issues.append({
+                'issue': 'malformed_hex_tag',
+                'severity': 'warning',
+                'tag': f'\\{hm.group(1)}&{hm.group(2)}',
+                'block_index': b_idx,
+                'detail': f'Malformed hex literal \\{hm.group(1)}&{hm.group(2)}; ASS color/alpha tags require &H..& with a single trailing &',
+            })
+        # Flag empty \clip() / \iclip() left behind by broken macros
+        for cm in re.finditer(r'\\(i?clip)\(\s*\)', blk):
+            issues.append({
+                'issue': 'empty_clip_arg',
+                'severity': 'warning',
+                'tag': f'\\{cm.group(1)}()',
+                'block_index': b_idx,
+                'detail': f'Empty \\{cm.group(1)}() has no rectangle or vector drawing payload',
+            })
+        # Flag inverted \t(t1, t2, ...) intervals where t1 > t2 (inconsistent libass vs VSFilter snap)
+        for tm in re.finditer(r'\\t\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,', blk):
+            try:
+                t1_v, t2_v = float(tm.group(1)), float(tm.group(2))
+            except ValueError:
+                continue
+            if t1_v > t2_v:
+                issues.append({
+                    'issue': 'inverted_t_interval',
+                    'severity': 'warning',
+                    't1': t1_v,
+                    't2': t2_v,
+                    'block_index': b_idx,
+                    'detail': f'\\t({tm.group(1)},{tm.group(2)},...) has t1 > t2; renderer behavior diverges between libass and VSFilter',
+                })
+        # Track FBF restart tags on single-frame cues (skip no-op \fad(0,0))
         if duration_ms is not None and 0 <= duration_ms <= 50:
-            for ftag in re.findall(r'\\(t|fade?)\(', blk):
+            for fm in re.finditer(r'\\(t|fade?)\(([^)]*)\)', blk):
+                ftag, fargs = fm.group(1), fm.group(2)
+                if ftag == 'fad':
+                    parts = [p.strip() for p in fargs.split(',')]
+                    if len(parts) == 2:
+                        try:
+                            if abs(float(parts[0])) <= 1e-9 and abs(float(parts[1])) <= 1e-9:
+                                continue
+                        except ValueError:
+                            pass
                 fbf_tags.add(f'\\{ftag}')
         # Track \an5 and 3D rotation tags (\frx/\fry/\frz)
         prev_has_an5_or_rot = has_an5 or has_rot
@@ -832,7 +913,8 @@ def lint_document_tags(doc, max_vel_ratio=2.0):
             }
         seg = _extract_move_segment(ev, row)
         if seg is not None:
-            move_groups[(seg['actor'], seg['style'].strip(), seg['layer'])].append(seg)
+            vis_key = res.get('visible_text', '').strip()
+            move_groups[(seg['actor'], seg['style'].strip(), seg['layer'], vis_key)].append(seg)
 
     # Advisory velocity-ratio check across contiguous Actor \move chains
     for segs in move_groups.values():
@@ -2193,10 +2275,17 @@ def main(argv=None):
         agent_io.emit_json(result, **emit_kw)
         if result.get('scope_pass') is False:
             return 2
-        if args.command == 'lint-tags' and args.strict and (
-            result.get('events_with_issues_count', 0) > 0 or result.get('document_issues_count', 0) > 0
-        ):
-            return 2
+        if args.command == 'lint-tags' and args.strict:
+            non_adv_events = sum(
+                1 for entry in result.get('findings', [])
+                if any(not iss.get('advisory') for iss in entry.get('issues', []))
+            )
+            non_adv_docs = sum(
+                1 for d in result.get('document_issues', [])
+                if not d.get('advisory')
+            )
+            if non_adv_events > 0 or non_adv_docs > 0:
+                return 2
         if args.command in ('style-torture', 'fbf-audit') and args.strict and result.get('status') == 'FAIL':
             return 2
         if args.command == 'series-audit' and args.fail_on_style_conflict and result.get('style_divergences_across_episodes'):

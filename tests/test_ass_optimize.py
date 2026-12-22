@@ -392,6 +392,19 @@ class AssOptimizeTests(unittest.TestCase):
             self.assertEqual(rep['hotspots'][0]['group'], '2')
             self.assertEqual(rep['hotspots'][1]['group'], '1')
 
+    def test_cli_positional_input_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'pos_in.ass'
+            dst = root / 'pos_out.ass'
+            src.write_text(HEADER + _dlg(0, 0, 1000, '{\\an7}{\\bord0}Hi'), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(SKILL_ROOT / 'scripts' / 'ass_optimize.py'), str(src), '--minify', '--output', str(dst)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertTrue(dst.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

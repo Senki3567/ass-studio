@@ -835,9 +835,54 @@ def transform_ass_drawing(drawing_str, matrix_3x3, p_scale=1, precision=2):
 # 4. COMMUNITY AUTOMATION ALGORITHMS (quad-to-ass3d, text-to-shape, clip-gradient)
 # ---------------------------------------------------------------------------
 
-def solve_ass_perspective_quad(quad_xy, ref_w=200.0, ref_h=100.0, org_xy=None, camera_dist=312.5):
+def _solve_zero_fax_org(q, d):
+    r"""Closed-form arch1t3cht Perspective.moon orgMode=3 solver for \org yielding \fax ~= 0."""
+    np = _numpy()
+    centroid = q.mean(axis=0)
+    M = np.column_stack([q[1] - q[2], q[3] - q[2]])
+    if abs(float(np.linalg.det(M))) < 1e-9:
+        return float(centroid[0]), float(centroid[1])
+    z2, z4 = [float(v) for v in np.linalg.solve(M, q[0] - q[2])]
+    v2 = q[1] - q[0]
+    v4 = q[3] - q[0]
+    u0 = centroid - q[0]
+    a = (1.0 - z2) * (1.0 - z4)
+    k_vec = z2 * (1.0 - z4) * v2 + z4 * (1.0 - z2) * v4
+    c = z2 * z4 * float(np.dot(v2, v4)) + (z2 - 1.0) * (z4 - 1.0) * d * d
+    if abs(a) < 1e-12:
+        kk = float(np.dot(k_vec, k_vec))
+        if kk > 1e-12:
+            u = u0 - ((float(np.dot(k_vec, u0)) + c) / kk) * k_vec
+        else:
+            u = u0
+    else:
+        center = -k_vec / (2.0 * a)
+        r_sq = float(np.dot(center, center)) - c / a
+        if r_sq <= 0.0:
+            u = center
+        else:
+            diff = u0 - center
+            dn = float(np.linalg.norm(diff))
+            r = math.sqrt(r_sq)
+            u = center + ((diff / dn) * r if dn > 1e-12 else np.array([r, 0.0]))
+    org = q[0] + u
+    return float(org[0]), float(org[1])
+
+
+def solve_ass_perspective_quad(
+    quad_xy,
+    ref_w=200.0,
+    ref_h=100.0,
+    org_xy=None,
+    camera_dist=312.5,
+    *,
+    org_mode="centroid",
+    play_res_y=None,
+    layout_res_y=None,
+):
     r"""Decompose a 4-corner planar quad [TL, TR, BR, BL] into exact native ASS 3D tags
     (\an7, \pos, \org, \fscx, \fscy, \fax, \frx, \fry, \frz) following arch.Perspective / libass math.
+    Supports LayoutResY scaling (arch.Perspective L124) and org_mode='zero_fax' (orgMode=3).
     """
     np = _numpy()
     q = np.asarray(quad_xy, dtype=float)
@@ -845,12 +890,18 @@ def solve_ass_perspective_quad(quad_xy, ref_w=200.0, ref_h=100.0, org_xy=None, c
         raise ValueError("quad_xy must be 4 corners [[x0,y0], [x1,y1], [x2,y2], [x3,y3]] in order TL, TR, BR, BL")
     if ref_w <= 0 or ref_h <= 0:
         raise ValueError("ref_w and ref_h must be positive")
-    if org_xy is None:
-        ox, oy = float(q[:, 0].mean()), float(q[:, 1].mean())
-    else:
-        ox, oy = float(org_xy[0]), float(org_xy[1])
-
     d = float(camera_dist)
+    if play_res_y is not None and layout_res_y is not None:
+        if float(layout_res_y) <= 0 or float(play_res_y) <= 0:
+            raise ValueError("play_res_y and layout_res_y must be positive")
+        d = d * (float(play_res_y) / float(layout_res_y))
+    if org_xy is not None:
+        ox, oy = float(org_xy[0]), float(org_xy[1])
+    elif org_mode == "zero_fax":
+        ox, oy = _solve_zero_fax_org(q, d)
+    else:
+        ox, oy = float(q[:, 0].mean()), float(q[:, 1].mean())
+
     qr = q - np.array([ox, oy])
 
     V = np.c_[qr, np.full(4, d)]
@@ -1350,28 +1401,10 @@ def generate_clip_gradient(spec, color_space=None, coalesce=None):
 # (Extrapolate Tracking, Wobble/Jitter, Wave, Path Following, Envelope Warping)
 # ---------------------------------------------------------------------------
 
-def extrapolate_tracking_series(frames, values, count_extra, direction="end", max_degree=4, circular_center=None):
-    """Extrapolate motion tracking values (PhosCity Extrapolate Tracking equivalent)
-    using polynomial regression with leave-one-out cross validation or polar extrapolation.
-    """
+def _loocv_poly_fit(fr, val, max_degree):
     np = _numpy()
-    fr = np.asarray(frames, dtype=float)
-    val = np.asarray(values, dtype=float)
-    if len(fr) < 3 or len(fr) != len(val):
-        raise ValueError("Need at least 3 paired (frame, value) observations to extrapolate")
-    n_extra = max(1, int(count_extra))
-    step = float(np.median(np.diff(fr))) if len(fr) > 1 else 1.0
-
-    if direction == "start":
-        target_frames = np.array([fr[0] - (n_extra - i) * step for i in range(n_extra)])
-    else:
-        target_frames = np.array([fr[-1] + (i + 1) * step for i in range(n_extra)])
-
-    deg_limit = min(max_degree, len(fr) - 2)
-    if deg_limit < 1:
-        deg_limit = 1
-
-    best_deg, best_score = 1, 999999.0
+    deg_limit = max(1, min(int(max_degree), len(fr) - 2))
+    best_deg, best_score = 1, float("inf")
     for deg in range(1, deg_limit + 1):
         errors = []
         for fold in range(len(fr)):
@@ -1388,14 +1421,67 @@ def extrapolate_tracking_series(frames, values, count_extra, direction="end", ma
                 break
             if score < best_score * 0.95:
                 best_score, best_deg = score, deg
+    if not math.isfinite(best_score):
+        best_score = 0.0
+    return best_deg, best_score
 
-    poly_final = np.polyfit(fr, val, best_deg)
+
+def extrapolate_tracking_series(
+    frames,
+    values,
+    count_extra,
+    direction="end",
+    max_degree=4,
+    circular_center=None,
+    *,
+    adaptive_window=True,
+):
+    """Extrapolate motion tracking values (PhosCity Extrapolate Tracking equivalent)
+    using LOOCV polynomial regression with recursive window shrinkage on camera-cut/turn shifts.
+    """
+    np = _numpy()
+    fr = np.asarray(frames, dtype=float)
+    val = np.asarray(values, dtype=float)
+    if len(fr) < 3 or len(fr) != len(val):
+        raise ValueError("Need at least 3 paired (frame, value) observations to extrapolate")
+    n_extra = max(1, int(count_extra))
+    step = float(np.median(np.diff(fr))) if len(fr) > 1 else 1.0
+
+    if direction == "start":
+        target_frames = np.array([fr[0] - (n_extra - i) * step for i in range(n_extra)])
+    else:
+        target_frames = np.array([fr[-1] + (i + 1) * step for i in range(n_extra)])
+
+    cur_fr, cur_val = fr, val
+    best_deg, best_score = _loocv_poly_fit(cur_fr, cur_val, max_degree)
+    best_rmse = math.sqrt(max(0.0, best_score))
+    if adaptive_window:
+        # PhosCity ExtrapolateTracking.moon: drop farther half recursively when RMSE >= 0.003 and n >= 15
+        while best_rmse >= 0.003 and len(cur_fr) >= 15:
+            half = len(cur_fr) // 2
+            cand_fr = cur_fr[: len(cur_fr) - half] if direction == "start" else cur_fr[half:]
+            cand_val = cur_val[: len(cur_val) - half] if direction == "start" else cur_val[half:]
+            if len(cand_fr) < 4:
+                break
+            c_deg, c_score = _loocv_poly_fit(cand_fr, cand_val, max_degree)
+            c_rmse = math.sqrt(max(0.0, c_score))
+            if c_rmse < best_rmse:
+                cur_fr, cur_val = cand_fr, cand_val
+                best_deg, best_score, best_rmse = c_deg, c_score, c_rmse
+            else:
+                break
+
+    poly_final = np.polyfit(cur_fr, cur_val, best_deg)
     extrapolated_vals = np.polyval(poly_final, target_frames)
+    confidence = "VERY_LOW" if best_rmse > 5.0 else ("LOW" if best_rmse > 0.2 else "HIGH")
 
     return {
         "direction": direction,
         "selected_polynomial_degree": best_deg,
         "cross_validation_mse": round(best_score, 5),
+        "cross_validation_rmse": round(best_rmse, 5),
+        "window_used_samples": int(len(cur_fr)),
+        "confidence": confidence,
         "target_frames": [round(float(f), 2) for f in target_frames],
         "extrapolated_values": [round(float(v), 3) for v in extrapolated_vals]
     }
@@ -2278,6 +2364,9 @@ def main(argv=None):
     p_quad.add_argument('--quad', nargs=8, type=float, required=True, metavar=('TLX', 'TLY', 'TRX', 'TRY', 'BRX', 'BRY', 'BLX', 'BLY'))
     p_quad.add_argument('--ref-size', nargs=2, type=float, default=[200.0, 100.0], metavar=('W', 'H'))
     p_quad.add_argument('--org', nargs=2, type=float, metavar=('OX', 'OY'))
+    p_quad.add_argument('--org-mode', choices=['centroid', 'zero_fax'], default='centroid', help='Auto \\org placement mode when --org is omitted (zero_fax = arch.Perspective orgMode=3)')
+    p_quad.add_argument('--play-res-y', type=float, default=None, help='Optional PlayResY for LayoutResY focal-distance scaling')
+    p_quad.add_argument('--layout-res-y', type=float, default=None, help='Optional LayoutResY for LayoutResY focal-distance scaling')
     p_quad.add_argument('--camera-dist', type=float, default=312.5)
     p_quad.add_argument('--output', help='Optional output JSON path')
 
@@ -2544,8 +2633,8 @@ def main(argv=None):
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'motion_studio.py quad-to-ass3d',
             'required_args': ['--quad'],
-            'optional_flags': ['--ref-size', '--org', '--camera-dist', '--output', '--compact'],
-            'minimal_example': 'python3 scripts/motion_studio.py quad-to-ass3d --quad 100 100 300 100 320 220 90 210 --ref-size 200 100',
+            'optional_flags': ['--ref-size', '--org', '--org-mode', '--play-res-y', '--layout-res-y', '--camera-dist', '--output', '--compact'],
+            'minimal_example': 'python3 scripts/motion_studio.py quad-to-ass3d --quad 100 100 300 100 320 220 90 210 --ref-size 200 100 --org-mode zero_fax',
         },
         'text-to-shape': {
             'schema': 'ass-studio.cli-schema.v1',
@@ -2646,7 +2735,16 @@ def main(argv=None):
             agent_io.emit_json(payload, compact=args.compact, report_path=getattr(args, 'output', None))
         elif args.command == 'quad-to-ass3d':
             q = [args.quad[0:2], args.quad[2:4], args.quad[4:6], args.quad[6:8]]
-            res = solve_ass_perspective_quad(q, ref_w=args.ref_size[0], ref_h=args.ref_size[1], org_xy=args.org, camera_dist=args.camera_dist)
+            res = solve_ass_perspective_quad(
+                q,
+                ref_w=args.ref_size[0],
+                ref_h=args.ref_size[1],
+                org_xy=args.org,
+                camera_dist=args.camera_dist,
+                org_mode=args.org_mode,
+                play_res_y=args.play_res_y,
+                layout_res_y=args.layout_res_y,
+            )
             if getattr(args, 'output', None):
                 out_p = Path(args.output).resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)

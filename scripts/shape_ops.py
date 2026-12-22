@@ -2024,6 +2024,192 @@ def _emit_json(payload: dict, output: str | None, compact: bool = False) -> None
         agent_io.emit_json(payload, compact=compact)
 
 
+def round_corners(
+    drawing: str,
+    radius: float,
+    *,
+    mode: str = "absolute",
+    p_scale: int = 1,
+    precision: int = 2,
+) -> dict:
+    """Round or chamfer polygon corners of an ASS drawing (ILL RoundingPath port).
+    Clamps tangent length to min(len1, len2)/2 so oversized radii never self-intersect.
+    """
+    if mode not in ("absolute", "relative", "chamfer"):
+        raise ValueError(f"Unsupported round-corners mode: {mode!r}")
+    r_val = float(radius)
+    if r_val < 0:
+        raise ValueError("radius must be non-negative")
+    scale_mul = float(1 << (int(p_scale) - 1))
+    polys = drawing_to_polygons(drawing, p_scale=p_scale)
+    if not polys:
+        raise ValueError("No valid polygon contours found in drawing")
+    parts: list[str] = []
+    rounded_vertices = 0
+    for ring in polys:
+        pts = list(ring)
+        if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
+            pts.pop()
+        n = len(pts)
+        if n < 3:
+            continue
+        contour_cmds: list[str] = []
+        first_pt: tuple[float, float] | None = None
+        for i in range(n):
+            p_prev = pts[(i - 1) % n]
+            p_curr = pts[i]
+            p_next = pts[(i + 1) % n]
+            v1x, v1y = p_prev[0] - p_curr[0], p_prev[1] - p_curr[1]
+            v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+            len1 = math.hypot(v1x, v1y)
+            len2 = math.hypot(v2x, v2y)
+            if len1 < 1e-6 or len2 < 1e-6:
+                continue
+            u1x, u1y = v1x / len1, v1y / len1
+            u2x, u2y = v2x / len2, v2y / len2
+            cos_a = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
+            ang = math.acos(cos_a)
+            if r_val == 0.0 or ang < 1e-3 or abs(math.pi - ang) < 1e-3:
+                px, py = p_curr[0] * scale_mul, p_curr[1] * scale_mul
+                if first_pt is None:
+                    first_pt = (px, py)
+                    contour_cmds.append(f"m {fmt_num(px, precision)} {fmt_num(py, precision)}")
+                else:
+                    contour_cmds.append(f"l {fmt_num(px, precision)} {fmt_num(py, precision)}")
+                continue
+            tan_half = abs(math.tan(ang / 2.0))
+            if mode == "relative":
+                seg = min(len1, len2) * min(0.5, r_val)
+            else:
+                seg = min(r_val / max(1e-9, tan_half), min(len1, len2) * 0.5)
+            psx, psy = (p_curr[0] + u1x * seg) * scale_mul, (p_curr[1] + u1y * seg) * scale_mul
+            pex, pey = (p_curr[0] + u2x * seg) * scale_mul, (p_curr[1] + u2y * seg) * scale_mul
+            if first_pt is None:
+                first_pt = (psx, psy)
+                contour_cmds.append(f"m {fmt_num(psx, precision)} {fmt_num(psy, precision)}")
+            else:
+                contour_cmds.append(f"l {fmt_num(psx, precision)} {fmt_num(psy, precision)}")
+            if mode == "chamfer":
+                contour_cmds.append(f"l {fmt_num(pex, precision)} {fmt_num(pey, precision)}")
+            else:
+                arc_ang = math.pi - ang
+                r_eff = seg * tan_half
+                k = 0.551915024494 if abs(arc_ang - math.pi / 2.0) < 1e-4 else (4.0 / 3.0) * math.tan(arc_ang / 4.0)
+                handle = r_eff * k * scale_mul
+                c1x, c1y = psx - u1x * handle, psy - u1y * handle
+                c2x, c2y = pex - u2x * handle, pey - u2y * handle
+                contour_cmds.append(
+                    f"b {fmt_num(c1x, precision)} {fmt_num(c1y, precision)} "
+                    f"{fmt_num(c2x, precision)} {fmt_num(c2y, precision)} "
+                    f"{fmt_num(pex, precision)} {fmt_num(pey, precision)}"
+                )
+            rounded_vertices += 1
+        if contour_cmds:
+            parts.append(" ".join(contour_cmds))
+    return {
+        "schema": "ass-studio.round-corners.v1",
+        "mode": mode,
+        "radius": r_val,
+        "p_scale": int(p_scale),
+        "contours": len(parts),
+        "rounded_vertices": rounded_vertices,
+        "drawing": " ".join(parts),
+    }
+
+
+def _bezier_ellipse_cmd(cx: float, cy: float, rx: float, ry: float, *, reverse: bool = False, precision: int = 2) -> str:
+    k = 0.5522847498
+    kx, ky = rx * k, ry * k
+    if not reverse:
+        # Clockwise in screen Y-down coordinates
+        pts = [
+            ((cx, cy - ry), (cx + kx, cy - ry), (cx + rx, cy - ky), (cx + rx, cy)),
+            ((cx + rx, cy), (cx + rx, cy + ky), (cx + kx, cy + ry), (cx, cy + ry)),
+            ((cx, cy + ry), (cx - kx, cy + ry), (cx - rx, cy + ky), (cx - rx, cy)),
+            ((cx - rx, cy), (cx - rx, cy - ky), (cx - kx, cy - ry), (cx, cy - ry)),
+        ]
+    else:
+        # Counter-clockwise (opposite winding hole for libass nonzero rule)
+        pts = [
+            ((cx, cy - ry), (cx - kx, cy - ry), (cx - rx, cy - ky), (cx - rx, cy)),
+            ((cx - rx, cy), (cx - rx, cy + ky), (cx - kx, cy + ry), (cx, cy + ry)),
+            ((cx, cy + ry), (cx + kx, cy + ry), (cx + rx, cy + ky), (cx + rx, cy)),
+            ((cx + rx, cy), (cx + rx, cy - ky), (cx + kx, cy - ry), (cx, cy - ry)),
+        ]
+    sx, sy = pts[0][0]
+    cmds = [f"m {fmt_num(sx, precision)} {fmt_num(sy, precision)}"]
+    for _, c1, c2, p2 in pts:
+        cmds.append(
+            f"b {fmt_num(c1[0], precision)} {fmt_num(c1[1], precision)} "
+            f"{fmt_num(c2[0], precision)} {fmt_num(c2[1], precision)} "
+            f"{fmt_num(p2[0], precision)} {fmt_num(p2[1], precision)}"
+        )
+    return " ".join(cmds)
+
+
+def vector_gradient(
+    mode: str = "box",
+    *,
+    width: float = 200.0,
+    height: float = 100.0,
+    steps: int = 8,
+    direction: str = "vertical",
+    precision: int = 2,
+) -> dict:
+    """Generate single-layer triangular-sum vector blur gradient (PhosCity VectorGradient port).
+    Spaces bars/rings with arithmetic widths [N..1] and gaps [1..N] so \blur yields a linear alpha ramp.
+    """
+    if mode not in ("box", "rings"):
+        raise ValueError(f"Unsupported vector-gradient mode: {mode!r}")
+    n = int(steps)
+    if n < 1 or width <= 0 or height <= 0:
+        raise ValueError("steps >= 1 and width, height > 0 are required")
+    tri_sum = n * (n + 1) / 2.0
+    parts: list[str] = []
+    if mode == "box":
+        if direction not in ("vertical", "horizontal"):
+            raise ValueError(f"Unsupported direction: {direction!r}")
+        span = float(height) if direction == "vertical" else float(width)
+        scale = (span / 2.0) / tri_sum
+        cursor = 0.0
+        for i in range(n):
+            bar = (n - i) * scale
+            gap = (i + 1) * scale
+            if direction == "vertical":
+                x0, y0, x1, y1 = 0.0, cursor, float(width), cursor + bar
+            else:
+                x0, y0, x1, y1 = cursor, 0.0, cursor + bar, float(height)
+            parts.append(
+                f"m {fmt_num(x0, precision)} {fmt_num(y0, precision)} "
+                f"l {fmt_num(x1, precision)} {fmt_num(y0, precision)} "
+                f"{fmt_num(x1, precision)} {fmt_num(y1, precision)} "
+                f"{fmt_num(x0, precision)} {fmt_num(y1, precision)}"
+            )
+            cursor += bar + gap
+    else:
+        cx, cy = float(width) / 2.0, float(height) / 2.0
+        scale_x = (cx / 2.0) / tri_sum
+        scale_y = (cy / 2.0) / tri_sum
+        rx_cur, ry_cur = cx, cy
+        for i in range(n):
+            bx, by = (n - i) * scale_x, (n - i) * scale_y
+            gx, gy = (i + 1) * scale_x, (i + 1) * scale_y
+            inner_rx, inner_ry = max(0.0, rx_cur - bx), max(0.0, ry_cur - by)
+            parts.append(_bezier_ellipse_cmd(cx, cy, rx_cur, ry_cur, reverse=False, precision=precision))
+            if inner_rx > 1e-3 and inner_ry > 1e-3:
+                parts.append(_bezier_ellipse_cmd(cx, cy, inner_rx, inner_ry, reverse=True, precision=precision))
+            rx_cur, ry_cur = max(0.0, inner_rx - gx), max(0.0, inner_ry - gy)
+    return {
+        "schema": "ass-studio.vector-gradient.v1",
+        "mode": mode,
+        "direction": direction if mode == "box" else "radial",
+        "steps": n,
+        "width": float(width),
+        "height": float(height),
+        "drawing": " ".join(parts),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Geometry and wipe primitives for ASS vector drawings (P1.2 + P2.1)."
@@ -2129,6 +2315,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_stk.add_argument("--precision", type=int, default=2)
     p_stk.add_argument("--output", help="Optional output JSON path")
 
+    p_rc = sub.add_parser("round-corners", help="Round or chamfer ASS polygon corners with safe tangent clamping (ILL RoundingPath)")
+    p_rc.add_argument("--drawing", required=True, help="ASS drawing string")
+    p_rc.add_argument("--radius", type=float, required=True, help="Corner radius in px (or 0..0.5 ratio for relative mode)")
+    p_rc.add_argument("--mode", choices=["absolute", "relative", "chamfer"], default="absolute")
+    p_rc.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
+    p_rc.add_argument("--precision", type=int, default=2)
+    p_rc.add_argument("--output", help="Optional output JSON path")
+
+    p_vg = sub.add_parser("vector-gradient", help="Generate single-layer triangular-sum vector blur gradient (PhosCity VectorGradient)")
+    p_vg.add_argument("--mode", choices=["box", "rings"], default="box")
+    p_vg.add_argument("--width", type=float, default=200.0)
+    p_vg.add_argument("--height", type=float, default=100.0)
+    p_vg.add_argument("--steps", type=int, default=8)
+    p_vg.add_argument("--direction", choices=["vertical", "horizontal"], default="vertical")
+    p_vg.add_argument("--precision", type=int, default=2)
+    p_vg.add_argument("--output", help="Optional output JSON path")
+
     agent_io = _get_agent_io()
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
@@ -2197,6 +2400,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             "required_args": ["--drawing", "--width"],
             "optional_flags": ["--join", "--end", "--p-scale", "--precision", "--output", "--compact"],
             "minimal_example": 'python3 scripts/shape_ops.py stroke-to-outline --drawing "m 0 0 l 100 0" --width 6 --compact',
+        },
+        "round-corners": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py round-corners",
+            "required_args": ["--drawing", "--radius"],
+            "optional_flags": ["--mode", "--p-scale", "--precision", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py round-corners --drawing "m 0 0 l 100 0 100 50 0 50" --radius 10 --compact',
+        },
+        "vector-gradient": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py vector-gradient",
+            "required_args": [],
+            "optional_flags": ["--mode", "--width", "--height", "--steps", "--direction", "--precision", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py vector-gradient --mode box --width 200 --height 100 --steps 8 --compact',
         },
     }
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2304,6 +2521,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 join_type=args.join,
                 end_type=args.end,
                 p_scale=args.p_scale,
+                precision=args.precision,
+            )
+        elif args.command == "round-corners":
+            result = round_corners(
+                args.drawing,
+                radius=args.radius,
+                mode=args.mode,
+                p_scale=args.p_scale,
+                precision=args.precision,
+            )
+        elif args.command == "vector-gradient":
+            result = vector_gradient(
+                mode=args.mode,
+                width=args.width,
+                height=args.height,
+                steps=args.steps,
+                direction=args.direction,
                 precision=args.precision,
             )
         else:

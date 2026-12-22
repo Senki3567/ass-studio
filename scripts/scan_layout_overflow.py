@@ -80,6 +80,13 @@ class LibassScanner:
         self.lib = self.a.ass_library_init()
         if not self.lib:
             raise RuntimeError('Cannot initialize libass library')
+        self._msg_cb_ref = None
+        if hasattr(self.a, 'ass_set_message_cb'):
+            _msg_cb_t = C.CFUNCTYPE(None, C.c_int, C.c_char_p, C.c_void_p, C.c_void_p)
+            self.a.ass_set_message_cb.argtypes = [C.c_void_p, _msg_cb_t, C.c_void_p]
+            self.a.ass_set_message_cb.restype = None
+            self._msg_cb_ref = _msg_cb_t(lambda _lvl, _fmt, _args, _data: None)
+            self.a.ass_set_message_cb(self.lib, self._msg_cb_ref, None)
         self.renderer = None
         try:
             self.renderer = self.a.ass_renderer_init(self.lib)

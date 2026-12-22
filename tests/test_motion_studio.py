@@ -586,6 +586,40 @@ class MotionStudioTests(unittest.TestCase):
         self.assertAlmostEqual(multi["total_length"], 100.0, places=3)
         self.assertAlmostEqual(multi["subpaths"][1]["total_length"], 50.0, places=3)
 
+    def test_quad_to_ass3d_zero_fax_org_and_layout_res_scaling(self):
+        # Asymmetric perspective trapezoid: centroid org leaves non-zero fax, zero_fax drives fax -> 0.
+        quad = [[200.0, 180.0], [580.0, 210.0], [640.0, 440.0], [160.0, 400.0]]
+        sol_c = motion_studio.solve_ass_perspective_quad(quad, org_mode="centroid")
+        sol_z = motion_studio.solve_ass_perspective_quad(quad, org_mode="zero_fax")
+        self.assertEqual(sol_z["org_mode"], "zero_fax")
+        self.assertLess(abs(sol_z["fax"]), 1e-2)
+        self.assertLessEqual(abs(sol_z["fax"]), abs(sol_c["fax"]) + 1e-6)
+        self.assertLess(sol_z["max_corner_error_px"], 1.5)
+
+        # LayoutResY scaling (PlayResY=720 vs LayoutResY=1080 scales focal distance by 720/1080).
+        sol_scaled = motion_studio.solve_ass_perspective_quad(
+            quad, org_mode="centroid", play_res_y=720.0, layout_res_y=1080.0
+        )
+        self.assertAlmostEqual(sol_scaled["camera_dist_effective"], sol_c["camera_dist_effective"] * (720.0 / 1080.0), delta=1e-2)
+
+    def test_extrapolate_tracking_adaptive_window_shrinkage(self):
+        # First 15 frames static at x=100, then last 15 frames moving linearly x = 100 + 8*(t-15).
+        # Adaptive window shrinkage should drop the stale static half and predict future frames accurately.
+        frames = list(range(30))
+        values = [100.0 if i < 15 else 100.0 + 8.0 * (i - 15) for i in frames]
+        res_adapt = motion_studio.extrapolate_tracking_series(
+            frames, values, count_extra=2, direction="end", adaptive_window=True
+        )
+        res_full = motion_studio.extrapolate_tracking_series(
+            frames, values, count_extra=2, direction="end", adaptive_window=False
+        )
+        self.assertLess(res_adapt["window_used_samples"], len(frames))
+        self.assertIn(res_adapt["confidence"], ("HIGH", "LOW", "VERY_LOW"))
+        pred_adapt = res_adapt["extrapolated_values"][0]
+        pred_full = res_full["extrapolated_values"][0]
+        # True linear continuation at frame 30 is 100 + 8 * 15 = 220.0.
+        self.assertLess(abs(pred_adapt - 220.0), abs(pred_full - 220.0))
+
 
 if __name__ == '__main__':
     unittest.main()

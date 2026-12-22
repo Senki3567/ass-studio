@@ -401,6 +401,43 @@ class BooleanTests(unittest.TestCase):
         self.assertEqual(res["backend"], "shapely")
         self.assertEqual(orient_calls, [1.0])
 
+    def test_round_corners_absolute_clamping_chamfer_and_relative(self):
+        sq = "m 0 0 l 100 0 100 100 0 100"
+        # Oversized radius (80 on 100px edges) must clamp cleanly to 50 and emit Bezier curves.
+        r_abs = shape_ops.round_corners(sq, radius=80.0, mode="absolute")
+        self.assertIn("b ", r_abs["drawing"])
+        self.assertEqual(r_abs["rounded_vertices"], 4)
+        self.assertIn("m 0 50 ", r_abs["drawing"])
+
+        # Chamfer emits only straight lines (no Bezier curves).
+        r_ch = shape_ops.round_corners(sq, radius=15.0, mode="chamfer")
+        self.assertNotIn("b ", r_ch["drawing"])
+        self.assertEqual(r_ch["rounded_vertices"], 4)
+
+        # Relative mode (25% of edge length) rounds all 4 corners cleanly.
+        r_rel = shape_ops.round_corners(sq, radius=25.0, mode="relative")
+        self.assertIn("b ", r_rel["drawing"])
+        self.assertEqual(r_rel["rounded_vertices"], 4)
+
+    def test_vector_gradient_box_and_rings(self):
+        # Vertical box gradient: N*(N+1)/2 width sum with exact span.
+        vg_v = shape_ops.vector_gradient(mode="box", width=200, height=100, steps=10, direction="vertical")
+        self.assertEqual(vg_v["steps"], 10)
+        self.assertEqual(vg_v["drawing"].count("m "), 10)
+        self.assertEqual(vg_v["width"], 200.0)
+        self.assertEqual(vg_v["height"], 100.0)
+
+        # Horizontal box gradient.
+        vg_h = shape_ops.vector_gradient(mode="box", width=200, height=100, steps=8, direction="horizontal")
+        self.assertEqual(vg_h["steps"], 8)
+        self.assertEqual(vg_h["drawing"].count("m "), 8)
+
+        # Rings mode: nested opposite-winding Bezier ellipses (2 subpaths per ring).
+        vg_r = shape_ops.vector_gradient(mode="rings", width=120, height=120, steps=5)
+        self.assertEqual(vg_r["steps"], 5)
+        self.assertIn("b ", vg_r["drawing"])
+        self.assertEqual(vg_r["drawing"].count("m "), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

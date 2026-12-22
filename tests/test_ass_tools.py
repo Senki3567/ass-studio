@@ -431,3 +431,96 @@ Dialogue: 0,0:00:02.00,0:00:04.00,InstalledFont,A,0,0,0,,ABC
         self.assertEqual(by_family["NoSuchFamilyXYZ999"]["status"], "unverified_or_missing_in_font_dir")
         self.assertEqual(by_family["TestRealFont"]["status"], "ok")
         self.assertEqual(by_family["TestRealFont"]["matched_sources"], ["fc-match:TestRealFont.ttf"])
+
+    def test_wave1_community_lint_fixes(self):
+        import subprocess
+
+        # 1. No-op \fad(0,0) on FBF should NOT trigger fbf_restart_tag, whereas \fad(10,0) SHOULD.
+        fbf_noop = [
+            f"Dialogue: 0,0:00:0{i//10}.{i%10*4:02d},0:00:0{(i+1)//10}.{(i+1)%10*4:02d},Default,Sign,0,0,0,,{{\\pos({100+i},200)\\fad(0,0)}}A"
+            for i in range(6)
+        ]
+        rep_noop = ass_tools.lint_document_tags(self._doc(*fbf_noop))
+        codes_noop = [iss["issue"] for f in rep_noop["findings"] for iss in f["issues"]]
+        self.assertNotIn("fbf_restart_tag", codes_noop)
+
+        fbf_real = [
+            f"Dialogue: 0,0:00:0{i//10}.{i%10*4:02d},0:00:0{(i+1)//10}.{(i+1)%10*4:02d},Default,Sign,0,0,0,,{{\\pos({100+i},200)\\fad(10,0)}}A"
+            for i in range(6)
+        ]
+        rep_real = ass_tools.lint_document_tags(self._doc(*fbf_real))
+        codes_real = [iss["issue"] for f in rep_real["findings"] for iss in f["issues"]]
+        self.assertIn("fbf_restart_tag", codes_real)
+
+        # 2. Bare argument-less numeric tag (e.g. \blur before \bord0) triggers empty_numeric_tag_arg warning.
+        doc_empty = self._doc("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\blur0.8\\blur\\bord0}Test")
+        rep_empty = ass_tools.lint_document_tags(doc_empty)
+        codes_empty = [iss["issue"] for f in rep_empty["findings"] for iss in f["issues"]]
+        self.assertIn("empty_numeric_tag_arg", codes_empty)
+
+        # 3. Unrelated lyric lines with different visible text should NOT trigger move_velocity_jump.
+        doc_lyrics = self._doc(
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Default,ED,0,0,0,,{\\move(100,100,120,100)}First lyric line",
+            "Dialogue: 0,0:00:02.00,0:00:04.00,Default,ED,0,0,0,,{\\move(120,100,900,100)}Second unrelated lyric",
+        )
+        rep_lyrics = ass_tools.lint_document_tags(doc_lyrics)
+        codes_lyrics = [iss["issue"] for f in rep_lyrics["findings"] for iss in f["issues"]]
+        self.assertNotIn("move_velocity_jump", codes_lyrics)
+
+        # 4. Advisory-only findings should NOT fail `lint-tags --strict` (exit code 0).
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "advisory_only.ass"
+            doc_adv = self._doc(
+                "Dialogue: 0,0:00:00.00,0:00:02.00,Default,ED,0,0,0,,{\\move(100,100,120,100)}Same",
+                "Dialogue: 0,0:00:02.00,0:00:04.00,Default,ED,0,0,0,,{\\move(120,100,900,100)}Same",
+            )
+            p.write_bytes(doc_adv.serialize())
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "ass_tools.py"), "lint-tags", str(p), "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            data = json.loads(proc.stdout)
+            all_issues = [iss for f in data["findings"] for iss in f["issues"]]
+            self.assertIn("move_velocity_jump", [iss["issue"] for iss in all_issues])
+            self.assertTrue(all(iss.get("advisory") for iss in all_issues))
+
+        # 5. Empty \clip() / \iclip() and inverted \t(t1 > t2) trigger warnings (mined from SobsPlease/Commie).
+        doc_clip_t = self._doc(
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\clip()\\t(905,0,1,\\c&HFFEC8D&)}Test",
+            "Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\t(190,190,\\c&HFFFFFF&)}ValidSnap",
+        )
+        rep_ct = ass_tools.lint_document_tags(doc_clip_t)
+        codes_ct = [iss["issue"] for f in rep_ct["findings"] for iss in f["issues"]]
+        self.assertIn("empty_clip_arg", codes_ct)
+        self.assertIn("inverted_t_interval", codes_ct)
+        self.assertEqual(rep_ct["events_with_issues_count"], 1)  # \t(190,190,...) equal t1==t2 is valid snap
+
+    def test_round3_redos_and_community_lint_rules(self):
+        import time
+
+        # 1. Unclosed \t( with long payload and nested parens must NOT ReDoS (< 0.2s) and flags unclosed_transform_tag.
+        unclosed = (
+            "{\\bord1\\shad0\\blur4\\3c&HF3C98B&\\frz205\\move(353,28,249,-36)"
+            "\\t(0,1650,0.2,\\fscx102\\fscy102\\frx-2094\\fry-1901\\frz-2411\\fad(0,200)\\p1}m 0 0 l 7 8"
+        )
+        t0 = time.perf_counter()
+        res = ass_tools.lint_event_text(unclosed)
+        dt = time.perf_counter() - t0
+        self.assertLess(dt, 0.2, f"Unclosed \\t( took {dt:.3f}s (possible ReDoS)")
+        self.assertIn("unclosed_transform_tag", [i["issue"] for i in res["issues"]])
+
+        # 2. Parenthesized scalar numeric tag (e.g. \fsp(25.7,1) mined from Fusoku Subs) triggers warning.
+        res_par = ass_tools.lint_event_text("{\\blur0.8\\fsp(25.7,1)\\fs120}KO")
+        self.assertIn("parenthesized_scalar_arg", [i["issue"] for i in res_par["issues"]])
+
+        # 3. Malformed hex color/alpha tags missing H (\3a&85&, \alpha&FF&) or double & (&H85&&) trigger warning.
+        res_hex = ass_tools.lint_event_text("{\\3a&85&\\alpha&FF&\\c&H123456&&}Title")
+        hex_issues = [i for i in res_hex["issues"] if i["issue"] == "malformed_hex_tag"]
+        self.assertEqual(len(hex_issues), 3)
+
+        # Valid hex color/alpha tags must NOT trigger malformed_hex_tag.
+        res_ok = ass_tools.lint_event_text("{\\3a&H85&\\alpha&HFF&\\c&H123456&}Title")
+        self.assertNotIn("malformed_hex_tag", [i["issue"] for i in res_ok["issues"]])
+
+
