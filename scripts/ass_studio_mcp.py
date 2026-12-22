@@ -47,20 +47,21 @@ _MAX_ERR_OUTPUT_CHARS = 4000
 
 TOOL_CATALOG: dict[str, dict[str, Any]] = {
     "ass_qc": {
-        "description": "Technical QC, series audit, tag lint, timing QC, font audit, diff compare, and environment probe.",
-        "actions": ["qc", "series_qc", "lint_tags", "timing_qc", "font_audit", "compare", "probe_env"],
+        "description": "Technical QC, unified deliver-gate, series audit, tag lint, timing QC, font audit, hostile-style torture, FBF/fold audit, KFX inspect, diff compare, and environment probe.",
+        "actions": ["qc", "deliver_gate", "series_qc", "lint_tags", "timing_qc", "font_audit", "style_torture", "fbf_audit", "kfx_inspect", "compare", "probe_env"],
     },
     "ass_edit": {
-        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, or search/download subtitle archives.",
+        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, run EN-VI sub_align / ocr_worker, or search/download subtitle archives.",
         "actions": [
             "inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf",
             "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds",
+            "sub_align", "ocr_worker",
             "subs_search", "subs_anime", "subs_episode", "subs_download",
         ],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and 1-shot preview burn + 2x ROI crop.",
-        "actions": ["visual_qa", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "preview_burn"],
+        "description": "Visual QA pipeline, pre-typesetting sign-probe, mpv-probe true-color measurement, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and 1-shot preview burn + 2x ROI crop.",
+        "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "preview_burn"],
     },
     "ass_motion": {
         "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, and object_clip.",
@@ -159,7 +160,8 @@ def _truncate_text(text: str, limit: int = _MAX_ERR_OUTPUT_CHARS) -> tuple[str, 
 
 def _run_cli(script_name: str, argv: list[str], *, compact: bool = True, inject_compact_flag: bool = True) -> str:
     script_path = (SCRIPTS_DIR / script_name).resolve()
-    if not script_path.is_file() or script_path.parent != SCRIPTS_DIR.resolve():
+    scripts_root = SCRIPTS_DIR.resolve()
+    if not script_path.is_file() or scripts_root not in script_path.parents:
         return _err_json("missing_script", f"Sibling script not found: {script_name}")
     cmd = [_resolve_cli_python(), str(script_path), *argv]
     if compact and inject_compact_flag:
@@ -235,6 +237,16 @@ def dispatch_ass_qc(
     after_path: str | None = None,
     style_fingerprint: bool = False,
     probe: bool = False,
+    mode: str = "auto",
+    output_profile: str = "candidate-file",
+    paste_out: str | None = None,
+    video_path: str | None = None,
+    times_sec: list[float] | None = None,
+    roi: str | list[int] | None = None,
+    fps: float | None = None,
+    pts_json: str | None = None,
+    verify_render: bool = False,
+    force: bool = False,
     compact: bool = True,
 ) -> str:
     bad = _require_action("ass_qc", action)
@@ -309,6 +321,64 @@ def dispatch_ass_qc(
         for fd in font_dirs or []:
             argv.extend(["--font-dir", fd])
         return _run_cli("ass_tools.py", argv, compact=compact)
+    if action == "deliver_gate":
+        if not ass_path:
+            return _err_json("missing_arg", "ass_path is required for deliver_gate", field_path="$.ass_path")
+        argv = ["deliver-gate", ass_path, "--mode", mode, "--output-profile", output_profile]
+        if paste_out:
+            argv.extend(["--paste-out", paste_out])
+        if compare_baseline:
+            argv.extend(["--baseline", compare_baseline])
+        if allowed_fields:
+            argv.extend(["--allowed-fields", *allowed_fields])
+        for fd in font_dirs or []:
+            argv.extend(["--font-dir", fd])
+        if video_path:
+            argv.extend(["--video", video_path])
+        if times_sec:
+            argv.extend(["--times", *[str(t) for t in times_sec]])
+        roi_s = _coerce_roi_str(roi)
+        if roi_s:
+            argv.extend(["--roi", roi_s])
+        if fps is not None:
+            argv.extend(["--fps", str(fps)])
+        if pts_json:
+            argv.extend(["--pts-json", pts_json])
+        if verify_render:
+            argv.append("--verify-render")
+        if out_dir:
+            argv.extend(["--out-dir", out_dir])
+        if strict:
+            argv.append("--strict")
+        if force:
+            argv.append("--force")
+        return _run_cli("studio_pipeline.py", argv, compact=compact)
+    if action == "style_torture":
+        if not ass_path:
+            return _err_json("missing_arg", "ass_path is required for style_torture", field_path="$.ass_path")
+        argv = ["style-torture", ass_path]
+        if verify_render:
+            argv.append("--verify-render")
+        for fd in font_dirs or []:
+            argv.extend(["--font-dir", fd])
+        if strict:
+            argv.append("--strict")
+        return _run_cli("ass_tools.py", argv, compact=compact)
+    if action == "fbf_audit":
+        if not ass_path:
+            return _err_json("missing_arg", "ass_path is required for fbf_audit", field_path="$.ass_path")
+        argv = ["fbf-audit", ass_path]
+        if fps is not None:
+            argv.extend(["--fps", str(fps)])
+        if pts_json:
+            argv.extend(["--pts-json", pts_json])
+        if strict:
+            argv.append("--strict")
+        return _run_cli("ass_tools.py", argv, compact=compact)
+    if action == "kfx_inspect":
+        if not ass_path:
+            return _err_json("missing_arg", "ass_path is required for kfx_inspect", field_path="$.ass_path")
+        return _run_cli("kfx_inspect.py", [ass_path], compact=compact)
     # compare
     if not before_path or not after_path:
         return _err_json("missing_arg", "before_path and after_path are required for compare", field_path="$.before_path")
@@ -353,6 +423,7 @@ def dispatch_ass_edit(
     eid: int | str | None = None,
     fid: int | str | None = None,
     strict: bool = False,
+    extra_args: list[str] | None = None,
     force: bool = False,
     compact: bool = True,
 ) -> str:
@@ -448,6 +519,16 @@ def dispatch_ass_edit(
             return _err_json("missing_arg", "fid is required for subs_download", field_path="$.fid")
         argv = ["download", str(fid), "--output", output_path or out_dir or "."]
         return _run_cli("typesetting_subs.py", argv, compact=compact)
+    if action == "sub_align":
+        argv = list(extra_args or [])
+        if not argv:
+            return _err_json("missing_arg", "extra_args is required for sub_align (e.g. ['--schema'])", field_path="$.extra_args")
+        return _run_cli("alignment/sub_align.py", argv, compact=compact)
+    if action == "ocr_worker":
+        argv = list(extra_args or [])
+        if not argv:
+            return _err_json("missing_arg", "extra_args is required for ocr_worker (e.g. ['preflight', '--schema'])", field_path="$.extra_args")
+        return _run_cli("ocr_worker.py", argv, compact=compact)
     # optimize
     if not ass_path or not output_path:
         return _err_json("missing_arg", "ass_path and output_path are required for optimize", field_path="$")
@@ -526,6 +607,8 @@ def dispatch_ass_visual(
     patch_radius: int = 2,
     audit_frames: list[int] | str | None = None,
     crop_out: str | None = None,
+    times_sec: list[float] | None = None,
+    expected_color: str | None = None,
     force: bool = False,
     compact: bool = True,
 ) -> str:
@@ -613,6 +696,41 @@ def dispatch_ass_visual(
         if force:
             argv.append("--force")
         return _run_cli("visual_evidence.py", argv, compact=compact)
+    if action == "mpv_probe":
+        if not ass_path or not video_path:
+            return _err_json("missing_arg", "ass_path and video_path are required for mpv_probe", field_path="$")
+        argv = ["mpv-probe", ass_path, "--video", video_path]
+        if times_sec:
+            argv.extend(["--times", *[str(t) for t in times_sec]])
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        if out_dir:
+            argv.extend(["--out-dir", out_dir])
+        if font_dirs:
+            argv.extend(["--font-dir", font_dirs[0]])
+        if expected_color:
+            argv.extend(["--expected-color", expected_color])
+        if force:
+            argv.append("--force")
+        return _run_cli("visual_evidence.py", argv, compact=compact)
+    if action == "sign_probe":
+        frame_tokens = _coerce_str_tokens(frames)
+        if not video_path or not frame_tokens or not out_dir:
+            return _err_json("missing_arg", "video_path, frames, and out_dir are required for sign_probe", field_path="$")
+        argv = ["sign-probe", "--video", video_path, "--frames", *[str(int(f)) for f in frame_tokens], "--out-dir", out_dir, "--tonemap", tonemap]
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        if zoom is not None:
+            argv.extend(["--zoom", str(zoom)])
+        if grid_step:
+            argv.extend(["--grid-step", str(grid_step)])
+        if points:
+            argv.extend(["--points", points])
+        if ass_path:
+            argv.extend(["--ass", ass_path])
+        if force:
+            argv.append("--force")
+        return _run_cli("studio_pipeline.py", argv, compact=compact)
     # preview_burn
     if not ass_path or not video_path or (not out_video and not crop_out):
         return _err_json("missing_arg", "ass_path, video_path, and out_video (or crop_out) are required for preview_burn", field_path="$")

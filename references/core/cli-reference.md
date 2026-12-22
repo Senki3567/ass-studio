@@ -7,8 +7,11 @@
 | Tác vụ phổ biến | Lệnh copy-paste tối thiểu (28/28 entry-point đều hỗ trợ `--schema`, `--compact`, `--force`) |
 |---|---|
 | **QC 1 tập / đa tập** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
+| **Cổng bàn giao 1-lệnh** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --output-profile candidate-file --strict --compact` (hoặc `--output-profile paste-snippet --paste-out paste.txt`) |
+| **Đo sign 1-lệnh trước khi làm** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` |
 | **Visual QA (render + 2×)** | `python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 120 145 --out-dir vqa/ --compact` |
-| **Đo tọa độ & màu ASS** | `python3 scripts/visual_evidence.py ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` |
+| **Đo tọa độ & màu ASS / mpv** | `python3 scripts/visual_evidence.py ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` · `python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi x,y,w,h --compact` |
+| **Kiểm Style độc lập & FBF/Fold** | `python3 scripts/ass_tools.py style-torture sign.ass --verify-render --strict --compact` · `python3 scripts/ass_tools.py fbf-audit sign.ass --fps 23.976 --strict --compact` |
 | **Burn QA Tầng 1 → Tầng 2** | `python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi x,y,w,h --all-unique-sheet qa.png --force --compact` (sau đó zoom 2× chỉ `suspect_frames`: `--audit-frames 57,102 --zoom 2 --crop-out zoom2x.png`) |
 | **Uốn cong Hybrid 85/15** | `surface_warp.py auto-ribbon --export-spline prop.json --select-keyframes` → `surface_warp.py spline-fbf spec.json --output-ass cand.ass --compact` → vá 2–5 frame bằng `--override-frames delta.json` |
 | **Che khuất FBF (`\iclip`)** | `object_clip.py discover` → `object_clip.py segment --backend auto|onnx|color` → `object_clip.py apply --mode iclip` |

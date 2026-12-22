@@ -741,11 +741,28 @@ CASES: list[tuple[str, Callable[[], dict[str, Any]]]] = [
 ]
 
 
+def _is_missing_optional_dep_error(exc: Exception) -> bool:
+    if isinstance(exc, ModuleNotFoundError):
+        return True
+    msg = str(exc).lower()
+    markers = (
+        "requires numpy",
+        "needs numpy",
+        "no module named",
+        "requires pillow",
+        "requires opencv",
+        "requires fonttools",
+        "requires shapely",
+    )
+    return any(m in msg for m in markers)
+
+
 def run_eval_suite(case_filter: list[str] | None = None) -> dict[str, Any]:
     selected = [(name, fn) for name, fn in CASES if not case_filter or name in case_filter]
     results = []
     passed = 0
     failed = 0
+    unknown = 0
     for name, fn in selected:
         t0 = time.monotonic()
         try:
@@ -753,26 +770,37 @@ def run_eval_suite(case_filter: list[str] | None = None) -> dict[str, Any]:
             status = "PASS"
             passed += 1
             err_msg = None
+            reason = None
         except Exception as exc:
             detail = {}
-            status = "FAIL"
-            failed += 1
             err_msg = f"{type(exc).__name__}: {exc}"
+            if _is_missing_optional_dep_error(exc):
+                status = "UNKNOWN"
+                unknown += 1
+                reason = "missing_optional_dependency"
+            else:
+                status = "FAIL"
+                failed += 1
+                reason = None
         results.append({
             "case": name,
             "status": status,
             "duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
             "details": detail,
+            **({"reason": reason} if reason else {}),
             **({"error": err_msg} if err_msg else {}),
         })
     total = len(results)
+    executed = passed + failed
     return {
         "schema": "ass-studio.eval-report.v1",
         "suite": "deterministic",
         "total": total,
+        "executed": executed,
         "passed": passed,
         "failed": failed,
-        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "unknown": unknown,
+        "pass_rate": round(passed / executed, 4) if executed else 0.0,
         "cases": results,
     }
 

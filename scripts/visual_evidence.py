@@ -2170,6 +2170,145 @@ def ruler_crop(
         "samples": samples,
     }
 
+def _parse_ass_bbggrr(color_str: str) -> tuple[int, int, int]:
+    try:
+        import ass_core as _ac
+        return _ac.parse_ass_bbggrr(color_str)
+    except ImportError:
+        s = str(color_str).strip().lstrip('&').rstrip('&')
+        if s.upper().startswith('H'):
+            s = s[1:]
+        if len(s) != 6:
+            raise ValueError(f'Expected 6-hex ASS &HBBGGRR& color, got {color_str!r}')
+        return (int(s[4:6], 16), int(s[2:4], 16), int(s[0:2], 16))
+
+
+def mpv_probe(
+    ass_path: str,
+    video_path: str,
+    *,
+    times_sec: list[float] | None = None,
+    roi: str | None = None,
+    out_dir: str | None = None,
+    font_dir: str | None = None,
+    expected_ass_color: str | None = None,
+    force: bool = False,
+) -> dict:
+    """Render raw vs burned frames via real `mpv --no-config --vo=image` and measure ROI RGB colors."""
+    ass_p = Path(ass_path).resolve()
+    vid_p = Path(video_path).resolve()
+    if not ass_p.is_file():
+        raise FileNotFoundError(f'ASS file not found: {ass_p}')
+    if not vid_p.is_file():
+        raise FileNotFoundError(f'Video file not found: {vid_p}')
+    mpv_bin = shutil.which('mpv')
+    if not mpv_bin:
+        return {
+            'schema': 'ass-studio.mpv-probe.v1',
+            'status': 'UNKNOWN',
+            'reason': 'mpv_not_installed',
+            'ass': str(ass_p),
+            'video': str(vid_p),
+            'hint': 'Install mpv to measure true player colors via mpv --no-config --vo=image (never calibrate mask colors with ffmpeg -vf ass).',
+        }
+    ts_list = [float(t) for t in (times_sec or [0.0])]
+    if not ts_list:
+        ts_list = [0.0]
+    exp_rgb = _parse_ass_bbggrr(expected_ass_color) if expected_ass_color else None
+    parsed_roi = parse_roi(roi) if roi else None
+
+    keep_dir = Path(out_dir).resolve() if out_dir else None
+    if keep_dir is not None:
+        keep_dir.mkdir(parents=True, exist_ok=True)
+
+    samples = []
+    pixel_available = True
+    try:
+        import numpy as _np
+        from PIL import Image as _PILImage
+    except ImportError:
+        _np = None
+        _PILImage = None
+        pixel_available = False
+
+    with tempfile.TemporaryDirectory(prefix='ass_mpv_probe_') as td:
+        td_p = Path(td)
+        for idx, t_sec in enumerate(ts_list):
+            raw_dir = td_p / f'raw_{idx}'
+            burn_dir = td_p / f'burn_{idx}'
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            burn_dir.mkdir(parents=True, exist_ok=True)
+            base_cmd = [
+                mpv_bin, '--no-config', '--no-audio', '--sub-auto=no',
+                '--vo=image', '--vo-image-format=png',
+                f'--start={t_sec:.6f}', '--frames=1',
+            ]
+            raw_cmd = base_cmd + ['--sid=no', f'--vo-image-outdir={raw_dir}', str(vid_p)]
+            burn_cmd = base_cmd + [f'--sub-file={ass_p}', f'--vo-image-outdir={burn_dir}']
+            if font_dir:
+                burn_cmd.append(f'--sub-fonts-dir={Path(font_dir).resolve()}')
+            burn_cmd.append(str(vid_p))
+            subprocess.run(raw_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            subprocess.run(burn_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            raw_pngs = sorted(raw_dir.glob('*.png'))
+            burn_pngs = sorted(burn_dir.glob('*.png'))
+            if not raw_pngs or not burn_pngs:
+                raise RuntimeError(f'mpv did not emit PNG frames at t={t_sec}s')
+            raw_img_p = raw_pngs[0]
+            burn_img_p = burn_pngs[0]
+            saved_raw = None
+            saved_burn = None
+            if keep_dir is not None:
+                saved_raw = keep_dir / f'mpv_raw_{idx:03d}_{int(round(t_sec*1000))}ms.png'
+                saved_burn = keep_dir / f'mpv_burn_{idx:03d}_{int(round(t_sec*1000))}ms.png'
+                if (saved_raw.exists() or saved_burn.exists()) and not force:
+                    raise FileExistsError(f'Output PNG already exists in {keep_dir} (pass --force to overwrite)')
+                shutil.copy2(raw_img_p, saved_raw)
+                shutil.copy2(burn_img_p, saved_burn)
+            entry = {
+                'time_sec': round(t_sec, 6),
+                'raw_png': str(saved_raw) if saved_raw else None,
+                'burn_png': str(saved_burn) if saved_burn else None,
+            }
+            if pixel_available:
+                im_raw = _PILImage.open(raw_img_p).convert('RGB')
+                im_burn = _PILImage.open(burn_img_p).convert('RGB')
+                arr_raw = _np.asarray(im_raw, dtype=_np.float32)
+                arr_burn = _np.asarray(im_burn, dtype=_np.float32)
+                if parsed_roi is not None:
+                    x0, y0, w, h = parsed_roi
+                    arr_raw = arr_raw[y0:y0 + h, x0:x0 + w]
+                    arr_burn = arr_burn[y0:y0 + h, x0:x0 + w]
+                raw_med = [round(float(v), 2) for v in _np.median(arr_raw.reshape(-1, 3), axis=0)]
+                burn_med = [round(float(v), 2) for v in _np.median(arr_burn.reshape(-1, 3), axis=0)]
+                delta_med = [round(burn_med[c] - raw_med[c], 2) for c in range(3)]
+                mae = round(float(_np.mean(_np.abs(arr_burn - arr_raw))), 3)
+                entry.update({
+                    'raw_median_rgb': raw_med,
+                    'raw_ass_color': f'&H{int(round(raw_med[2])):02X}{int(round(raw_med[1])):02X}{int(round(raw_med[0])):02X}&',
+                    'burn_median_rgb': burn_med,
+                    'burn_ass_color': f'&H{int(round(burn_med[2])):02X}{int(round(burn_med[1])):02X}{int(round(burn_med[0])):02X}&',
+                    'delta_median_rgb': delta_med,
+                    'roi_mae_rgb': mae,
+                })
+                if exp_rgb is not None:
+                    entry['expected_rgb'] = list(exp_rgb)
+                    entry['burn_vs_expected_rgb'] = [round(burn_med[c] - exp_rgb[c], 2) for c in range(3)]
+            else:
+                entry['pixel_metrics_status'] = 'UNKNOWN'
+                entry['pixel_metrics_reason'] = 'numpy_or_pillow_missing'
+            samples.append(entry)
+    return {
+        'schema': 'ass-studio.mpv-probe.v1',
+        'status': 'PASS' if pixel_available else 'UNKNOWN',
+        'renderer': 'mpv --no-config --vo=image',
+        'ass': str(ass_p),
+        'video': str(vid_p),
+        'roi': list(parsed_roi) if parsed_roi else None,
+        'samples': samples,
+    }
+
+
 def main(argv=None):
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     norm_argv = _normalize_compare_roi_argv(raw_argv)
@@ -2256,6 +2395,16 @@ def main(argv=None):
     rc.add_argument('--patch-radius',type=int,default=2,help='Median patch radius in px around each sample point (default 2)')
     rc.add_argument('--output',required=True,help='Output ruler PNG path')
     rc.add_argument('--force',action='store_true')
+
+    mp=commands.add_parser('mpv-probe',help='Measure true player ROI RGB colors via mpv --no-config --vo=image (avoids ffmpeg 601/709 mask shift)')
+    mp.add_argument('ass',help='Path to .ass file')
+    mp.add_argument('--video',required=True,help='Source video path')
+    mp.add_argument('--times',type=float,nargs='+',default=[0.0],help='Timestamps in seconds to render and measure')
+    mp.add_argument('--roi',default=None,metavar='X,Y,W,H',help='Optional ROI x,y,w,h for RGB measurement')
+    mp.add_argument('--out-dir',default=None,help='Optional directory to save raw & mpv-burned PNGs')
+    mp.add_argument('--font-dir',default=None,help='Optional font directory passed to mpv --sub-fonts-dir')
+    mp.add_argument('--expected-color',default=None,help='Optional target ASS &HBBGGRR& color to diff against mpv-burned ROI median')
+    mp.add_argument('--force',action='store_true')
 
     scripts_dir=str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -2357,6 +2506,13 @@ def main(argv=None):
             'optional_flags': ['--roi', '--zoom', '--grid-step', '--points', '--sample-points', '--patch-radius', '--force', '--compact'],
             'minimal_example': 'python3 scripts/visual_evidence.py ruler-crop frame_0001.png --roi 1475,0,175,270 --zoom 3 --points "1610,20;1750,20" --output ruler.png --force --compact',
         },
+        'mpv-probe': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'visual_evidence.py mpv-probe',
+            'required_args': ['ass', '--video'],
+            'optional_flags': ['--times', '--roi', '--out-dir', '--font-dir', '--expected-color', '--force', '--compact'],
+            'minimal_example': 'python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi 100,80,200,100 --compact',
+        },
     }
     _ve_tail = norm_argv[1:]
     if norm_argv and '--schema' in norm_argv and set(norm_argv).issubset({'--schema', '--compact'}):
@@ -2409,6 +2565,11 @@ def main(argv=None):
         elif args.command=='ruler-crop':
             report=ruler_crop(args.image,args.output,roi=args.roi,zoom=args.zoom,grid_step=args.grid_step,
                               sample_points=args.sample_points,patch_radius=args.patch_radius,force=args.force)
+            agent_io.emit_json(report,compact=args.compact)
+        elif args.command=='mpv-probe':
+            report=mpv_probe(args.ass,args.video,times_sec=args.times,roi=args.roi,
+                             out_dir=args.out_dir,font_dir=args.font_dir,
+                             expected_ass_color=args.expected_color,force=args.force)
             agent_io.emit_json(report,compact=args.compact)
         else:
             report=preview_burn(args.ass,args.video,args.out,args.font_dir,args.audit_frames,

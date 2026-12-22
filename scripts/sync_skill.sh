@@ -9,6 +9,7 @@ DRY_RUN=0
 WITH_AGENTS=0
 WITH_COLAB=0
 FULL_SYNC=0
+GEMINI_ZIP=""
 
 ALL_NAMED_TARGETS=(claude codex opencode antigravity-ide antigravity-cli)
 
@@ -33,6 +34,7 @@ Options:
   --with-agents     Cài thêm 3 subagent đọc-only (chỉ copy 3 file, không xóa agent khác của bạn)
   --with-colab      Gồm thêm scripts/colab_bridge.py, colab_*_worker.py, colab_workers/ và doc Colab
   --full            Đồng bộ đầy đủ bao gồm tests/, evals/, colab, references/archive/, references/evals/
+  --gemini-zip [p]  Đóng gói file zip cho Gemini cloud (mặc định: dist/ass-studio.zip, khóa cứng <= 100 file)
   --dry-run         Chỉ kiểm tra pre-flight và in kế hoạch đồng bộ, không ghi lên đĩa
   -h, --help        Hiển thị hướng dẫn này
 EOF
@@ -67,6 +69,15 @@ while [[ $# -gt 0 ]]; do
     --full)
       FULL_SYNC=1
       shift
+      ;;
+    --gemini-zip)
+      if [[ $# -ge 2 && -n "${2:-}" && "${2:-}" != -* ]]; then
+        GEMINI_ZIP="$2"
+        shift 2
+      else
+        GEMINI_ZIP="$SRC/dist/ass-studio.zip"
+        shift
+      fi
       ;;
     --dry-run)
       DRY_RUN=1
@@ -103,8 +114,65 @@ if (( SKILL_BYTES > 10240 )); then
   echo "ERROR: SKILL.md vượt ngân sách 10240 bytes (hiện tại: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
-python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
+PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
 echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=10240B), core+Track1-3+MCP+Colab scripts compiled"
+
+if [[ -n "$GEMINI_ZIP" ]]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SRC" "$GEMINI_ZIP" "$DRY_RUN" <<'PY'
+import pathlib, sys, zipfile
+
+src = pathlib.Path(sys.argv[1]).resolve()
+out_zip = pathlib.Path(sys.argv[2])
+if not out_zip.is_absolute():
+    out_zip = (pathlib.Path.cwd() / out_zip).resolve()
+dry_run = sys.argv[3] == "1"
+
+excluded_dirs = {
+    ".git", "__pycache__", ".venv", ".cache", "work", "tmp", ".aistudio", "public",
+    "dist", "data", "tests", "evals",
+}
+excluded_prefixes = (
+    "references/archive/",
+    "references/evals/",
+    "agents/claude/",
+    "agents/opencode/",
+)
+excluded_files = {
+    ".gitignore", ".gitattributes", "README.md", "AGENTS.md",
+    "agents/openai.yaml", "scripts/sync_skill.sh",
+}
+
+files = []
+for p in sorted(src.rglob("*")):
+    if not p.is_file():
+        continue
+    rel = p.relative_to(src).as_posix()
+    parts = set(p.relative_to(src).parts)
+    if parts & excluded_dirs:
+        continue
+    if rel in excluded_files or any(rel.startswith(pref) for pref in excluded_prefixes):
+        continue
+    if p.suffix in {".pyc", ".pyo", ".onnx"} or ".bak." in p.name:
+        continue
+    files.append((rel, p))
+
+if len(files) > 100:
+    sys.stderr.write(f"ERROR: Gemini zip exceeded 100-file limit ({len(files)}/100)\n")
+    sys.exit(2)
+
+if dry_run:
+    print(f"[DRY-RUN] Gemini zip: {out_zip} (files={len(files)}/100)")
+    sys.exit(0)
+
+out_zip.parent.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for rel, p in files:
+        zf.write(p, arcname=rel)
+size_kb = (out_zip.stat().st_size + 1023) // 1024
+print(f"GEMINI-ZIP OK: {out_zip} (files={len(files)}/100, size={size_kb}KB)")
+PY
+  exit 0
+fi
 
 validate_target_name() {
   local name="$1"
@@ -242,6 +310,7 @@ RSYNC_EXCLUDES=(
   --exclude '*.onnx'
   --exclude '/.aistudio'
   --exclude '/public'
+  --exclude '/dist'
 )
 
 if [[ "$FULL_SYNC" -eq 0 ]]; then
@@ -283,12 +352,12 @@ sync_one_dir() {
   fi
   mkdir -p "$dst"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$SRC/" "$dst/"
+    rsync -a --delete --delete-excluded "${RSYNC_EXCLUDES[@]}" "$SRC/" "$dst/"
   else
     rm -rf "$dst"
     mkdir -p "$dst"
     cp -R "$SRC/." "$dst/"
-    rm -rf "$dst/.git" "$dst/.venv" "$dst/.cache" "$dst/work" "$dst/tmp" "$dst/.aistudio" "$dst/public"
+    rm -rf "$dst/.git" "$dst/.venv" "$dst/.cache" "$dst/work" "$dst/tmp" "$dst/.aistudio" "$dst/public" "$dst/dist"
     find "$dst" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
     find "$dst" -type f \( -name '*.pyc' -o -name '*.bak.*' -o -name '*.onnx' \) -delete 2>/dev/null || true
     if [[ "$FULL_SYNC" -eq 0 ]]; then

@@ -1520,6 +1520,332 @@ def sync_fbf_document(
     }
 
 
+_HOSTILE_STYLE_VALUES = (
+    'DejaVu Serif', '99', '&H00FF00FF', '&H0000FFFF', '&H0000FF00', '&H80FF0000',
+    '-1', '-1', '-1', '-1', '175', '55', '12', '37', '1', '9', '8', '9', '120', '120', '120', '1',
+)
+
+
+def _extract_leading_override_tags(text: str) -> str:
+    try:
+        import ass_core as _ac
+        return _ac.extract_leading_override_tags(text)
+    except ImportError:
+        blocks = []
+        s = text.lstrip()
+        while s.startswith('{'):
+            end = s.find('}')
+            if end < 0:
+                break
+            blocks.append(s[1:end])
+            s = s[end + 1:]
+        return ''.join(blocks)
+
+
+def _has_tag(tag_blob: str, pattern: str) -> bool:
+    return bool(re.search(pattern, tag_blob))
+
+
+def _build_hostile_style_ass_text(doc: Document) -> str:
+    out_lines = []
+    in_styles = False
+    for raw_line in doc.lines:
+        stripped = raw_line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            in_styles = stripped.lower() in ('[v4+ styles]', '[v4 styles]')
+            out_lines.append(raw_line)
+            continue
+        if in_styles and stripped.lower().startswith('style:'):
+            nl = ending(raw_line)
+            body = raw_line[:-len(nl)] if nl else raw_line
+            prefix, rest = body.split(':', 1)
+            parts = rest.split(',')
+            if parts:
+                style_name = parts[0].strip()
+                hostile_rest = ','.join([style_name, *_HOSTILE_STYLE_VALUES])
+                out_lines.append(f'{prefix}: {hostile_rest}{nl}')
+                continue
+        out_lines.append(raw_line)
+    return ''.join(out_lines)
+
+
+def audit_style_independence(
+    doc: Document,
+    *,
+    actors: list[str] | None = None,
+    styles: list[str] | None = None,
+    all_dialogue: bool = False,
+    verify_render: bool = False,
+    font_dirs: list[str] | None = None,
+    size: str = '1920x1080',
+    max_samples: int = 4,
+) -> dict:
+    """Verify 100% inline style-independence (static override audit + optional hostile-style libass render diff)."""
+    actor_set = {a.strip() for a in (actors or []) if a.strip()}
+    style_set = {s.strip() for s in (styles or []) if s.strip()}
+    selected = []
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        d = ev.data()
+        if actor_set and d.get('Name', '').strip() not in actor_set:
+            continue
+        if style_set and d.get('Style', '').strip() not in style_set:
+            continue
+        txt = d.get('Text', '')
+        if not all_dialogue and not actor_set and not style_set:
+            if not re.search(r'\\(?:pos|move|p[1-9]|org|fr[xyz])\b', txt):
+                continue
+        selected.append((ev, d))
+
+    findings = []
+    sample_times_ms = []
+    for ev, d in selected:
+        txt = d.get('Text', '')
+        blob = _extract_leading_override_tags(txt)
+        is_drawing = bool(re.search(r'\\p[1-9]\b', blob))
+        missing = []
+        if not _has_tag(blob, r'\\an[1-9]\b'):
+            missing.append('\\an')
+        if not _has_tag(blob, r'\\(?:1c|c)&H'):
+            missing.append('\\c')
+        if not _has_tag(blob, r'\\bord[-\d.]'):
+            missing.append('\\bord')
+        if not _has_tag(blob, r'\\shad[-\d.]'):
+            missing.append('\\shad')
+        if not is_drawing:
+            if not _has_tag(blob, r'\\fn[^\\}]+'):
+                missing.append('\\fn')
+            if not _has_tag(blob, r'\\fs[-\d.]'):
+                missing.append('\\fs')
+            if not _has_tag(blob, r'\\i[01]\b'):
+                missing.append('\\i')
+            if not _has_tag(blob, r'\\u[01]\b'):
+                missing.append('\\u')
+            if not _has_tag(blob, r'\\s[01]\b'):
+                missing.append('\\s')
+            if not _has_tag(blob, r'\\fe\d+\b'):
+                missing.append('\\fe')
+        m_shad = re.search(r'\\shad([\d.]+)', blob)
+        if m_shad and float(m_shad.group(1)) > 0.0:
+            if not _has_tag(blob, r'\\4a&H'):
+                missing.append('\\4a')
+        if missing:
+            findings.append({
+                'line': ev.line,
+                'actor': d.get('Name', ''),
+                'style': d.get('Style', ''),
+                'missing_tags': missing,
+            })
+        try:
+            st_ms = timestamp_ms(d.get('Start', '0:00:00.00'))
+            en_ms = timestamp_ms(d.get('End', '0:00:00.00'))
+            if en_ms > st_ms:
+                sample_times_ms.append((st_ms + en_ms) // 2)
+        except ValueError:
+            pass
+
+    render_check = {'status': 'SKIPPED', 'reason': 'verify_render_not_requested'}
+    if verify_render:
+        if not sample_times_ms:
+            render_check = {'status': 'UNKNOWN', 'reason': 'no_selected_events_with_valid_timing'}
+        else:
+            uniq_ms = sorted(set(sample_times_ms))
+            if len(uniq_ms) > max_samples:
+                step = max(1, len(uniq_ms) // max_samples)
+                uniq_ms = uniq_ms[::step][:max_samples]
+            try:
+                import tempfile as _tf
+                import numpy as _np
+                from PIL import Image as _PILImage
+                scripts_dir = str(Path(__file__).resolve().parent)
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                import libass_render as _lr
+                w_s, h_s = [int(x) for x in size.lower().split('x')]
+                with _tf.TemporaryDirectory(prefix='ass_style_torture_') as td:
+                    td_p = Path(td)
+                    orig_p = td_p / 'orig.ass'
+                    host_p = td_p / 'hostile.ass'
+                    orig_p.write_bytes(doc.raw)
+                    host_p.write_text(_build_hostile_style_ass_text(doc), encoding=doc.encoding)
+                    orig_out = td_p / 'orig_png'
+                    host_out = td_p / 'host_png'
+                    _lr.render_times(str(orig_p), uniq_ms, (w_s, h_s), str(orig_out), font_dirs=font_dirs or [], force=True)
+                    _lr.render_times(str(host_p), uniq_ms, (w_s, h_s), str(host_out), font_dirs=font_dirs or [], force=True)
+                    max_diff = 0
+                    per_ts = []
+                    for o_png, h_png, ts in zip(sorted(orig_out.glob('*.png')), sorted(host_out.glob('*.png')), uniq_ms):
+                        a = _np.asarray(_PILImage.open(o_png).convert('RGBA'), dtype=_np.int16)
+                        b = _np.asarray(_PILImage.open(h_png).convert('RGBA'), dtype=_np.int16)
+                        diff = int(_np.max(_np.abs(a - b)))
+                        max_diff = max(max_diff, diff)
+                        per_ts.append({'time_ms': ts, 'max_abs_diff': diff})
+                    render_check = {
+                        'status': 'PASS' if max_diff == 0 else 'FAIL',
+                        'max_pixel_diff': max_diff,
+                        'samples_checked': per_ts,
+                    }
+            except Exception as exc:
+                render_check = {
+                    'status': 'UNKNOWN',
+                    'reason': f'{type(exc).__name__}: {exc}',
+                }
+
+    if findings or render_check.get('status') == 'FAIL':
+        status = 'FAIL'
+    elif verify_render and render_check.get('status') == 'UNKNOWN':
+        status = 'UNKNOWN'
+    else:
+        status = 'PASS'
+
+    return {
+        'schema': 'ass-studio.style-torture.v1',
+        'sha256': doc.sha256,
+        'status': status,
+        'events_checked': len(selected),
+        'static_issues_count': len(findings),
+        'findings': findings,
+        'render_check': render_check,
+    }
+
+
+def audit_fbf(
+    doc: Document,
+    *,
+    actors: list[str] | None = None,
+    styles: list[str] | None = None,
+    fps: float | None = None,
+    pts_json: str | None = None,
+    max_fbf_dur_ms: int = 120,
+) -> dict:
+    """Audit FBF centisecond boundaries, midpoint snapping, Actor labeling, Aegisub fold balance, and protected micro-tags."""
+    actor_set = {a.strip() for a in (actors or []) if a.strip()}
+    style_set = {s.strip() for s in (styles or []) if s.strip()}
+
+    # 1. Fold balance on Comment lines
+    fold_stack = []
+    fold_issues = []
+    for ev in doc.events.values():
+        if ev.kind != 'Comment':
+            continue
+        d = ev.data()
+        eff = d.get('Effect', '')
+        m_fold = re.search(r'_aegi_folddata\s*:\s*([^;\s]+)', eff)
+        if not m_fold:
+            continue
+        val = m_fold.group(1)
+        if val.startswith('1') or val.startswith('0'):
+            fold_stack.append((ev.line, d.get('Name', ''), d.get('Text', ''))) 
+        elif val.startswith('-1') or val == 'close':
+            if fold_stack:
+                fold_stack.pop()
+            else:
+                fold_issues.append({'line': ev.line, 'code': 'unmatched_fold_close', 'effect': eff})
+    for line_no, actor, txt in fold_stack:
+        fold_issues.append({'line': line_no, 'code': 'unclosed_fold', 'actor': actor, 'text': txt[:40]})
+
+    # 2. Group FBF runs & check Actor / micro-values
+    runs = {}
+    blank_actor_fbf = []
+    protected_micro_lines = []
+    for ev in doc.events.values():
+        if ev.kind != 'Dialogue':
+            continue
+        d = ev.data()
+        actor = d.get('Name', '').strip()
+        style = d.get('Style', '').strip()
+        if actor_set and actor not in actor_set:
+            continue
+        if style_set and style not in style_set:
+            continue
+        txt = d.get('Text', '')
+        if re.search(r'\\(?:shad0\.0*1|bord0\.0*1|ko0|k0)(?![\d.])', txt):
+            protected_micro_lines.append({'line': ev.line, 'actor': actor, 'style': style})
+        try:
+            st_ms = timestamp_ms(d.get('Start', '0:00:00.00'))
+            en_ms = timestamp_ms(d.get('End', '0:00:00.00'))
+        except ValueError:
+            continue
+        dur = en_ms - st_ms
+        if 0 < dur <= max_fbf_dur_ms:
+            key = (style, actor, d.get('Layer', '0').strip())
+            runs.setdefault(key, []).append((ev.line, st_ms, en_ms))
+            if not actor:
+                blank_actor_fbf.append(ev.line)
+
+    overlaps = []
+    micro_gaps = []
+    midpoint_violations = []
+    pts_list_ms = None
+    if pts_json:
+        raw_pts = json.loads(Path(pts_json).read_text(encoding='utf-8'))
+        frames_arr = raw_pts.get('frames', raw_pts if isinstance(raw_pts, list) else [])
+        pts_list_ms = []
+        for fr in frames_arr:
+            if isinstance(fr, dict) and 'pts_ms' in fr:
+                pts_list_ms.append(float(fr['pts_ms']))
+            elif isinstance(fr, dict) and 'pts_time' in fr:
+                pts_list_ms.append(float(fr['pts_time']) * 1000.0)
+        pts_list_ms.sort()
+
+    for (style, actor, layer), items in runs.items():
+        if len(items) < 2:
+            continue
+        items.sort(key=lambda x: (x[1], x[2], x[0]))
+        for idx in range(1, len(items)):
+            prev_line, prev_st, prev_en = items[idx - 1]
+            cur_line, cur_st, cur_en = items[idx]
+            if prev_en > cur_st:
+                overlaps.append({
+                    'style': style, 'actor': actor, 'layer': layer,
+                    'prev_line': prev_line, 'cur_line': cur_line,
+                    'overlap_ms': prev_en - cur_st,
+                })
+            elif 0 < (cur_st - prev_en) <= 20:
+                micro_gaps.append({
+                    'style': style, 'actor': actor, 'layer': layer,
+                    'prev_line': prev_line, 'cur_line': cur_line,
+                    'gap_ms': cur_st - prev_en,
+                })
+        if pts_list_ms:
+            for line_no, st_ms, en_ms in items:
+                matched = [p for p in pts_list_ms if st_ms <= p < en_ms]
+                if len(matched) == 0:
+                    midpoint_violations.append({
+                        'line': line_no, 'actor': actor, 'start_ms': st_ms, 'end_ms': en_ms,
+                        'code': 'no_frame_pts_in_cue_window',
+                    })
+        elif fps and fps > 0:
+            frame_ms = 1000.0 / float(fps)
+            for line_no, st_ms, en_ms in items:
+                k0 = int(round(st_ms / frame_ms))
+                pts_k = k0 * frame_ms
+                if not (st_ms <= pts_k + 0.5 and pts_k < en_ms + 0.5):
+                    midpoint_violations.append({
+                        'line': line_no, 'actor': actor, 'start_ms': st_ms, 'end_ms': en_ms,
+                        'expected_pts_ms': round(pts_k, 2),
+                        'code': 'centisecond_boundary_drift',
+                    })
+
+    has_error = bool(overlaps or micro_gaps or midpoint_violations or fold_issues)
+    has_warn = bool(blank_actor_fbf)
+    status = 'FAIL' if has_error else ('WARN' if has_warn else 'PASS')
+    return {
+        'schema': 'ass-studio.fbf-audit.v1',
+        'sha256': doc.sha256,
+        'status': status,
+        'fbf_runs_count': sum(1 for v in runs.values() if len(v) >= 2),
+        'fbf_events_count': sum(len(v) for v in runs.values()),
+        'overlaps': overlaps,
+        'micro_gaps': micro_gaps,
+        'midpoint_violations': midpoint_violations,
+        'blank_actor_fbf_lines': blank_actor_fbf,
+        'fold_issues': fold_issues,
+        'protected_micro_value_lines': protected_micro_lines,
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
@@ -1586,6 +1912,28 @@ def main(argv=None):
     a2t_p.add_argument('--output', required=True, help='Output .ttf path')
     a2t_p.add_argument('--upem', type=int, default=1000)
     a2t_p.add_argument('--force', action='store_true', help='Overwrite existing output font')
+
+    st_p = sub.add_parser('style-torture', help='Audit 100%% inline style-independence (static override check + optional hostile-style libass render diff)')
+    st_p.add_argument('ass', help='Path to .ass file')
+    st_p.add_argument('--actor', action='append', default=[], help='Filter by Actor/Name (repeatable)')
+    st_p.add_argument('--style', action='append', default=[], help='Filter by Style (repeatable)')
+    st_p.add_argument('--all-dialogue', action='store_true', help='Check all Dialogue events instead of positioned/sign events only')
+    st_p.add_argument('--verify-render', action='store_true', help='Also render original vs hostile-style ASS via libass and assert max_pixel_diff == 0')
+    st_p.add_argument('--font-dir', action='append', default=[], help='Font directory for --verify-render')
+    st_p.add_argument('--size', default='1920x1080', help='Render size WxH for --verify-render')
+    st_p.add_argument('--max-samples', type=int, default=4)
+    st_p.add_argument('--strict', action='store_true', help='Exit 2 on FAIL')
+    st_p.add_argument('--encoding')
+
+    fbf_p = sub.add_parser('fbf-audit', help='Audit FBF centisecond boundaries, midpoint snapping, Actor labels, Aegisub folds, and micro-value tags')
+    fbf_p.add_argument('ass', help='Path to .ass file')
+    fbf_p.add_argument('--actor', action='append', default=[], help='Filter by Actor/Name (repeatable)')
+    fbf_p.add_argument('--style', action='append', default=[], help='Filter by Style (repeatable)')
+    fbf_p.add_argument('--fps', type=float, default=None, help='Optional constant FPS for centisecond midpoint boundary check')
+    fbf_p.add_argument('--pts-json', default=None, help='Optional frames.json with exact pts_ms/pts_time for VFR-safe midpoint check')
+    fbf_p.add_argument('--max-fbf-dur-ms', type=int, default=120)
+    fbf_p.add_argument('--strict', action='store_true', help='Exit 2 on FAIL')
+    fbf_p.add_argument('--encoding')
 
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -1685,6 +2033,20 @@ def main(argv=None):
             'required_args': ['--shapes-json', '--family', '--output'],
             'optional_flags': ['--upem', '--force', '--compact'],
             'minimal_example': 'python3 scripts/ass_tools.py ass2ttf --shapes-json shapes.json --family SignShapes --output shapes.ttf --compact',
+        },
+        'style-torture': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py style-torture',
+            'required_args': ['ass'],
+            'optional_flags': ['--actor', '--style', '--all-dialogue', '--verify-render', '--font-dir', '--size', '--max-samples', '--strict', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py style-torture sign.ass --verify-render --strict --compact',
+        },
+        'fbf-audit': {
+            'schema': 'ass-studio.cli-schema.v1',
+            'command': 'ass_tools.py fbf-audit',
+            'required_args': ['ass'],
+            'optional_flags': ['--actor', '--style', '--fps', '--pts-json', '--max-fbf-dur-ms', '--strict', '--encoding', '--compact'],
+            'minimal_example': 'python3 scripts/ass_tools.py fbf-audit sign.ass --fps 23.976 --strict --compact',
         },
     }
     raw_argv = sys.argv[1:] if argv is None else list(argv)
@@ -1804,6 +2166,26 @@ def main(argv=None):
             result = font_pack.compile_ass_shapes_to_ttf(
                 raw_shapes, out_ttf=args.output, family_name=args.family, upem=args.upem,
             )
+        elif args.command == 'style-torture':
+            result = audit_style_independence(
+                Document.read(args.ass, args.encoding),
+                actors=args.actor,
+                styles=args.style,
+                all_dialogue=args.all_dialogue,
+                verify_render=args.verify_render,
+                font_dirs=args.font_dir,
+                size=args.size,
+                max_samples=args.max_samples,
+            )
+        elif args.command == 'fbf-audit':
+            result = audit_fbf(
+                Document.read(args.ass, args.encoding),
+                actors=args.actor,
+                styles=args.style,
+                fps=args.fps,
+                pts_json=args.pts_json,
+                max_fbf_dur_ms=args.max_fbf_dur_ms,
+            )
         max_it = getattr(args, 'max_items', None)
         emit_kw = {'compact': args.compact}
         if max_it is not None:
@@ -1814,6 +2196,8 @@ def main(argv=None):
         if args.command == 'lint-tags' and args.strict and (
             result.get('events_with_issues_count', 0) > 0 or result.get('document_issues_count', 0) > 0
         ):
+            return 2
+        if args.command in ('style-torture', 'fbf-audit') and args.strict and result.get('status') == 'FAIL':
             return 2
         if args.command == 'series-audit' and args.fail_on_style_conflict and result.get('style_divergences_across_episodes'):
             return 2

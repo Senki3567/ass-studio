@@ -31,6 +31,7 @@ for _cand_dir in (_SCRIPT_DIR, Path.cwd(), Path("/content")):
     if _cand_dir.is_dir() and _cand_str not in sys.path:
         sys.path.insert(0, _cand_str)
 
+import agent_io
 from craft_bridge import convert_svg_to_ass
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -197,6 +198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rem.add_argument("--save-svg", help="Optional path to save returned .svg")
     p_rem.add_argument("--normalize-svg", action="store_true")
 
+    agent_io.add_agent_flags(parser)
+
     if argv is None:
         raw_env = os.environ.get("ASS_WORKER_ARGS", "").strip()
         if raw_env:
@@ -213,11 +216,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             resolved_argv = sys.argv[1:]
     else:
         resolved_argv = argv
+
+    schema_rc = agent_io.maybe_emit_schema(
+        list(resolved_argv),
+        "colab_vector_worker.py",
+        parser,
+        examples={
+            None: "python3 scripts/colab_vector_worker.py prepare --input-dir crops/ --compact",
+            "prepare": "python3 scripts/colab_vector_worker.py prepare --input-dir crops/ --output manifest.json --compact",
+            "import-svg": "python3 scripts/colab_vector_worker.py import-svg --svg-dir svgs/ --compact",
+            "remote": "python3 scripts/colab_vector_worker.py crop.png --endpoint https://example/im2svg --compact",
+        },
+    )
+    if schema_rc is not None:
+        return schema_rc
+
     args = parser.parse_args(resolved_argv)
     try:
         if args.command == "prepare":
             res = prepare_batch_manifest(args.input_dir, args.output)
-            print(json.dumps(res, indent=2, ensure_ascii=False))
+            agent_io.emit_json(res, compact=args.compact)
             return 0
         if args.command == "import-svg":
             res = import_svg_dir_to_ass(
@@ -229,13 +247,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.output:
                 Path(args.output).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            print(json.dumps(res, indent=2, ensure_ascii=False))
+            agent_io.emit_json(res, compact=args.compact)
             return 0
         svg_text = call_remote_endpoint(args.image, args.endpoint)
         if args.save_svg:
             Path(args.save_svg).write_text(svg_text, encoding="utf-8")
         conv = convert_svg_to_ass(svg_text, normalize_svg=args.normalize_svg)
-        print(json.dumps(conv, indent=2, ensure_ascii=False))
+        agent_io.emit_json(conv, compact=args.compact)
         return 0
     except (ValueError, FileNotFoundError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

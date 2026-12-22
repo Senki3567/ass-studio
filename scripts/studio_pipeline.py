@@ -62,6 +62,22 @@ _PIPELINE_SCHEMAS: dict[str, dict[str, Any]] = {
         "optional_flags": ["--nest-subgroups", "--fold-style", "--lang", "--preserve-dialogue-actor", "--no-preserve-dialogue-actor", "--protect-groups", "--encoding", "--lint", "--force", "--compact"],
         "minimal_example": "python3 scripts/studio_pipeline.py organize ep.ass --output ep.organized.ass --nest-subgroups --lint --compact",
     },
+    "deliver-gate": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py deliver-gate",
+        "description": "Unified pre-delivery gate combining QC, FBF/fold audit, hostile-style independence check, optional mpv-probe color check, and output-profile export (paste-snippet / candidate-file / visual-review).",
+        "required_args": ["ass"],
+        "optional_flags": ["--mode", "--output-profile", "--paste-out", "--baseline", "--allowed-fields", "--font-dir", "--video", "--times", "--roi", "--fps", "--pts-json", "--verify-render", "--out-dir", "--strict", "--force", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode sign --output-profile paste-snippet --strict --compact",
+    },
+    "sign-probe": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py sign-probe",
+        "description": "One-shot pre-typesetting measurement: extract start/mid/end frames + native-coord ruler-crop + ASS color samples (+ optional mpv-probe) before authoring any sign tags.",
+        "required_args": ["--video", "--frames", "--out-dir"],
+        "optional_flags": ["--roi", "--zoom", "--grid-step", "--points", "--ass", "--tonemap", "--force", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi 400,200,500,300 --out-dir probe/ --compact",
+    },
 }
 
 
@@ -782,6 +798,229 @@ def run_organize(
     return res
 
 
+def run_deliver_gate(
+    ass_path: str,
+    *,
+    mode: str = "auto",
+    output_profile: str = "candidate-file",
+    paste_out: str | None = None,
+    baseline: str | None = None,
+    allowed_fields: list[str] | None = None,
+    font_dirs: list[str] | None = None,
+    video_path: str | None = None,
+    times_sec: list[float] | None = None,
+    roi: str | None = None,
+    fps: float | None = None,
+    pts_json: str | None = None,
+    verify_render: bool = False,
+    out_dir: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Unified pre-delivery gate for ASS deliverables (sign / dialogue / karaoke / auto)."""
+    doc = ass_tools.Document.read(ass_path)
+    resolved_mode = mode
+    if resolved_mode == "auto":
+        sign_like = 0
+        total_dial = 0
+        for ev in doc.events.values():
+            if ev.kind != "Dialogue":
+                continue
+            total_dial += 1
+            if re.search(r"\\(?:pos|move|p[1-9]|org|fr[xyz])\b", ev.data().get("Text", "")):
+                sign_like += 1
+        resolved_mode = "sign" if (total_dial > 0 and sign_like >= max(1, total_dial // 2)) else "dialogue"
+
+    qc_summary, _qc_full = run_qc(
+        ass_path,
+        font_dirs=font_dirs,
+        compare_baseline=baseline,
+        allowed_fields=allowed_fields,
+        skip_overflow=(resolved_mode == "sign"),
+        out_dir=out_dir,
+    )
+    checks: dict[str, Any] = {
+        "qc": {
+            "status": qc_summary.get("verdict", "UNKNOWN"),
+            "unknown_checks": qc_summary.get("unknown_checks", []),
+        }
+    }
+    blockers: list[dict[str, Any]] = []
+    unknown_checks: list[str] = list(qc_summary.get("unknown_checks", []))
+    if qc_summary.get("verdict") == "FAIL":
+        blockers.append({"check": "qc", "reason": "technical_qc_failed"})
+
+    if resolved_mode in ("sign", "karaoke"):
+        fbf_res = ass_tools.audit_fbf(doc, fps=fps, pts_json=pts_json)
+        checks["fbf_audit"] = {
+            "status": fbf_res["status"],
+            "fbf_runs_count": fbf_res["fbf_runs_count"],
+            "overlaps": len(fbf_res["overlaps"]),
+            "micro_gaps": len(fbf_res["micro_gaps"]),
+            "midpoint_violations": len(fbf_res["midpoint_violations"]),
+            "fold_issues": len(fbf_res["fold_issues"]),
+            "blank_actor_fbf": len(fbf_res["blank_actor_fbf_lines"]),
+            "protected_micro_lines": len(fbf_res["protected_micro_value_lines"]),
+        }
+        if fbf_res["status"] == "FAIL":
+            blockers.append({"check": "fbf_audit", "reason": "fbf_boundary_or_fold_error"})
+
+        st_res = ass_tools.audit_style_independence(
+            doc,
+            verify_render=verify_render,
+            font_dirs=font_dirs,
+        )
+        checks["style_torture"] = {
+            "status": st_res["status"],
+            "events_checked": st_res["events_checked"],
+            "static_issues_count": st_res["static_issues_count"],
+            "render_check": st_res["render_check"],
+        }
+        if st_res["status"] == "FAIL":
+            blockers.append({"check": "style_torture", "reason": "style_independence_failed"})
+        elif st_res["status"] == "UNKNOWN":
+            unknown_checks.append("style_torture_render")
+
+    if video_path:
+        import visual_evidence
+        mpv_res = visual_evidence.mpv_probe(
+            ass_path,
+            video_path,
+            times_sec=times_sec or [0.0],
+            roi=roi,
+            out_dir=out_dir,
+            font_dir=(font_dirs[0] if font_dirs else None),
+            force=force,
+        )
+        checks["mpv_probe"] = {
+            "status": mpv_res.get("status", "UNKNOWN"),
+            "reason": mpv_res.get("reason"),
+            "samples_count": len(mpv_res.get("samples", [])),
+        }
+        if mpv_res.get("status") == "UNKNOWN":
+            unknown_checks.append("mpv_probe")
+    elif output_profile == "visual-review":
+        checks["mpv_probe"] = {"status": "UNKNOWN", "reason": "video_not_provided"}
+        unknown_checks.append("mpv_probe")
+
+    profile_out: dict[str, Any] = {"profile": output_profile}
+    if output_profile == "paste-snippet":
+        ev_lines = [ev.render(ev.values).rstrip("\r\n") for ev in doc.events.values()]
+        profile_out["event_lines_count"] = len(ev_lines)
+        if paste_out:
+            p_out = Path(paste_out).resolve()
+            if p_out.exists() and not force:
+                raise ValueError(f"Paste snippet output already exists: {p_out} (pass --force to overwrite)")
+            p_out.parent.mkdir(parents=True, exist_ok=True)
+            p_out.write_text("\n".join(ev_lines) + ("\n" if ev_lines else ""), encoding="utf-8")
+            profile_out["paste_file"] = str(p_out)
+
+    verdict = "FAIL" if blockers else ("UNKNOWN" if unknown_checks and output_profile == "visual-review" else "PASS")
+    return {
+        "schema": "ass-studio.deliver-gate.v1",
+        "ass": str(Path(ass_path).resolve()),
+        "sha256": doc.sha256,
+        "mode": resolved_mode,
+        "verdict": verdict,
+        "blockers": blockers,
+        "unknown_checks": sorted(set(unknown_checks)),
+        "checks": checks,
+        "delivery": profile_out,
+    }
+
+
+def run_sign_probe(
+    video_path: str,
+    frames: list[int],
+    out_dir: str,
+    *,
+    roi: str | None = None,
+    zoom: int = 3,
+    grid_step: int = 0,
+    points: str | None = None,
+    ass_path: str | None = None,
+    tonemap: str = "auto",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Extract start/mid/end frames + native-coord ruler-crop + optional mpv-probe before authoring signs."""
+    out_p = Path(out_dir).resolve()
+    frames_dir = out_p / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = frames_dir / "frames.json"
+
+    vid_p = Path(video_path).resolve()
+    if not vid_p.is_file():
+        raise FileNotFoundError(f"Video file not found: {vid_p}")
+
+    ordered_frames = sorted(set(int(f) for f in frames))
+    if not ordered_frames:
+        raise ValueError("sign-probe requires at least one 0-based frame index")
+
+    vf_cmd = [
+        sys.executable, str(SCRIPTS_DIR / "video_frames.py"),
+        str(vid_p), "--frames", *[str(f) for f in ordered_frames],
+        "--out-dir", str(frames_dir), "--tonemap", tonemap, "--compact",
+    ]
+    if force:
+        vf_cmd.append("--force")
+    vf_proc = subprocess.run(vf_cmd, capture_output=True, text=True)
+    if vf_proc.returncode != 0:
+        return {
+            "schema": "ass-studio.sign-probe.v1",
+            "status": "UNKNOWN",
+            "reason": "frame_extraction_failed",
+            "stderr": (vf_proc.stderr or vf_proc.stdout)[-400:],
+        }
+
+    frame_entries = []
+    if manifest_path.is_file():
+        mf = json.loads(manifest_path.read_text(encoding="utf-8"))
+        frame_entries = mf.get("frames", [])
+    else:
+        for p_png in sorted(frames_dir.glob("*.png")):
+            frame_entries.append({"path": str(p_png)})
+
+    ruler_outputs = []
+    import visual_evidence
+    pick_indices = [0] if len(frame_entries) <= 1 else sorted({0, len(frame_entries) // 2, len(frame_entries) - 1})
+    for idx in pick_indices:
+        fr = frame_entries[idx]
+        img_path = fr.get("path") or fr.get("file")
+        if not img_path:
+            continue
+        img_p = Path(img_path)
+        if not img_p.is_absolute():
+            img_p = (frames_dir / img_p).resolve()
+        if not img_p.is_file():
+            continue
+        rc_out = out_p / f"ruler_f{idx:02d}.png"
+        try:
+            rc_rep = visual_evidence.ruler_crop(
+                str(img_p), str(rc_out), roi=roi, zoom=zoom, grid_step=grid_step,
+                sample_points=points, force=force,
+            )
+            ruler_outputs.append({"frame_slot": idx, "ruler_png": str(rc_out), "samples": rc_rep.get("samples", [])})
+        except Exception as exc:
+            ruler_outputs.append({"frame_slot": idx, "status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"})
+
+    mpv_res = None
+    if ass_path and frame_entries:
+        first_pts = frame_entries[0].get("pts_time")
+        t_sec = float(first_pts) if first_pts is not None else 0.0
+        mpv_res = visual_evidence.mpv_probe(
+            ass_path, str(vid_p), times_sec=[t_sec], roi=roi, out_dir=str(out_p / "mpv"), force=force,
+        )
+
+    return {
+        "schema": "ass-studio.sign-probe.v1",
+        "status": "PASS" if ruler_outputs else "UNKNOWN",
+        "video": str(vid_p),
+        "frames_requested": ordered_frames,
+        "manifest": str(manifest_path) if manifest_path.is_file() else None,
+        "ruler_crops": ruler_outputs,
+        **({"mpv_probe": mpv_res} if mpv_res is not None else {}),
+    }
+
+
 def _parse_size(val: str) -> tuple[int, int]:
     try:
         return _common.parse_play_res(val)
@@ -884,6 +1123,40 @@ def main(argv: list[str] | None = None) -> int:
     p_org.add_argument("--force", action="store_true", help="Allow overwriting an existing output candidate")
     agent_io.add_compact_arg(p_org)
     agent_io.add_schema_arg(p_org)
+
+    p_gate = sub.add_parser("deliver-gate", help="Unified pre-delivery gate (QC + FBF/fold + style-torture + optional mpv-probe + output profile)")
+    p_gate.add_argument("ass", nargs="?", help="Path to candidate .ass file")
+    p_gate.add_argument("--mode", choices=("auto", "sign", "dialogue", "karaoke"), default="auto")
+    p_gate.add_argument("--output-profile", choices=("candidate-file", "paste-snippet", "visual-review"), default="candidate-file")
+    p_gate.add_argument("--paste-out", help="Optional output file path for header-free paste-snippet lines")
+    p_gate.add_argument("--baseline", help="Optional baseline .ass for scope/hash comparison")
+    p_gate.add_argument("--allowed-fields", nargs="+", help="Allowed changed fields for baseline compare")
+    p_gate.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
+    p_gate.add_argument("--video", help="Optional source video path for mpv-probe verification")
+    p_gate.add_argument("--times", type=float, nargs="+", help="Timestamps in seconds for mpv-probe")
+    p_gate.add_argument("--roi", help="Optional ROI X,Y,W,H for mpv-probe")
+    p_gate.add_argument("--fps", type=float, default=None, help="Optional FPS for FBF midpoint check")
+    p_gate.add_argument("--pts-json", help="Optional frames.json for VFR-safe FBF midpoint check")
+    p_gate.add_argument("--verify-render", action="store_true", help="Run hostile-style libass render torture check")
+    p_gate.add_argument("--out-dir", help="Optional output directory for reports and mpv PNGs")
+    p_gate.add_argument("--strict", action="store_true", help="Exit 3 on FAIL verdict")
+    p_gate.add_argument("--force", action="store_true", help="Allow overwriting existing outputs")
+    agent_io.add_compact_arg(p_gate)
+    agent_io.add_schema_arg(p_gate)
+
+    p_sp = sub.add_parser("sign-probe", help="One-shot pre-typesetting frame extract + ruler-crop + color sampling (+ optional mpv-probe)")
+    p_sp.add_argument("--video", help="Source video path")
+    p_sp.add_argument("--frames", type=int, nargs="+", help="0-based native frame indices (e.g. start mid end)")
+    p_sp.add_argument("--out-dir", help="Output directory for extracted frames and ruler crops")
+    p_sp.add_argument("--roi", help="Optional ROI X,Y,W,H for ruler-crop and mpv-probe")
+    p_sp.add_argument("--zoom", type=int, default=3)
+    p_sp.add_argument("--grid-step", type=int, default=0)
+    p_sp.add_argument("--points", help="Optional semicolon-separated x,y points to sample ASS &HBBGGRR& colors")
+    p_sp.add_argument("--ass", help="Optional existing .ass file for companion mpv-probe measurement")
+    p_sp.add_argument("--tonemap", choices=("off", "auto"), default="auto")
+    p_sp.add_argument("--force", action="store_true")
+    agent_io.add_compact_arg(p_sp)
+    agent_io.add_schema_arg(p_sp)
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
@@ -1073,6 +1346,62 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             if args.lint and res.get("lint", {}).get("status") != "PASS":
                 return 2
+            return 0
+
+        if args.command == "deliver-gate":
+            if not args.ass:
+                return agent_io.emit_error(
+                    "missing_ass_path",
+                    "deliver-gate requires an <ass> file path",
+                    field_path="$.ass",
+                    hint="Pass path to a candidate .ass file or run --schema.",
+                    schema_cmd="python3 scripts/studio_pipeline.py deliver-gate --schema",
+                )
+            allowed = _normalize_allowed_fields(args.allowed_fields)
+            res = run_deliver_gate(
+                args.ass,
+                mode=args.mode,
+                output_profile=args.output_profile,
+                paste_out=args.paste_out,
+                baseline=args.baseline,
+                allowed_fields=allowed,
+                font_dirs=args.font_dir,
+                video_path=args.video,
+                times_sec=args.times,
+                roi=args.roi,
+                fps=args.fps,
+                pts_json=args.pts_json,
+                verify_render=args.verify_render,
+                out_dir=args.out_dir,
+                force=args.force,
+            )
+            agent_io.emit_json(res, compact=args.compact)
+            if args.strict and res.get("verdict") == "FAIL":
+                return 3
+            return 0
+
+        if args.command == "sign-probe":
+            if not args.video or not args.frames or not args.out_dir:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    "sign-probe requires --video, --frames, and --out-dir",
+                    field_path="$",
+                    hint="Pass --video, --frames, and --out-dir or run --schema.",
+                    schema_cmd="python3 scripts/studio_pipeline.py sign-probe --schema",
+                )
+            res = run_sign_probe(
+                args.video,
+                args.frames,
+                args.out_dir,
+                roi=args.roi,
+                zoom=args.zoom,
+                grid_step=args.grid_step,
+                points=args.points,
+                ass_path=args.ass,
+                tonemap=args.tonemap,
+                force=args.force,
+            )
+            agent_io.emit_json(res, compact=args.compact)
             return 0
     except (ValueError, OSError, KeyError) as exc:
         return agent_io.emit_error("pipeline_error", str(exc))
