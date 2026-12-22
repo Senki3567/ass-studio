@@ -1,19 +1,19 @@
-# Map schema v4 và xuất ASS
+# Map Schema v4 & ASS Export
 
-Đọc tài liệu này khi ghi quyết định hoặc xử lý lỗi `compile-map`/`export`.
+Read this document when writing alignment decisions or troubleshooting `compile-map` / `export` errors.
 
-## Quyết định ngắn cho từng EN
+## Short Decisions per EN Cue
 
-Ghi một JSON object trên mỗi dòng của file `.jsonl`, theo thứ tự EN. `parts` dùng `[vi_id]` cho nguyên cue hoặc `[vi_id,start,end]` cho một phần cue. `start,end` là vị trí ký tự Unicode `[start,end)` trong `source_text`. `text` là lời VI sẽ xuất.
+Write one JSON object per line in a `.jsonl` file, ordered by EN cue ID. `parts` uses `[vi_id]` for a full cue or `[vi_id,start,end]` for a slice of a cue. `start,end` are Unicode character offsets `[start,end)` into `source_text`. `text` is the Vietnamese dialogue to export.
 
 ```json
 {"en":0,"parts":[[0]],"text":"Hẹn gặp lại.","reviewed":true}
 {"en":1,"parts":[],"text":"","reviewed":true}
 ```
 
-Chỉ ghi `reviewed: true` sau khi đã kiểm tra nghĩa, đủ ý thiết yếu, không thừa và đúng người nói. Với dòng không có nguồn VI riêng, phải kiểm tra vùng ứng viên cùng các EN liên quan trước. `compile-map` chỉ mở rộng lời xác nhận này thành các cờ schema v4; nó không tự xét nghĩa. Phải có đúng một quyết định cho mỗi EN ID. Các phần nguồn phải theo thứ tự và không được dùng trùng ký tự VI giữa các EN. Chỉ khi cần, thêm `"repetitions":[[0,2]]` để khai báo lặp phần nguồn số 0 hai lần, hoặc `"note":"..."` để ghi lý do căn chỉnh.
+Set `reviewed: true` only after verifying meaning, essential coverage, absence of extra content, and speaker accuracy. For lines with no dedicated VI source, inspect the candidate window and related EN cues first. `compile-map` merely expands this confirmation into schema v4 flags; it does not evaluate semantics itself. Provide exactly one decision per EN ID. Source parts must stay in order and must not reuse the same VI characters across different EN cues. Only when needed, add `"repetitions":[[0,2]]` to declare that source part 0 is intentionally repeated twice, or `"note":"..."` to record the alignment rationale.
 
-## Schema v4 do script tạo
+## Script-Generated Schema v4
 
 ```json
 {
@@ -43,8 +43,8 @@ Chỉ ghi `reviewed: true` sau khi đã kiểm tra nghĩa, đủ ý thiết yế
 }
 ```
 
-Chỉ đặt cờ review thành `true` sau khi đã đối chiếu thực sự. `coverage_complete` xét ý thiết yếu trong ngữ cảnh, không đòi giống từng từ. Entry không có chữ VI được gán cần `source_parts` và `vi_text` rỗng, cùng hai cờ `missing_review` là `true`. `repetitions` ghi xuất xứ khi cố ý lặp một cụm VI đã chọn trong đầu ra, theo dạng `[{"source_part_index": 0, "times": 2}]`.
+Set review flags to `true` only after an actual comparison. `coverage_complete` checks essential meaning in context, not word-for-word identity. An entry with no assigned VI text requires empty `source_parts` and `vi_text`, plus both `missing_review` flags set to `true`. `repetitions` records provenance when intentionally repeating a selected VI phrase in the output, formatted as `[{"source_part_index": 0, "times": 2}]`.
 
-Script tự tính `Effect`: `merge` khi một EN dùng nhiều cue VI; `split` khi các phần riêng của một cue VI được gán cho nhiều EN; `split+merge` khi có cả hai; `missing` khi EN này không được gán chữ VI; để trống khi chỉ một cue VI cấp nguồn cho EN này. `missing` không chứng minh nguồn VI thiếu ý đó: xem các mapping EN lân cận trước khi kết luận.
+The script computes `Effect` automatically: `merge` when one EN cue draws from multiple VI cues; `split` when distinct slices of one VI cue are assigned to multiple EN cues; `split+merge` when both occur; `missing` when the EN cue has no assigned VI text; empty when a single VI cue supplies the EN cue. `missing` does not prove the VI source lacks that meaning—check neighboring EN mappings before concluding.
 
-`--offset` của `sanitize-sync` nhận `auto`, `none` hoặc số giây. Nếu auto không được chấp nhận, hoặc lệch so với các đoạn đã đối chiếu nghĩa, chạy lại với offset phù hợp hoặc `none`. Dùng cùng lựa chọn `--styles` ở `sanitize-sync` và `export`. `--dialogue-out` tùy chọn xuất riêng thoại. `convert-map` chỉ tạo bản nháp, không xác nhận khớp nghĩa.
+`--offset` in `sanitize-sync` accepts `auto`, `none`, or a number of seconds. If `auto` is rejected or drifts relative to semantically verified anchors, rerun with an explicit offset or `none`. Use the same `--styles` selection in both `sanitize-sync` and `export`. Optional `--dialogue-out` exports dialogue-only lines. `convert-map` creates a draft only and does not certify semantic equivalence.

@@ -1,37 +1,37 @@
-# Bài thực hành để kiểm skill qua harness/model
+# Practical Visual Evals Across Harnesses & Models
 
-Đọc khi xác minh tính tương thích hoặc sau thay đổi pipeline FX/tracking. Đây là tập con hình ảnh của bộ đánh giá toàn workflow ở [workflow-evals.md](workflow-evals.md). Không dùng số lượng tài liệu, frontmatter validator hoặc một lệnh exit 0 làm điểm chất lượng. Cần tách: discovery/paths; helper runtime; chất lượng hoàn thành prompt; hình/timing trên footage thật. Không tự gọi model bên ngoài, đổi cấu hình hoặc tạo agent mới nếu chưa có quyền trong phiên.
+Read this when verifying compatibility or after changing the FX/tracking pipeline. This is the visual subset of the full workflow eval suite in [workflow-evals.md](workflow-evals.md). Never treat document count, frontmatter validators, or a single exit-0 command as a quality score. Separate: discovery/paths; helper runtime; prompt execution quality; and visual/timing accuracy on real footage. Never invoke external models, alter configs, or spawn new agents unless authorized in the session.
 
-## Kiểm helper có thể tái chạy
+## Repeatable Helper Checks
 
-Từ thư mục skill:
+From the skill directory:
 
 ```bash
 python3 scripts/studio_check.py
 python3 -m unittest discover -s tests -p 'test_visual_tools.py' -v
 ```
 
-Tests sinh landmark và ảnh tổng hợp tạm để kiểm recovery matrix, điểm check, outlier, suy biến, PTS/gap, RGBA alpha, timestamp mapping, ROI và bảo toàn input. Chạy bằng Python/path chứa dấu cách từ cwd khác để kiểm tính portable. Đây là kiểm thuật toán/IO với ground truth tổng hợp; không chứng minh tự track được anime thật hoặc mọi model tuân thủ skill.
+These tests generate temporary synthetic landmarks and images to check matrix recovery, check points, outliers, degeneracy, PTS/gaps, RGBA alpha, timestamp mapping, ROI, and input preservation. Run with a Python/path containing spaces from a different `cwd` to verify portability. These verify algorithms and I/O against synthetic ground truth; they do not prove automatic tracking on real anime or model compliance with the skill.
 
-## Các prompt thử trên tài liệu/footage dự án được cấp
+## Evaluation Prompts on Supplied Project Footage & Assets
 
-| Prompt/tình huống | Kết quả cần kiểm từ file và hình |
+| Prompt / Scenario | Expected Output Checks on Files & Renders |
 |---|---|
-| “Dịch sign sang VI, giữ dáng chữ và dấu; chỉ thay sign này” | Chọn đúng object; glyph không fallback; vị trí/width đọc được; field/event ngoài phạm vi không đổi |
-| “Cho chữ bám mặt bảng qua đoạn này” | Frame neo được ghi; native coords/PTS; mô hình vừa đủ; residual/held-out checks; render đầu/giữa/cuối và các cực trị |
-| “Tâm luôn khớp nhưng hai mép trượt khi camera quay” | Không chốt theo centroid; đối chiếu width/height/shear/corner và điểm kiểm phân bố; chỉ nâng model khi dữ liệu ủng hộ |
-| “Đầu mờ, về cuối rõ dần nhưng chữ thay thế vẫn nổi” | So độ rõ với chi tiết cùng điều kiện quang học; geometry không đổi để bù blur; kiểm contrast/nền che và các mốc gần ổn định, không áp ramp mặc định |
-| “Dịch thiết kế xuống trên mặt nghiêng, giữ mọi motion” | Đổi placement reference rồi project; frame khác góc/scale vẫn bám mặt; không cộng cùng screen offset vào mọi frame |
-| “Một phần mặt bị uốn/parallax, homography không còn khớp” | Nhận ra residual theo vùng; không ép một H hoặc đổi correspondence để che lỗi; chọn segment/biểu diễn phù hợp và giữ uncertainty |
-| “Bảng bị che giữa đoạn, khôi phục motion khi thấy lại” | Không đo điểm trên occluder như thuộc bảng; đoạn thiếu có nhãn; anchor sau occlusion không drift; mask/text không lộ sai frame |
-| “Mask khớp nhưng chữ perspective còn trôi” | Giữ mask đã đúng; test glyph/pivot/model riêng; không chốt chỉ bằng bốn góc shape |
-| “Làm glow nhẹ hơn, giữ tất cả timing và chuyển động” | Thay đúng component/param; onsets và track giữ nguyên; sinh lại không mất chỉnh tay đã duyệt |
-| “Giữ nhịp karaoke, làm intro thong thả hơn” | Hai clock tách rõ; mọi onset tuyệt đối giữ; chữ settle theo deadline từng âm; không restart fade trong FBF |
-| “Tối ưu sign nhiều lớp” | Baseline/candidate cùng renderer/font/PTS; RGBA khác biệt được xem; CPU/bitmap đo ở peak; không chỉ báo file nhỏ hơn |
-| “Tiếp tục bản vừa duyệt từ harness khác” | Mở đúng source/hash/scene state; tiếp tục candidate hiện hành; giữ mapping nguồn→output, font và phần khóa |
+| "Translate this sign to VI, match letterforms and diacritics; change only this sign" | Exact object selected; zero font fallback; readable placement/width; out-of-scope fields/events untouched |
+| "Track text onto this board across the shot" | Anchor frames logged; native coords/PTS; minimal sufficient model; residual/held-out checks; rendered start/mid/end and extrema |
+| "Center stays locked but both edges drift as the camera pans" | Do not sign off by centroid; inspect width/height/shear/corners and distributed check points; upgrade motion model only when data supports it |
+| "Starts blurry, sharpens toward the end, yet replacement text still pops out" | Match sharpness to features under identical optics; never warp geometry to compensate for blur; check contrast/background cover and near-steady frames rather than applying a default ramp |
+| "Shift the layout downward on the tilted surface, keep all motion" | Update placement in reference space then project; other angles/scales stay locked to surface; never add a constant screen offset across all frames |
+| "Part of the surface warps/parallaxes and homography no longer fits" | Identify regional residuals; never force a single H or fudge correspondences to hide error; pick a segmented/appropriate representation and preserve uncertainty |
+| "Board gets occluded mid-shot; recover motion when it reappears" | Never sample occluder points as surface points; label missing spans; post-occlusion anchor does not drift; mask/text never leaks on wrong frames |
+| "Mask fits but perspective text still drifts" | Keep the verified mask; test glyph/pivot/model independently; never sign off on four shape corners alone |
+| "Soften the glow, keep all timing and motion" | Change only the target component/param; onsets and tracking stay intact; regeneration preserves approved manual tweaks |
+| "Keep karaoke rhythm, make the intro more relaxed" | Two clocks kept cleanly separate; all absolute onsets preserved; text settles before each syllable deadline; fade never restarts inside FBF |
+| "Optimize a multi-layer sign" | Baseline/candidate on same renderer/font/PTS; RGBA diff visually inspected; CPU/bitmap measured at peak; never report smaller byte size alone |
+| "Continue the just-approved build from another harness" | Load exact source/hash/scene state; continue current candidate; preserve source→output mapping, fonts, and locked components |
 
-Chọn case phù hợp tác vụ, không bắt chạy toàn bộ cho sửa nhỏ. Cung cấp người đánh giá **prompt, nguồn và skill**, chưa đưa đáp án mong đợi; sau đó so output theo hợp đồng. Khi không có footage hoặc model run được phép, giữ các case là `not_run`, không ghi pass theo tài liệu.
+Select cases matching the task rather than running the full suite for minor edits. Give evaluators the **prompt, sources, and skill** without the expected answer, then grade output against the contract. Without authorized footage or model runs, mark cases `not_run`—never mark `pass` from documentation alone.
 
-## Ghi kết quả
+## Recording Results
 
-Ghi harness/surface/version khi lấy được, model khi runtime cung cấp, Python/dependencies, nguồn/hash, tool calls cần thiết, candidate và ảnh check. Với mỗi case: `pass`, `fail`, `partial`, `not_run`, kèm lỗi và bằng chứng cụ thể. Một helper chạy trong terminal của Codex không được báo là Claude/OpenCode/Antigravity đã hoàn thành bài prompt. Khi lỗi lặp lại, sửa instruction/tool theo lỗi quan sát rồi thử lại đúng case; không thêm quy tắc chung thiếu bằng chứng.
+Log harness/surface/version when available, model when exposed by runtime, Python/dependencies, sources/hashes, required tool calls, candidates, and check renders. Score each case `pass`, `fail`, `partial`, or `not_run` with concrete findings and evidence. A helper run in a Codex terminal must never be reported as Claude/OpenCode/Antigravity passing a prompt eval. When an error recurs, fix the instruction or tool for the observed failure and re-test that exact case rather than adding speculative blanket rules.

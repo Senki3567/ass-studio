@@ -1,33 +1,33 @@
-# Mô hình ASS và thao tác không làm hỏng file
+# ASS Data Model & Lossless File Operations
 
-## Đọc theo section và Format
+## Reading by Section and `Format:`
 
-ASS không phải CSV thông thường. Phân biệt [Script Info], [V4+ Styles], [Events], [Fonts], [Graphics] và [Aegisub Extradata]. `Dialogue:` đặt sau section Extradata có thể bị Aegisub bỏ qua dù một bộ parser tự viết vẫn tìm thấy nó. Chèn event trước section tiếp theo, không nối tùy tiện cuối file.
+ASS is not standard CSV. Distinguish `[Script Info]`, `[V4+ Styles]`, `[Events]`, `[Fonts]`, `[Graphics]`, and `[Aegisub Extradata]`. A `Dialogue:` line placed after `[Aegisub Extradata]` may be ignored by Aegisub even if a custom parser finds it. Insert events before the next section header—never append blindly to EOF.
 
-Đọc `Format:` riêng cho Styles và Events, kể cả khi file đổi Format giữa chừng. `Name` trong định dạng chuẩn là trường Actor của giao diện. Khi Text ở cuối, split tối đa số-trường-trừ-một lần: dấu phẩy còn lại thuộc Text. Các trường trước Text không có cơ chế quote CSV để chứa dấu phẩy; ghi note Effect bằng dấu chấm phẩy hoặc câu khác. Với layout không thể phân tách không mơ hồ, dừng phép sửa tự động và đọc lại format, đừng đoán.
+Parse `Format:` independently for Styles and Events, even if a file redefines `Format:` mid-section. `Name` in the standard format corresponds to the `Actor` field in the UI. When `Text` is the final column, split at most `(num_fields - 1)` times: all remaining commas belong to `Text`. Fields before `Text` have no CSV quoting mechanism for commas; write `Effect` notes with semicolons or alternate phrasing. For layouts that cannot be split unambiguously, stop automated edits and re-read the format—never guess.
 
-Giữ BOM, encoding và từng newline; không dùng một exporter chuẩn hóa toàn file cho yêu cầu sửa một trường. Giữ Comment/Dialogue, thứ tự layer/event, margin, Actor, Effect, font nhúng, project garbage và extradata ngoài phạm vi. LFS pointer không phải ASS: lấy object thực trước khi parse hoặc render.
+Preserve BOM, encoding, and exact newlines; never run a whole-file normalizing exporter for a single-field edit. Preserve `Comment`/`Dialogue` types, layer/event order, margins, `Actor`, `Effect`, embedded fonts, project garbage, and out-of-scope extradata. A Git LFS pointer is not an ASS file: fetch the real object before parsing or rendering.
 
-## Styles và override
+## Styles & Overrides
 
-Phân biệt thuộc tính kế thừa từ style với override đang có hiệu lực. Khi đổi event sang một style dùng chung, so đủ font/family, size, primary/secondary/outline/shadow color+alpha, bold/italic/underline/strikeout, scale, spacing, angle, border style, outline, shadow, alignment, margin và encoding. Margin event bằng 0 thường kế thừa style. BorderStyle 3 hoặc Encoding không có một phép thay bằng tag thông thường tương đương cho mọi renderer: nếu không chứng minh được, giữ style phù hợp hoặc nêu giới hạn.
+Distinguish style-inherited properties from active inline overrides. When migrating an event to a shared style, compare all fields: font/family, size, primary/secondary/outline/shadow color + alpha, bold/italic/underline/strikeout, scale, spacing, angle, border style, outline, shadow, alignment, margins, and encoding. Event margins set to `0` typically inherit from the style. `BorderStyle 3` and `Encoding` have no universal override-tag equivalent across all renderers: unless proven equivalent, keep a matching style or document the limitation.
 
-Đọc các reset `\r` và `\rTênStyle`, tag sau reset, transform và alpha từng kênh; thêm override chỉ ở đầu Text có thể bị reset về sau. Không đổi định nghĩa style dùng chung để sửa một sign. Nếu dự án yêu cầu gom style, tái hiện phần kế thừa cần thiết bằng override/event margins và render trước/sau bằng đúng font. Comment nguồn cũng cần giữ ngoại hình khi người dùng bật lại.
+Account for `\r` and `\rStyleName` resets, post-reset tags, transforms, and per-channel alpha; prepending an override at the start of `Text` can be wiped out by a later reset. Never modify a shared style definition just to fix one sign. If a project requires style consolidation, reproduce inherited attributes via overrides/event margins and render before/after with the real font. Commented source lines must also preserve their appearance if the user re-enables them.
 
-Xác định file font thực và tên family nội bộ, không dựa vào tên `.ttf`. Chú ý font fallback cho dấu Việt, italic/bold và synthetic bold. Giữ shape/glyph được duyệt; outline chữ dùng để khoét box phải đúng font, shaping và scale của chữ render.
+Identify the actual font file and internal family name—never rely on the `.ttf` filename. Watch for fallback fonts on Vietnamese diacritics, italic/bold variants, and synthetic bold. Preserve approved shapes/glyphs; text outlines used to punch holes in boxes must match the exact font, shaping, and scale of the rendered text.
 
-## Các hệ tọa độ và thời gian
+## Coordinate Systems & Time Clocks
 
-PlayRes là hệ tọa độ script; resolution video, resolution hiển thị, pixel aspect và LayoutRes có thể khác. Theo dõi cả bốn trước khi fit tọa độ. `\pN` scale drawing theo hệ số 2^(N-1); p4 coordinates không phải pixels p1. Vector clip cũng có scale riêng. `\an` chọn neo cho pos/move; `\org` đặt pivot quay, không phải vị trí chữ.
+`PlayRes` is the script coordinate space; video resolution, display resolution, pixel aspect ratio (SAR), and `LayoutRes` may differ. Track all four before fitting coordinates. `\pN` scales drawing coordinates by $2^{N-1}$; `\p4` coordinates are not `\p1` pixels. Vector clips also have their own scale factor. `\an` sets the anchor for `\pos`/`\move`; `\org` sets the rotation pivot, not the text position.
 
-Thời gian Start/End ASS dùng centisecond. Move/transform/fade có các tham số millisecond tương đối với event; karaoke duration thông thường dùng centisecond. Màu ASS BGR, alpha 00 là hiện và FF là trong suốt. `\N`, `\n`, `\h`, reset và tag chức năng không phải câu chữ để xóa khi biên tập. Không strip tất cả brace để thay Text rồi quên tái dựng tag.
+ASS `Start`/`End` timestamps use centiseconds. `\move`, `\t`, and `\fad`/`\fade` take milliseconds relative to the event; standard karaoke durations (`\k`, `\kf`, `\ko`) use centiseconds. ASS colors are BGR (`&HBBGGRR&`), and alpha `00` is opaque while `FF` is transparent. `\N`, `\n`, `\h`, resets, and functional tags are not prose to strip during editing. Never strip all `{...}` braces to replace `Text` and forget to reconstruct tags.
 
-## Extradata, fold và nguồn
+## Extradata, Folds & Source Provenance
 
-Giữ `[Aegisub Extradata]` cùng các marker `{=id}` hoặc marker nhiều ID. Fold là metadata của extension đang dùng, không phải chuẩn ASS render phổ quát. Đọc ví dụ fold hiện có trong dự án. Cấp ID mới lớn hơn cả IDs định nghĩa lẫn tham chiếu; group ID cũng cần riêng. Di chuyển khối giữ nguyên thứ tự nội bộ. Kiểm tra fold bao trọn khối và section vẫn hợp lệ; reorder có thể đổi stacking khi layer/time cùng nhau nên cần render.
+Preserve `[Aegisub Extradata]` along with `{=id}` or multi-ID markers. Folds are extension metadata, not a universal ASS rendering standard. Inspect existing fold examples in the project. Allocate new IDs strictly greater than both defined and referenced IDs; group IDs must also be unique. Moving blocks must preserve internal order. Verify that folds enclose the full block and sections remain valid; reordering can change stacking order when layer and time overlap, so render-verify afterward.
 
-## Helper
+## Helpers
 
-`ass_tools.py inspect` báo section, layout, style/font, loại event, time span, mức đồng thời, các dòng event lạc section và ID chưa định nghĩa. `patch` dành cho sửa trường trên event đã có; không tự migrate style, fold, chèn event hay sửa tag bằng regex tổng quát. Các thao tác cấu trúc phức tạp dùng generator riêng và so invariant tương ứng.
+`ass_tools.py inspect` reports sections, layout, styles/fonts, event types, time spans, concurrency peaks, out-of-section event lines, and undefined extradata IDs. `patch` is strictly for field-level edits on existing events; do not use it to auto-migrate styles, folds, insert events, or rewrite tags via generic regex. Complex structural operations require a dedicated generator with matching invariant checks.
 
-Tra semantics tag khi cần: [Aegisub ASS Override Tags](https://aegisub.org/docs/latest/ass_tags/). Đối với tính năng khác biệt renderer, đọc tài liệu hoặc code của đúng phiên bản mục tiêu.
+Look up tag semantics as needed: [Aegisub ASS Override Tags](https://aegisub.org/docs/latest/ass_tags/). For renderer-specific differences, read the documentation or source code of the exact target version.

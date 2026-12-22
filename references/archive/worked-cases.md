@@ -1,50 +1,49 @@
-# Các ca đã làm và cách tái sử dụng
+# Worked Cases & Safe Reuse
 
-Các ca này cung cấp quyết định và failure modes. File path/hash/thông số là bằng chứng một dự án tại một thời điểm, không là cấu hình mặc định cho phim khác. Khi đang ở repo cũ, đọc bản hiện hành và báo cáo đúng hash trước khi chạy lại script lịch sử.
+These cases document decisions and failure modes. File paths, hashes, and parameters are evidence from a specific project at a specific point in time—never defaults for other titles. When revisiting an old repo, inspect current files and log live hashes before re-running historical scripts.
 
-## OP Waiting in the Summer
+## Ano Natsu (Waiting in the Summer) OP
 
-Motif film đưa từng chữ từ cửa sổ phim tới vị trí dòng chuẩn; chỉ Romaji đang hát rung nhẹ theo gate phim 8mm. Điều quyết định timing là deadline từng syllable/glyph, không phải cả dòng intro hoàn tất rồi mới bật karaoke. Dòng đầu tại cut có thể không intro; giữ mốc hát đã time thay vì dời nhấn.
+Film-gate motif slides each character from the film window into its final line slot; only the actively sung Romaji trembles with 8mm gate jitter. Timing is governed by per-syllable/glyph deadlines, not waiting for the whole line's intro to finish before starting karaoke. The opening line at a cut may skip the intro; keep timed vocal onsets rather than shifting emphasis.
 
-Nguồn `op_fx/op_source.ass`; generator `op_fx/generate_op_fx.py` / `rebuild/build.py`; cấu hình `palette.json`, `karaoke_motion.json`; output `op_effect.ass`. Dữ liệu ví dụ: 180 khoảng sung, 16.239 effect events, khoảng 7,76 MB. Frame đầu tập 1 là 2800; Start ASS 116.780 s và highlight đầu 116.980 s là hai mốc riêng.
+Source `op_fx/op_source.ass`; generator `op_fx/generate_op_fx.py` / `rebuild/build.py`; configs `palette.json`, `karaoke_motion.json`; output `op_effect.ass`. Example stats: 180 sung spans, 16,239 effect events, ~7.76 MB. Episode 1 first frame is `2800`; ASS `Start` (`116.780 s`) and first highlight (`116.980 s`) are distinct timestamps.
 
-Grade đầu OP được khảo sát qua storyboard toàn bài và frame kề; hồi xanh theo curve đo, không lặp xanh tự động ở montage tự nhiên. Rung 12 Hz, dưới 1px ngang và roll rất nhỏ là lựa chọn riêng ở 1080p; không thêm particle/noise layers. Benchmark có tuần tự, renderer mới, cache nhỏ và bitmap area, ghi rõ chưa chứng minh playback máy yếu.
+Opening OP color grading was surveyed via a full-song storyboard and adjacent frames; cyan recovery followed a measured curve rather than auto-repeating cyan on natural montage shots. `12 Hz` jitter, `< 1 px` horizontal shift, and tiny roll were 1080p-specific choices; no particle/noise layers were added. Benchmarks covered sequential warm-cache, fresh renderer, small cache, and bitmap area, explicitly noting weak-device playback remained unproven.
 
-Triển khai source comments + effect trong cùng fold, sau thoại, style chung theo brief; 11 tập có anchor riêng, 12/OVA ngoại lệ. Các comment Romaji/Việt cần preserve appearance khi gom hai style; chỉ đổi tên style chưa đủ.
+Deployed source comments + effects inside the same fold after dialogue under shared brief styles; 11 episodes had individual anchors, episode 12 / OVA were exceptions. Merging two Romaji/Vietnamese styles required preserving visual appearance—renaming styles alone was insufficient.
 
-Bản NC raw so được first OP frame 234 với frame 2800 tập 1, kiểm tra thêm giữa/cuối; đủ 437 title events gồm các layer không có Name. Video output 2208 frames, 92.094s, MP4 khoảng 48 MB. Cần verify đường dẫn sau người dùng di chuyển video; những path trong báo cáo render không tự là path commit hiện tại.
+The NC raw matched first OP frame `234` to episode 1 frame `2800` (verified at start, middle, and end), capturing all 437 title events including unnamed layers. Output video: 2,208 frames, `92.094 s`, ~48 MB MP4. Re-verify paths after user moves videos; paths in old render reports do not necessarily match the current commit.
 
-## Title TV/OVA
+## TV / OVA Title
 
-`typeset_ova_title/` chứa nguồn, đo tracking/blur, generator và deployment. Title có progression nét, camera zoom/rung, box strip và pha invert. Những lần sửa quan trọng:
+`typeset_ova_title/` holds sources, tracking/blur measurements, generators, and deployment scripts. The title features stroke progression, camera zoom/shake, box strips, and an inversion phase. Key fixes:
 
-- Landmark đang hình thành/invert gây fit sai; dùng kana đã rõ và registration tuyệt đối về frame rõ để giảm drift.
-- Chữ “hè” khoét box bằng outline font thật; shape khoét vẽ tay không khớp chữ đổi màu.
-- Motion blur có core rõ + underlay động được fit từ footprint, không chỉ một sigma giả hoặc hai ghost lấy từ frame sau.
-- Event đặt sau Extradata bị Aegisub bỏ; sửa insertion vào đúng Events, không chỉ nhìn parser tìm Dialogue.
-- Generator phải đọc nguồn cố định, không lấy bản đã triển khai rồi nhân effect lại.
+- Partially formed or inverted landmarks caused bad fits; anchored on crisp kana with absolute registration back to a clear frame to suppress drift.
+- Cutout for `"hè"` in the box used real font outlines; hand-drawn cutout shapes mismatched color-changing text.
+- Motion blur used a crisp core + dynamic underlay fitted to real footprint, not a single fake sigma or two ghost copies from adjacent frames.
+- Events inserted after `[Aegisub Extradata]` were ignored by Aegisub; fixed insertion into `[Events]` rather than trusting a parser that merely found `Dialogue:` lines.
+- Generators must read a frozen editable source, never re-consume an already deployed file and multiply effects.
 
-Giá trị đo, số strip, thời điểm đủ nét và quãng trượt là của footage này; yêu cầu mới cần đo lại.
+Measured values, strip counts, crispness timestamps, and slide distances belong solely to this footage; re-measure for any new brief.
 
-## Sign Công viên / KAIKOEN
+## Park Sign / KAIKOEN
 
-Mask đã khớp nhưng glyph méo/trôi khi phối fixed org, 3D rotation và move. Cách sửa là fit chữ thật ở frame đầu bằng 2D scale/roll/shear/position phù hợp cảnh, giữ masking, rồi kiểm chứng toàn 83 frame. Max centroid error dưới 0.13px là bằng chứng hỗ trợ; quan trọng là visible glyph shape và alignment cũng đúng. Không biến ca này thành lệnh xóa frx/fry/org của mọi sign.
+The mask fit cleanly, yet glyphs warped/drifted when mixing fixed `\org`, 3D rotation, and `\move`. The fix fitted the real text on the opening frame with scene-appropriate 2D scale/roll/shear/position, kept masking intact, and verified all 83 frames. Max centroid error `< 0.13 px` was supporting evidence; what mattered was that visible glyph shape and alignment held. Never turn this case into a blanket ban on `\frx`/`\fry`/`\org`.
 
-## OVA thoại và ghi note
+## OVA Dialogue & Review Notes
 
-Một đợt QC 383 cue phân biệt lỗi chắc với cần nghe; note chỉ trong Effect. ASCII comma trong Effect làm hỏng phân tách, nên plan guard field và nguyên BOM/CRLF. Tên riêng từ audio mơ hồ không được tự thêm; pronoun ở điện thoại và hai speaker đồng thời cần ngữ cảnh/audio, không chỉ Actor/transcript label.
+A 383-cue QC pass separated confirmed errors from needs-listening items, placing notes strictly in `Effect`. ASCII commas in `Effect` break ASS field parsing, so guarded patch plans enforced field scope and byte-identical BOM/CRLF. Never invent proper names from ambiguous audio; telephone pronouns and simultaneous speakers require context/audio rather than trusting `Actor` or transcript labels.
 
-## Căn nguồn và phục hồi karaoke
+## Alignment & Karaoke Recovery
 
-EN-first nghĩa là đi tìm VI đúng theo từng câu EN rồi dùng JP xác minh; timing không được quyết định split/merge/missing. Bản Full theo hợp đồng có thể giữ EN reference và provenance; không dùng bước hậu xử lý xóa chúng. Bản dịch JP độc lập là một output khác nếu được yêu cầu.
+EN-first means locating the matching VI span per EN cue and verifying with JP; timing never decides `split`/`merge`/`missing`. Auditable `Full` outputs preserve `{EN}` comments and provenance by contract—never post-process them away. Independent direct-JP translations are separate deliverables when requested.
 
-Khi phục hồi karaoke chỉ còn rendered effect, giữ master render và tái tạo source lyrics/timing + generator. Thay font Việt cần render shaping và right alignment thực; tách bản variant khỏi master khi brief yêu cầu. “Có nguồn” chưa đủ nếu generator không thể tái tạo ngoại hình đã duyệt.
+When recovering karaoke that only survives as rendered effects, keep the rendered master and reconstruct source lyrics/timing plus the generator. Swapping to a Vietnamese font requires testing real shaping and right-alignment; keep variants separate from the master when requested. "Having a source" is insufficient unless the generator reproduces the approved look.
 
-## Rà soát thoại 13 tập, sửa gradient ED và chú thích không phá hủy
+## 13-Episode Dialogue Audit, ED Gradient Repair & Non-Destructive Annotations
 
-- **Phạm vi**: 13 tập (12 tập TV + 1 OVA), 5.412 cue thoại, 12 tập JP sub đối chiếu.
-- **Sửa chính tả ED bảo toàn chuyển màu**: Khắc phục lỗi lặp chữ "cũng cũng", "nửa nửa" trên các dòng có `\3c&H...&` từng ký tự. Áp dụng nội suy tuyến tính RGB giữa hai màu anchor, bảo toàn hoàn hảo độ mượt của gradient. Đồng bộ `\fad(180,180)` → `\fad(200,200)` nhưng loại trừ hoàn toàn các dòng có `0` (`\fad(0,200)`). Kiểm chứng bằng screenshot render thực tế trước khi chốt.
-- **Dọn asset & Style**: Đồng bộ margin tập 9 từ `20,20,20,2` sang `160,160,60,1` và màu thoại trùng khớp các tập khác. Dọn 12 style mồ côi. Bóc tách 2.783 dòng font nhúng khỏi ASS tập 6 sau khi kiểm tra font đã có trong thư mục `fonts/`.
-- **Đội ngũ Multi-Agent & Chống Facade**: Triển khai nhóm chuyên trách (Orchestrator, Linguistic Worker, Timing Worker, Challenger, Forensic Auditor). Ép buộc giao thức kiểm toán pháp y: cấm kết quả hardcoded, chạy test suite tự động parse trực tiếp từ file trên đĩa và khóa hash baseline SHA-256.
-- **Ghi chú QC không phá hủy**: Ghi nhận 38 lỗi vào file dưới dạng dòng `Comment:` mang style `Sign-CưongwtBas`, tag `{\an9\fnArial\fs40\bord2}`, ghim góc trên bên phải màn hình và mang đúng timing của câu thoại. Giữ nguyên 100% nội dung và số lượng câu thoại `Dialogue:` ban đầu.
-
+- **Scope**: 13 episodes (12 TV + 1 OVA), 5,412 dialogue cues, 12 JP reference subs.
+- **Gradient-preserving ED typo fix**: Fixed doubled words (`"cũng cũng"`, `"nửa nửa"`) on per-character `\3c&H...&` lines using linear RGB interpolation between anchor colors to preserve gradient smoothness. Synced `\fad(180,180)` → `\fad(200,200)` while strictly excluding lines with `0` (`\fad(0,200)`). Verified via actual rendered screenshots before sign-off.
+- **Asset & style cleanup**: Synced episode 9 margins from `20,20,20,2` to `160,160,60,1` and matched dialogue colors across the series. Pruned 12 orphan styles. Extracted 2,783 lines of embedded fonts from episode 6 ASS after verifying the fonts already existed in `fonts/`.
+- **Multi-agent team & anti-facade protocol**: Deployed dedicated roles (Orchestrator, Linguistic Worker, Timing Worker, Challenger, Forensic Auditor). Enforced forensic auditing: zero hardcoded results, automated test suites parsing directly from disk, and locked SHA-256 baseline hashes.
+- **Non-destructive QC annotations**: Logged 38 findings as `Comment:` lines using style `Sign-CưongwtBas` and `{\an9\fnArial\fs40\bord2}`, pinned top-right at exact dialogue timestamps, preserving 100% of original `Dialogue:` count and wording.

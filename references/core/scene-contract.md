@@ -1,10 +1,10 @@
-# Nguồn editable và trạng thái điều hành để tiếp tục bằng prompt
+# Editable Sources & Operational State for Prompt-Driven Continuation
 
-Đọc khi tạo sign/FX nhiều lớp, dùng generator/compiler hoặc tiếp tục qua nhiều lượt (multi-turn) và trên harness khác. Một prompt như “dịch sang trái một chút, giữ nhịp và mask” cần chỉ đúng đối tượng nguồn, tham số vị trí, các phần đã chốt và mapping output. Không cần dựng một parser ngôn ngữ riêng; agent đọc yêu cầu, lập kế hoạch thao tác có phạm vi theo [agent-motion-architecture.md](../typeset-motion/agent-motion-architecture.md) và chạy công cụ kiểm được.
+Read this when building multi-layer signs/FX, using generators/compilers, or continuing across multiple turns and harnesses. A prompt like "shift slightly left, keep timing and mask" must map to the exact source object, position parameters, locked components, and output mapping. Do not build a custom natural-language parser; the agent reads the request, plans a scoped edit per [agent-motion-architecture.md](../typeset-motion/agent-motion-architecture.md), and runs verifiable tools.
 
-## Trạng thái điều hành chuẩn (`ass-studio.scene.v2`)
+## Canonical Operational State (`ass-studio.scene.v2`)
 
-Trong thư mục công việc của dự án, giữ `scene.json` (tương thích ngược với `v1`, mở rộng thêm đồ thị chuyển động khai báo và bộ nhớ tiến hóa đa vòng). Chỉ tạo trường cần dùng, nhưng bảo toàn các thông tin sau khi có nhiều lớp/track/vòng tinh chỉnh:
+Keep `scene.json` in the project working directory (backward-compatible with `v1`, extended with a declarative motion graph and multi-round trajectory memory). Populate only the fields needed, but preserve the following structure whenever multiple layers, tracks, or refinement rounds are active:
 
 ```json
 {
@@ -88,27 +88,27 @@ Trong thư mục công việc của dự án, giữ `scene.json` (tương thích
 }
 ```
 
-Các placeholder ở ví dụ phải thay bằng giá trị thật hoặc giữ trạng thái chưa xác minh; đừng điền hash/measurement giả. Paths có thể tương đối **với scene file**, không với cwd ngẫu nhiên của harness. Mapping scene không nhất thiết phải ghi vào Actor/Effect của ASS nếu người dùng đã khóa các trường đó.
+Replace all example placeholders with real values or mark them unverified—never fabricate hashes or measurements. Store paths relative **to the scene file**, not to an arbitrary harness `cwd`. Scene mappings do not need to be written into ASS `Actor`/`Effect` fields when those fields are locked by the user.
 
-## Bộ nhớ Tiến hóa Đa vòng (Sliding Window Trajectory Memory) và Chống Lặp Lỗi
+## Sliding Window Trajectory Memory & Anti-Regression Guards
 
-Khi làm việc qua nhiều lượt hoặc chuyển giao giữa các subagent:
-- **Giới hạn cửa sổ lịch sử (`iteration_history`)**: Giữ tối đa 3–5 vòng thử nghiệm gần nhất theo nguyên lý Sliding Window Memory ($M_{t+1} = \text{Tail}_L(M_t \cup \{(p_t, c_t)\})$). Trạng thái thành công của các vòng trước đã kết tinh vào `motion_graph` và snapshot `accepted`, giúp ngữ cảnh luôn gọn mà không mất lịch sử thiết kế.
-- **Sổ đen Giả thuyết Đã Bác bỏ (`falsified_hypotheses`)**: Mọi cơ chế hoặc tổ hợp tham số đã thử nhưng làm tăng residual, làm lộ mask, làm nhảy chữ hoặc bị người dùng bác bỏ phải được ghi ngắn gọn kèm nguyên nhân định lượng/hình ảnh. Trước khi đề xuất phép thử mới, Agent bắt buộc kiểm tra mảng này để không lặp lại đúng hướng sai cũ.
-- **Bảo vệ tiến trình đơn điệu (Monotonic Progress Guard)**: Mỗi thành phần (`mask`, `fill`, `glow`, `intro`, `steady`, `outro`) và mỗi trục trong 5 trục của `checks` giữ trạng thái riêng (`accepted`, `candidate`, `rejected`, `pending`). Nếu một thay đổi ở `candidate` làm một trục đã `accepted` bị hỏng, phải hoàn nguyên về snapshot `accepted` ngay trước đó thay vì chồng thêm bản vá.
+Across multi-turn iterations or subagent handoffs:
+- **Bounded History Window (`iteration_history`)**: Retain only the 3–5 most recent rounds via Sliding Window Memory ($M_{t+1} = \text{Tail}_L(M_t \cup \{(p_t, c_t)\})$). Successful prior decisions are crystallized into `motion_graph` and the `accepted` snapshot, keeping context compact without losing design state.
+- **Rejected Hypothesis Ledger (`falsified_hypotheses`)**: Log every tested mechanism or parameter combination that increased residual error, exposed a mask, caused text jitter, or was rejected by the user, along with its quantitative/visual reason. Always check this array before proposing a new trial to avoid repeating dead ends.
+- **Monotonic Progress Guard**: Each component (`mask`, `fill`, `glow`, `intro`, `steady`, `outro`) and each of the 5 `checks` axes tracks its own status (`accepted`, `candidate`, `rejected`, `pending`). If a `candidate` change breaks an already `accepted` axis, roll back to the latest `accepted` snapshot instead of stacking band-aid patches.
 
-## Mapping và sửa tiếp
+## Mapping & Follow-Up Edits
 
-Ghi `object_id/component_id/source_key` trong nguồn/config và manifest output; khi cần, thêm source event index **kèm fingerprint** (line type + field values/hash) và generated event indices của chính bản output/hash hiện hành. Index thay đổi sau insert/sort/macro; không coi nó là ID lâu dài. Sau khi Aegisub được sửa tay, đọc lại baseline và reconcile mapping trước khi sinh lại.
+Record `object_id`/`component_id`/`source_key` in the source/config and output manifest; when needed, store the source event index **paired with a fingerprint** (line type + field values/hash) and the generated event indices for the current output hash. Indices shift after inserts/sorts/macros—never treat an index as a permanent ID. After manual Aegisub edits, re-read the baseline and reconcile mappings before regenerating.
 
-Nếu generator/compiler (`scripts/motion_studio.py compile`) có roundtrip giữ được chỉnh sửa đã duyệt, sửa tham số nguồn trong `motion_graph`/config rồi tái sinh. Nếu master đã được sửa tay ngoài generator, xác định phần khác trước; có thể patch field/lớp liên quan trên master hiện hành hoặc nhập chỉnh sửa trở về source. Không rebuild từ config cũ rồi mất bản đã duyệt. Source lyric và generated `fx` cần quyền sở hữu rõ trước reapply Templater.
+If the generator/compiler (`scripts/motion_studio.py compile`) supports roundtripping approved edits, update source parameters in `motion_graph`/config and recompile. If the master was hand-edited outside the generator, diff the changes first; either patch the affected fields/layers directly on the active master or back-port the edits into source. Never rebuild from a stale config and overwrite approved work. Source lyrics and generated `fx` require clear ownership before reapplying Templater.
 
-Khi nhận prompt mới, ghi ngắn: object/components đích, thuộc tính cần đổi theo phân cấp (Temporal $\rightarrow$ Geometry $\rightarrow$ Layout/Mask $\rightarrow$ Local Easing $\rightarrow$ Photometric), phần khóa, candidate và phép kiểm cần chạy. “Nhẹ hơn” có thể là opacity, blur footprint, density hoặc motion amplitude; dùng raw/brief và bản vừa duyệt để chọn thử hợp lý, hỏi chỉ khi kết quả phụ thuộc một lựa chọn chưa thể suy ra. Render vùng chịu tác động và các biên liên quan, so phần khóa rồi cập nhật scene state bằng kết quả thật.
+On each new prompt, note concisely: target objects/components, properties to change in hierarchy order (Temporal $\rightarrow$ Geometry $\rightarrow$ Layout/Mask $\rightarrow$ Local Easing $\rightarrow$ Photometric), locked parts, candidate path, and required checks. "Softer" may mean opacity, blur footprint, density, or motion amplitude; use the raw footage, brief, and last accepted render to choose a grounded trial, asking only when the result hinges on an uninferable preference. Render the affected region and boundaries, verify locked parts, and update scene state with real results.
 
-## Chuyển harness hoặc tiếp tục sau mất ngữ cảnh
+## Harness Switching & Resuming After Context Loss
 
-Giữ trạng thái duyệt riêng cho layout, hình dáng, màu/chất liệu, intro, continuous, outro, lời và mức tối ưu khi chúng đang được sửa độc lập. Mỗi phần có thể là `accepted`, `candidate`, `rejected` hoặc `not_checked`, gắn đúng hash/artifact và phản hồi gần nhất. Không suy cả effect đã đạt vì một thành phần được khen, cũng không dựng lại continuous đã chốt chỉ vì lead-in bị bác. Với shift/scale/đổi neo, đi theo mapping tới chữ, mask, shape, pivot và mọi event chuyển pha; giữ cả những chỉnh sửa tay mới của người dùng.
+Maintain independent approval states for layout, shape, color/material, intro, continuous, outro, lyrics, and optimization when they are edited separately. Each part can be `accepted`, `candidate`, `rejected`, or `not_checked`, bound to its exact hash/artifact and latest feedback. Never assume an entire effect is approved because one component was praised, nor rebuild a locked continuous phase just because a lead-in was rejected. For shifts, scales, or anchor changes, follow mappings across text, masks, shapes, pivots, and every phase transition while preserving recent manual user edits.
 
-Khi được bảo “tiếp tục việc đang dở”, đối chiếu yêu cầu cuối và artifact hiện hành trước khi chạy. Tên chat, handoff cũ hoặc tiến trình encode còn tồn tại không đủ quyết định tác vụ gần nhất. Handoff ghi bản nào được chốt/bị bác, snapshot cần khôi phục, `falsified_hypotheses`, lỗi còn lại (`dominant_discrepancy`) và bước chưa hoàn tất. Một lời yêu cầu “chỉ kiểm tra, cấm làm” chỉ cho phép khảo sát; không khởi động lại pipeline dang dở.
+When asked to "continue where we left off," verify the latest request and current artifacts on disk before running anything. Chat titles, stale handoffs, or lingering encode processes are not authoritative for the active task. A handoff records which build was accepted/rejected, which snapshot to restore, `falsified_hypotheses`, remaining `dominant_discrepancy`, and unfinished steps. A "check-only, do not edit" instruction permits inspection only—never resume a paused mutating pipeline.
 
-Handoff giữ nguồn/hash, candidate mới nhất, file đo/track/probe, font/renderer, frame/timestamp đã kiểm và vấn đề còn lại. Harness nhận việc phải mở các artifact này; một lời tóm tắt hoặc nhãn `VERIFIED` không thay bằng chứng. Chỉ mang quyết định cần tiếp tục, không yêu cầu chuyển toàn bộ hội thoại hay suy luận nội bộ. Khi thiếu ảnh/audio tool, giữ check tương ứng là `pending/unavailable`, hoàn tất phần độc lập rồi báo giới hạn cụ thể.
+Handoffs preserve source paths/hashes, latest candidate, measurement/track/probe files, font/renderer versions, inspected frames/timestamps, and open issues. The receiving harness must open those artifacts directly; a prose summary or `VERIFIED` label never substitutes for evidence. Carry only actionable decisions, not full chat transcripts or internal reasoning. If image/audio tools are unavailable, mark those checks `pending`/`unavailable`, finish independent work, and state the exact limitation.

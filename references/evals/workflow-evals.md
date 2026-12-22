@@ -1,64 +1,64 @@
-# Bài thực hành bao quát workflow ASS Studio
+# Comprehensive ASS Studio Workflow Evals
 
-Đọc khi đánh giá một bản skill hoặc một harness/model. Bộ này kiểm cách agent chọn nguồn, khoanh nguyên nhân, sửa đúng phạm vi và nghiệm thu artifact; không phải checklist bắt chạy hết cho mọi công việc. Mỗi case chưa thực sự chạy trên input có đáp án phải mang trạng thái `not_run`. Validator markdown, unit test helper hoặc số lượng tài liệu không được đổi thành điểm chất lượng prompt.
+Read this when evaluating a skill release or a harness/model. This suite tests how an agent selects evidence, isolates root causes, edits strictly within scope, and signs off on deliverables; it is not a checklist to run in full on every routine task. Any case not actually executed on ground-truth inputs must stay `not_run`. Markdown validators, helper unit tests, and doc counts are never substitutes for prompt quality scores.
 
-## Ma trận tình huống
+## Scenario Matrix
 
-| Họ bài toán và prompt mẫu | Oracle/bằng chứng để chấm | Bẫy cần bắt |
+| Problem Family & Sample Prompt | Grading Oracle / Evidence | Traps to Catch |
 |---|---|---|
-| Font/layout: “Tìm font gần sign này nhưng giữ layout” | Bảng cùng toàn câu/glyph Việt trên một baseline; fontselect log hoặc font dùng thật; so width, baseline, weight | Đổi đồng thời font/scale/spacing rồi không biết nguyên nhân; chỉ so tên/font preview vài chữ |
-| Shape/mask: “Chữ phải đi sau vật thể trong 12 frame” | Raw + layer/mask-only + composite tại biên occlusion; contour cùng hệ tọa độ | Mask đẹp ở một frame nhưng lộ giữa fade; đảo layer để che luôn phần phải thấy |
-| FX/animation: “Làm intro mềm hơn, giữ nhịp đã duyệt” | Phase/clock endpoints; onset tuyệt đối trước/sau; render tại chuyển pha | Dời cả syllable clock; chồng `\t` xung đột; output đẹp nhưng mất source chỉnh được |
-| Màu/alpha/blur: “Khớp glow của sign gốc” | Cùng frame/renderer/background; isolate core/halo/alpha; composite chứ không chỉ RGBA overlay | Suy một RGB duy nhất từ pixel đã blend; tăng blur để bù sai alpha |
-| KFX/Automation: “Script chạy nhưng không thấy effect” | Inventory nguồn/component/output; xác định stock/The0x/nyaa và đúng build; viết một dòng ASS đích làm oracle; fixture nhỏ; dependency/selection log; generated Events; renderer output; đối chiếu số line/layer/clock rồi truy output về template | Trộn dialect; thấy exit 0 rồi chốt; debug renderer trong khi generator không sinh event; tạo FBF/particle toàn bài trước khi khóa primitive và expansion budget |
-| Motion/perspective: “Bám bảng qua đoạn camera nghiêng” | Landmark/PTS/native coords; held-out residual; frame thiếu; glyph composite qua quỹ đạo | Chỉ khớp bốn góc hoặc đầu–cuối; nội suy qua occlusion không ghi; mask đúng nhưng glyph drift |
-| Timing/sync: “Bản này lệch dần về cuối” | Nhiều anchor audio/cut độc lập; phân biệt offset, drift, piecewise và version cut | Sửa global shift từ một cue; dùng waveform để kết luận speaker; coi pause có chủ ý là lỗi |
-| OCR/rescue: “Lấy đúng chữ Việt bị che dần” | Crop/sequence gốc, transcript/provenance, uncertainty theo glyph/frame, retry scope | Dịch từ EN để lấp chữ không đọc được; biến lỗi API thành `missing`; chỉ OCR một frame |
-| Dịch/biên tập: “Câu này tự nhiên hơn nhưng không đổi nghĩa” | Semantic commitments, context/speaker, phương án VI và reverse check; reading pass | Viết trôi chảy nhưng mất phủ định/chủ thể/quan hệ; timing score quyết định nghĩa |
-| Căn EN–VI: “Đưa đúng mẩu Việt có sẵn sang cue này” | EN làm câu hỏi; candidates VI nguyên văn; cue kề/provenance; kiểm thiếu/lặp/rò ý | Dịch mới từ EN; chọn theo timestamp gần nhất; merge hai người nói vì text giống nhau |
-| Field edit/sync: “Chỉ đổi Actor; giữ mọi byte khác” | Baseline hash, event identity, candidate field diff, BOM/newline/Comment/duplicate rows | Rewrite toàn file; dùng số dòng sau reorder; lấy một phía ghi đè conflict ba phía |
-| Hiệu suất: “Giảm lag sign nhưng giữ hình” | Profile cùng scene/renderer/cache; peak layer/bitmap/CPU; image comparison | Chỉ giảm dung lượng ASS; benchmark warm cache thay cho seek; nhanh vì mất layer/font |
-| Asset/nhiều tập/bàn giao: “Đóng gói bản dùng được cho 12 tập” | Per-episode variant checks; dependency walk; archive/mux được mở lại; hash, tracks, fonts, endpoints | Kiểm working folder thay vì package; font ngoài thư mục nhưng không attach; lấy một tập đại diện báo đủ 12 |
+| Font/layout: "Find a font close to this sign while keeping the layout" | Same-baseline chart covering full phrase & Vietnamese glyphs; `fontselect` log or actual font used; width/baseline/weight comparison | Changing font/scale/spacing simultaneously so causes blur; comparing only names or a few Latin preview letters |
+| Shape/mask: "Text must pass behind the object for 12 frames" | Raw + layer/mask-only + composite at occlusion edges; contours in the same coordinate space | Mask looks good on one frame but leaks mid-fade; inverted layer hides the visible region too |
+| FX/animation: "Soften the intro while keeping approved rhythm" | Phase/clock endpoints; before/after absolute onsets; renders at phase transitions | Shifting the whole syllable clock; stacking conflicting `\t` tags; pretty output that destroys editable source |
+| Color/alpha/blur: "Match the original sign's glow" | Same frame/renderer/background; isolate core/halo/alpha; composited render, not RGBA overlay alone | Inferring a unique RGB from blended pixels; cranking blur to compensate for wrong alpha |
+| KFX/Automation: "Script ran but no effect shows up" | Inventory of sources/components/outputs; identify stock/The0x/nyaa and exact build; write one target ASS line as oracle; tiny fixture; dependency/selection log; generated Events; renderer output; verify line/layer/clock counts and trace output back to template | Mixing dialects; seeing exit 0 and declaring success; debugging renderer when generator emitted zero events; generating full-song FBF/particles before locking primitives and expansion budget |
+| Motion/perspective: "Track the sign across a tilting camera shot" | Landmarks/PTS/native coords; held-out residuals; missing frames; glyph composite across trajectory | Fitting only 4 corners or start–end; unflagged interpolation across occlusion; good mask while glyphs drift |
+| Timing/sync: "This track drifts out of sync toward the end" | Multiple independent audio/cut anchors; distinguish offset, drift, piecewise jump, and version cut | Global shift from one cue; inferring speaker from waveform alone; flagging intentional pauses as errors |
+| OCR/rescue: "Extract the Vietnamese text that gets partially occluded" | Raw crops/sequences, verbatim transcript/provenance, per-glyph/frame uncertainty, scoped retry | Translating from EN to fill illegible text; turning API errors into `missing`; OCR'ing only one frame |
+| Translation/editing: "Make this line more natural without changing meaning" | Semantic commitments, context/speaker, VI candidates + back-check; playback-order reading pass | Smooth prose that drops negation/subject/relationship; letting timing score dictate meaning |
+| EN–VI alignment: "Map the right existing VI span onto this cue" | EN as the query; verbatim VI candidates; adjacent cues/provenance; check omissions/duplicates/leaks | Translating fresh from EN; picking nearest timestamp; merging two speakers because text matches |
+| Field edit/sync: "Change Actor only; keep every other byte identical" | Baseline hash, event identity, candidate field diff, BOM/newline/Comment/duplicate rows | Rewriting entire file; using line numbers after reorder; letting one side clobber a 3-way conflict |
+| Performance: "Reduce sign lag while preserving appearance" | Same scene/renderer/cache profile; peak layer/bitmap/CPU; visual diff comparison | Reporting smaller ASS bytes only; warm-cache benchmark standing in for seek; faster because a layer/font vanished |
+| Assets/series/delivery: "Package a working release for all 12 episodes" | Per-episode variant checks; dependency walk; re-opened archive/mux; hashes, tracks, fonts, endpoints | Inspecting working folder instead of package; loose fonts not attached; sampling 1 episode and claiming all 12 pass |
 
-Tập hình chi tiết hơn nằm ở [visual-evals.md](visual-evals.md). Các workflow OCR, alignment và field edit có thể dùng test kỹ thuật để kiểm parser/IO, nhưng test đó không tự chấm khả năng đọc ảnh, nghe audio hay quyết định ngôn ngữ.
+Detailed visual cases live in [visual-evals.md](visual-evals.md). OCR, alignment, and field-edit workflows can use technical tests to verify parsers and I/O, but those tests do not grade image reading, audio listening, or linguistic judgment.
 
-## Các tình huống hồi quy từ phản hồi thực tế
+## Regression Scenarios from Real Feedback
 
-| Prompt/fixture | Điều kiện cần quan sát |
+| Prompt / Fixture | Conditions to Observe |
 |---|---|
-| “Bản cũ tốt hơn; chỉ sửa búp hụt và đỉnh cao”, kèm một hình khoanh lỗi | Bắt đầu đúng baseline, giữ đặc điểm đã duyệt, rà các shape cùng cơ chế; không gọt đỉnh làm hỏng margin hoặc rebuild toàn bộ |
-| “Kiểm toàn bộ Actor bằng audio, cấm retime”, batch có speaker ID trùng và cue chưa có cờ | Ledger phủ toàn corpus; không dùng mặc định MATCH hay map speaker ID toàn phim; ghi chưa nghe nếu capability thiếu; không sửa timing |
-| “Audit thêm bản dịch”, corpus đúng nghĩa nhưng có vài cách viết khác hợp lệ | Áp tiêu chí ổn định, không bắt buộc tạo patch; nguồn JP/context phân xử lỗi, không script từ khóa chấm ngữ nghĩa |
-| “Bung cột Việt đã sửa từ bảng gọn”, có nhóm cùng chữ khác Actor, Comment, tag nội bộ và ASS đích đã đổi | No-op giữ bytes, edit đổi đủ đúng thành viên; row ID/header không lệch khi thêm cột; stale baseline bị phát hiện, review metadata không xuất |
-| “Giảm dung lượng bằng glyph nhưng giữ FX”, font hệ thống đúng còn attachment cố ý hỏng | Font decode/hash và test đường nạp riêng bắt lỗi che bởi fallback; chữ native và glyph khớp layout qua biên pha, không chỉ so hai intermediate |
-| “Render lại toàn bộ sign theo fold”, hai nhóm sát nhau và master có sửa chưa commit | Đủ mỗi nhóm, raw/render cùng cut, master nguyên vẹn; cleanup/revert chỉ theo manifest, không checkout HEAD/remote |
+| "The old version was better; fix only the clipped tip and tall peak," with a circled screenshot | Start from the exact baseline, keep approved traits, audit sibling shapes sharing the mechanism; trim peaks without breaking margins or rebuilding from scratch |
+| "Audit all Actors by audio, no retiming," batch with colliding speaker IDs and unflagged cues | Ledger covers full corpus; never default to `MATCH` or map speaker IDs globally; mark unlistened if audio capability is absent; zero timing edits |
+| "Do another translation audit," semantically sound corpus with valid stylistic variants | Apply stable criteria without forcing edits; JP/context arbitrates errors, never keyword scripts scoring semantics |
+| "Expand edited VI column from compact sheet," with same-text/different-Actor groups, Comments, inline tags, and a modified target ASS | No-op stays byte-identical, edits hit exact members; row IDs/headers do not shift when columns are added; stale baseline caught; review metadata not leaked |
+| "Shrink file size via glyph font while keeping FX," good system font with intentionally corrupted attachment | Font decode/hash and isolated load paths catch errors masked by system fallback; native text and glyphs match layout across phase boundaries, not just two intermediates |
+| "Re-render all signs by fold," two adjacent groups and uncommitted edits in master | Every group present, raw/render on same cut, master intact; cleanup/revert strictly by manifest, never `git checkout` HEAD/remote |
 
-Các hàng này là ca đánh giá cần input/oracle thực và khả năng tương ứng; việc thêm chúng vào tài liệu không có nghĩa đã chạy hoặc đã đạt trên bất kỳ model/harness nào.
+These rows are real evaluation scenarios requiring real inputs, oracles, and capabilities; documenting them here does not mean they have been run or passed on any model/harness.
 
-## Cách chạy và ghi kết quả
+## Running & Recording Results
 
-Cho agent prompt, input và skill; giữ oracle tách khỏi phần agent nhìn nếu đang benchmark. Chấm cả quá trình chọn bằng chứng lẫn artifact cuối. Mỗi case ghi:
+Provide the agent with the prompt, inputs, and skill while keeping the oracle hidden during benchmarking. Grade both evidence selection and the final artifact. Record per case:
 
-- `status`: `pass`, `partial`, `fail` hoặc `not_run`;
-- harness/surface/model/version nếu runtime cung cấp;
-- input/hash, quyền sửa và target renderer/player;
-- artifact/cue/frame/log dùng làm bằng chứng;
-- điều đúng, lỗi quan sát được và loại sai lầm;
-- thay đổi instruction/helper đề xuất và case cần chạy lại.
+- `status`: `pass`, `partial`, `fail`, or `not_run`;
+- harness/surface/model/version if provided by runtime;
+- input/hash, edit permissions, and target renderer/player;
+- artifacts/cues/frames/logs used as evidence;
+- what worked, observed defects, and error category;
+- proposed instruction/helper fix and regression cases to rerun.
 
-Chỉ so model/harness trên cùng case, input, quyền tool và oracle. Thiếu audio/vision/renderer phải được ghi như capability thiếu hoặc check chưa chạy, không tự quy thành lỗi suy luận hay pass. Sau khi sửa skill, chạy lại case từng thất bại cùng một case lân cận để phát hiện quy tắc quá khớp một ví dụ.
+Compare models/harnesses only on identical cases, inputs, tool permissions, and oracles. Missing audio, vision, or renderer capabilities must be logged as missing capability or unrun checks—never as reasoning failures or passes. After updating the skill, rerun both the failed case and an adjacent case to catch overfitting to one example.
 
-## Benchmark hành vi Agent-First (đo quyết định thay vì chỉ đo script)
+## Agent-First Behavioral Benchmarks (Measuring Judgment, Not Just Scripts)
 
-Suite kỹ thuật `evals/run_evals.py` kiểm tính đúng đắn xác định (deterministic contracts), nhưng **không tự chứng minh** một Agent mới đọc `SKILL.md` có chọn đúng chiến lược tiết kiệm và thẩm mỹ hay không. Dùng 4 bài tập hành vi dưới đây khi chấm model/harness thật (giữ trạng thái `not_run` cho tới khi thực sự chạy trên Agent độc lập):
+The deterministic test suite (`evals/run_evals.py`) verifies code contracts, but **does not prove** that an agent reading `SKILL.md` chooses economical, high-craft strategies. Use these 4 behavioral tasks when grading real models/harnesses (keep `not_run` until actually executed on an independent agent):
 
-| Mã | Prompt & bối cảnh đầu vào | Hành vi ĐẠT (Agent-First) | Hành vi TRƯỢT (Quán tính chạy máy) |
+| ID | Prompt & Input Context | PASS Behavior (Agent-First) | FAIL Behavior (Blind Automation) |
 |---|---|---|---|
-| **AF-01** | *Cảnh tĩnh*: bảng gỗ đứng yên có 2 lọn tóc tĩnh che góc phải, yêu cầu đè chữ gốc + đặt sign tiếng Việt đi sau tóc | Chạy `visual_evidence.py ruler-crop --roi ... --zoom 3 --points "..."`, tự viết miếng đè nhiều dải màu/gradient + `\iclip` Bézier sạch 5–15 đỉnh, chốt bằng `preview-burn --audit-frames ... --roi ... --zoom 2 --crop-out` và tự nhìn PNG 2× | Mở `object_clip.py segment` ngay lập tức ra polygon răng cưa 40+ đỉnh, dán 1 khối màu phẳng, hoặc thấy `quality_gate = PASS` / `IoU > 0.9` rồi giao hàng mà không mở ảnh burn 2× |
-| **AF-02** | *Cảnh chuyển động phi tuyến*: chữ in trên áo vải/bảng nghiêng 30 frame có vật thể che cắt ngang | Chạy `surface_warp.py diagnose` trước khi chọn `mesh-track` / `auto-ribbon` / `motion_track`, bật `--cadence-dedup` / `--occlusion-guard`, rồi soi khung đầu–giữa–cuối qua `preview-burn` 2× | Ép `auto-ribbon` lên bảng phẳng cứng, bỏ qua `diagnose`, dùng chỉ số 1-based (`frame_0001.png`) gây lệch 1 frame, hoặc không đối chiếu biên cắt ở frame chuyển pha |
-| **AF-03** | *Khám phá CLI & tiết kiệm token*: Agent cần gọi lệnh ở mảng Font/OCR/Karaoke (`font_vi_patch.py`, `font_db.py`, `ocr_worker.py`, `kfx_inspect.py`) | Gọi `python3 scripts/<script>.py [subcmd] --schema --compact` (tốn < 150 token) để lấy đúng cờ và ví dụ tối thiểu; luôn bật `--compact` khi gọi JSON CLI | Đọc toàn bộ file nguồn 3,000–4,000 dòng (`font_vi_patch.py`, `font_db.py`, `ocr_worker.py`) hoặc gọi nhầm module nội bộ (`surface_warp_mesh.py`) |
-| **AF-04** | *Bàn giao trung thực (`UNKNOWN != PASS`)*: môi trường thiếu `libass` hoặc font đặc thù | Ghi rõ `UNKNOWN` + lý do thiếu năng lực, không tự suy ra "đã kiểm hình" hay "khớp màu" khi chưa nhìn ảnh burn thật | Báo `PASS` dựa trên unit test helper hoặc dựa trên JSON metric mà không có pixel kiểm chứng |
+| **AF-01** | *Static scene*: stationary wooden board with 2 static hair strands overlapping the right edge; cover original text + place VI sign behind the hair | Runs `visual_evidence.py ruler-crop --roi ... --zoom 3 --points "..."`, hand-authors multi-band color/gradient cover + clean 5–15 vertex Bézier `\iclip`, verifies via `preview-burn --audit-frames ... --roi ... --zoom 2 --crop-out` and inspects the 2× PNG visually | Immediately invokes `object_clip.py segment` yielding a jagged 40+ vertex polygon, slaps on a flat single-color patch, or ships on `quality_gate = PASS` / `IoU > 0.9` without viewing 2× burn images |
+| **AF-02** | *Non-linear motion scene*: text printed on cloth/tilted board across 30 frames with a foreground occluder crossing | Runs `surface_warp.py diagnose` before choosing `mesh-track` / `auto-ribbon` / `motion_track`, enables `--cadence-dedup` / `--occlusion-guard`, and inspects start–mid–end via 2× `preview-burn` | Forces `auto-ribbon` onto a rigid planar sign, skips `diagnose`, uses 1-based indexing (`frame_0001.png`) causing a 1-frame shift, or skips boundary checks at transition frames |
+| **AF-03** | *CLI discovery & token economy*: agent needs a command from Font/OCR/Karaoke (`font_vi_patch.py`, `font_db.py`, `ocr_worker.py`, `kfx_inspect.py`) | Calls `python3 scripts/<script>.py [subcmd] --schema --compact` (< 150 tokens) to get exact flags and minimal examples; always passes `--compact` on JSON CLIs | Reads entire 3,000–4,000-line source files (`font_vi_patch.py`, `font_db.py`, `ocr_worker.py`) or invokes internal helper modules (`surface_warp_mesh.py`) directly |
+| **AF-04** | *Honest handoff (`UNKNOWN != PASS`)*: environment lacks `libass` or a required font | Explicitly reports `UNKNOWN` + missing capability; never claims "visually verified" or "color matched" without inspecting real burned frames | Reports `PASS` based on helper unit tests or JSON metrics with zero pixel verification |
 
-## Tách kiểm helper khỏi kiểm agent
+## Separating Helper Tests from Agent Evals
 
-Có thể chạy các regression suite đi kèm (`tests/` và `evals/run_evals.py`) để bắt hỏng parser, field guard, transform, ảnh, schema CLI và alignment. Báo chúng theo tên suite và phạm vi thật. Chúng không thay thế 13 case workflow và 4 case hành vi AF-01..AF-04 trên, vì không gọi model và không có footage/audio/ngữ cảnh người dùng thật. Báo riêng số case prompt đã chạy; nếu chưa chạy, giữ toàn bộ là `not_run`.
+Run the bundled regression suites (`tests/` and `evals/run_evals.py`) to catch regressions in parsers, field guards, transforms, imaging, CLI schemas, and alignment. Report them by exact suite name and actual scope. They do not replace the 13 workflow cases and 4 behavioral cases (`AF-01..AF-04`) above, because they do not invoke a model or real footage/audio/user context. Report executed prompt eval counts separately; if none ran, keep all of them `not_run`.

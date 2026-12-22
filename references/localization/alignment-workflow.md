@@ -1,27 +1,25 @@
+# Aligning & Editing Vietnamese Subtitles to an EN Master
 
-# Căn và biên tập bản Việt theo EN
+This workflow produces a **Vietnamese subtitle normalized to an EN master** from an existing Vietnamese translation. The EN ASS defines cue boundaries, ordering, and output structure; the VI file is the source of Vietnamese wording to locate and edit; JP verifies original meaning. Output is `Full.vi.ass`. Run the [direct Japanese translation workflow](direct-japanese-workflow.md) afterward if the user also wants a separate direct-from-JP translation with trans notes.
 
-Skill này chỉ tạo **bản Việt chuẩn hóa theo EN** từ phụ đề Việt có sẵn. EN ASS xác định cue, thứ tự và khuôn đầu ra; VI là nguồn câu chữ cần tìm và biên tập; JP giúp xác minh nghĩa gốc. Đầu ra là Full.vi.ass. Dùng [workflow trực dịch JP](direct-japanese-workflow.md) sau đó nếu người dùng muốn thêm bản dịch trực tiếp từ Nhật có trans note.
+## Procedure
 
-## Cách làm
+1. Identify the exact EN, VI, and JP files in the user-specified directory. Sync VI to EN before mapping: check multiple semantic anchors at the start, middle, and end; use timing only to narrow candidates. Never let an unverified auto-offset decide which lines match.
+2. For each EN cue, locate the VI span expressing that utterance across the surrounding dialogue sequence. Factor in `Actor`, neighboring lines, and JP when needed. One-to-many and many-to-one semantic mappings are allowed; a mistranslated VI cue is an edit candidate, not `missing`. Record the selected VI source only after confirming meaning.
+3. Use approved Vietnamese episodes as the reference for voice, character relationships, pronouns, terminology, forms of address, colloquial register, cadence, and spelling. Build a compact lookup sheet; for recurring scenes or callbacks, compare against approved episodes if the JP carries the same meaning here. Do not copy old lines when context or source wording has changed.
+4. Edit the selected Vietnamese text to fix mistranslations, missing/extra meaning, names, pronouns, stiff phrasing, and typos. Follow JP meaning where EN diverges; never translate directly from EN and pass it off as the VI source. Preserve negation, conditionals, certainty, subtext, and the distinction between proper names/nicknames and common nouns.
+5. Mark `missing` only after searching broadly in VI and checking adjacent/concurrent EN cues, merged spans, and timing shifts. If the user confirms a line is genuinely missing and asks to fill it, use JP and reliable context; without explicit confirmation/authorization, keep the missing state explicit.
+6. Audit all dialogue cues for meaning and voice. The exporter preserves hidden `{EN}` comments and `split`/`merge`/`missing` provenance per schema. Keep review notes separate in the map/report; never strip provenance from the `Full` output on your own. If the user requests a final clean-edit copy that retains only unresolved notes, create or edit it in a separate scoped file and prove `Text`/format are unchanged outside scope. Re-read the current file before resuming so the user's latest edits are preserved.
 
-1. Xác định đúng EN, VI và JP trong thư mục người dùng chỉ định. Đồng bộ VI với EN trước khi ghép: kiểm tra nhiều mốc khớp theo nghĩa ở đầu, giữa, cuối; chỉ dùng timing để khoanh ứng viên. Không để một offset tự động chưa kiểm chứng quyết định việc câu nào khớp.
-2. Với mỗi cue EN, tìm phần VI diễn đạt đúng lời đó trong cả chuỗi hội thoại. Xét actor, câu trước/sau và JP khi cần. Cho phép ghép một-nhiều hoặc nhiều-một theo nội dung; cue VI dịch sai là ứng viên cần sửa, không phải missing. Chỉ ghi nguồn VI đã chọn sau khi đã chốt nghĩa.
-3. Dùng các tập Việt đã duyệt làm chuẩn cho toàn bộ phong cách: giọng theo nhân vật và quan hệ, xưng hô, thuật ngữ, cách gọi, mức khẩu ngữ, nhịp câu và cách viết. Tạo ghi chú tra cứu ngắn; khi có cảnh/lời thoại lặp, so bản đã duyệt nếu JP lần này cùng nghĩa. Không sao chép câu cũ khi ngữ cảnh hoặc lời gốc đã khác.
-4. Biên tập bản Việt đã chọn để sửa sai nghĩa, thiếu/thừa ý, tên, xưng hô, câu gượng và lỗi gõ. Giữ nghĩa JP khi EN diễn đạt lệch; không dịch trực tiếp từ EN để giả làm nguồn VI. Giữ phủ định, điều kiện, mức chắc chắn, hàm ý và phân biệt tên/biệt danh với danh từ thường.
-5. Chỉ ghi missing sau khi đã tìm rộng trong VI và kiểm tra cue EN kề/đồng thời, đoạn gộp và lệch timing. Nếu người dùng xác nhận một câu thực sự thiếu rồi yêu cầu điền, dùng JP và ngữ cảnh đáng tin cậy; nếu chưa xác nhận/ủy quyền, để trạng thái thiếu rõ ràng.
-6. Rà lại toàn bộ cue thoại về nghĩa và phong cách. Exporter giữ EN ẩn và provenance split/merge/missing theo schema. Note review ghi riêng trong map/report; không tự xóa provenance trong output Full. Nếu người dùng yêu cầu bản biên tập cuối chỉ giữ note chưa giải quyết, tạo hoặc sửa bản đó trong phạm vi riêng, chứng minh Text/format không đổi ngoài yêu cầu. Đọc lại file hiện hành trước khi tiếp tục để giữ nguyên sửa đổi mới nhất của người dùng.
+## Tools & References
 
-## Công cụ và tham chiếu
+Use `scripts/alignment/sub_align.py` to preflight source pairs, sanitize/sync, generate review clusters, compile decisions, and export against the EN master. Read [map_schema.md](alignment/map_schema.md) when writing maps or troubleshooting export errors. Per-cue semantic alignment rules and Vietnamese wording/line-break standards are in the final two sections below.
 
-Dùng `scripts/alignment/sub_align.py` để kiểm tra cặp nguồn, đồng bộ, tạo lô đối chiếu, biên dịch quyết định và xuất theo EN. Đọc thêm [map_schema.md](alignment/map_schema.md) khi ghi map hoặc xử lý lỗi xuất. Quy tắc đối chiếu ngữ nghĩa theo từng cue EN và quy chuẩn câu chữ/ngắt dòng tiếng Việt nằm ở hai mục cuối của tài liệu này.
+Keep batches small enough to retain dialogue context. Do not load full reference episodes into every turn; maintain a compact voice/glossary/callback sheet and expand only on difficult passages. Review every dialogue cue even when it looks matched. Preserve timing, order, style, actor, and functional tags from the EN master.
 
-Giữ các lô nhỏ đủ ngữ cảnh hội thoại. Không nạp nguyên nhiều tập tham chiếu; tạo bảng giọng/thuật ngữ/lời lặp ngắn và chỉ mở rộng vùng khó. Rà đủ mọi cue thoại dù đã có vẻ khớp. Bảo toàn timing, thứ tự, style, actor và tag chức năng theo EN master.
+## Running the Aligner in ASS Studio
 
-
-## Chạy bộ căn trong ASS Studio
-
-Chạy từ thư mục skill, dùng file/path thật của task. `--styles` phải xác định rõ khi file có sign/song dùng chung style; danh sách mặc định chỉ là heuristic của parser. ID căn bắt đầu **0**, khác ID OCR thường bắt đầu **1**.
+Run from the skill directory using the task's actual file paths. Specify `--styles` explicitly whenever signs/songs share a style; the default list is only a parser heuristic. Alignment IDs are **0-indexed**, unlike OCR IDs which are usually **1-indexed**.
 
 ```bash
 python3 scripts/alignment/sub_align.py preflight --en-dir /path/en --vi-dir /path/vi --inspect-styles
@@ -32,26 +30,21 @@ python3 scripts/alignment/sub_align.py compile-map --in-data /path/work/data.jso
 python3 scripts/alignment/sub_align.py export --en-file /path/en.ass --in-data /path/work/data.json --map-pr-file /path/work/map.json --styles Default,Alt --out-file /path/output.Full.vi.ass
 ```
 
-`--offset none` trong ví dụ không thay khảo sát lệch giờ; chọn auto/giây đã kiểm chứng nếu cần. Cluster/review chỉ giúp tìm ứng viên, không tự xác nhận match. Agent điền quyết định từng cue với source_parts và reviewed sau khi đọc nghĩa. Script compile/export xác nhận schema/source identity/coverage và giữ structural fields của EN; các cờ true không là phép tự nghiệm thu ngôn ngữ.
+`--offset none` in the example does not replace an actual offset survey; pass `auto` or a verified second offset when needed. `cluster` and `review` only surface candidates—they never confirm a match. The agent populates each cue's `source_parts` and `reviewed` flag after reading the meaning. `compile-map` / `export` validate schema, source identity, and coverage while preserving EN structural fields; boolean `true` flags are not automatic linguistic sign-off.
 
-Bản tích hợp giữ nguyên code căn hiện có. Trước export, kiểm tra format hỗ trợ bằng parser ở input thật và so structural fields sau export; không dùng nó thay helper field-edit để chỉnh tùy ý một ASS typeset phức tạp. Khi gặp custom Format hoặc inline tag có chức năng chưa bảo toàn, giữ nguồn và xử lý theo ass-model/field-edits-qc thay vì ép parser cho qua. Source VI có thể ASS/SRT; nguồn SRT không làm output mất khung ASS master.
+The integrated build keeps the existing alignment code intact. Before exporting, verify parser format support on the real input and diff structural fields afterward; do not use the aligner in place of field-edit helpers to arbitrarily edit complex typeset ASS files. If custom `Format` lines or functional inline tags would not be preserved, keep the source intact and handle via `ass-model` / `field-edits-qc` instead of forcing the parser through. The VI source may be ASS or SRT; an SRT source does not strip the ASS master structure from the output.
 
----
+## Per-Cue Alignment Rubric
 
-## Cách đối chiếu theo từng cue EN (Alignment Rubric)
+The unit to resolve is always the EN cue; VI is where you find the corresponding translation evidence.
 
-Đơn vị cần giải quyết luôn là cue EN; VI là nơi tìm bằng chứng dịch tương ứng.
+1. **Decision loop per EN cue**: Read the target EN cue and its adjacent/concurrent EN context (core meaning, speaker, new turn vs. continuation; never treat line length or style as a proxy for meaning). Inspect nearby VI cues both before and after, widening the window if needed (`cluster` does not cover every case). Match by meaning and utterance function rather than word count; select a full cue, a slice, or multiple spans. An unused VI cue is never by itself a reason to assign it to the current EN cue. After finishing all EN cues, read the full dialogue flow to catch dropped, duplicated, or misplaced ideas.
+2. **When cue boundaries differ**: Split along actual semantic boundaries present in the VI source, never by character count or because cue counts differ. Never invent new VI lines just so every EN cue has text. Reference a full cue with `vi_id`; reference a slice with `[start,end)` into `source_text` in source order, without assigning the same VI characters to two EN cues.
+3. **Overlapping cues & speakers**: When multiple EN cues share a VI region, read them as a group to separate speakers, then emit results per EN ID. Keep speaker dashes (`-`) when the target EN cue contains multiple speakers; remove them when the target EN cue has only one speaker.
+4. **Unlocated VI lines (`missing`)**: Use `missing` only after searching widely around the expected time, checking timing drift, and inspecting adjacent/concurrent EN cues. `Effect` (`split`/`merge`/`missing`) is computed by the script from actual source references; `missing_review` / `semantic_review` flags are not self-justifying evidence.
+5. **Style pass & JP verification**: Distill concise character/relationship notes from approved Vietnamese episodes (pronouns, terminology, register, cadence). Use JP to verify meaning and resolve EN divergences, not to replace the VI source. Retain hidden `{EN}` and split/merge tags in the auditable `Full` output; strip provenance only when the user explicitly requests a separate final-edit file.
 
-1. **Vòng quyết định cho một cue EN**: Đọc EN hiện tại và ngữ cảnh EN liền kề/đồng thời (ý chính, người nói, lượt thoại mới hay tiếp nối; không lấy độ dài/style làm đại diện nội dung). Xem các VI gần thời gian kể cả trước/sau và mở rộng nếu cần (`cluster` không bao trùm mọi khả năng). Đối chiếu ý và chức năng lời thoại thay vì số từ; chọn nguồn nguyên cue, một đoạn hoặc nhiều đoạn. Cue VI chưa dùng không phải lý do để gán cho EN đang xét. Sau khi duyệt mọi EN, đọc lại mạch thoại để phát hiện ý mất, lặp hoặc đặt sai chỗ.
-2. **Khi ranh giới hai bản khác nhau**: Tách theo phần nghĩa thực sự có trong nguồn VI, không tách bằng số ký tự hoặc vì số cue hai bên khác nhau. Không tự tạo câu VI mới chỉ để mỗi EN có một dòng chữ. Tham chiếu cả cue chỉ cần `vi_id`; một phần cue ghi `[start,end)` theo `source_text` đúng thứ tự nguồn và không cấp trùng ký tự VI cho hai EN.
-3. **Cue chồng thời gian và người nói**: Khi nhiều EN dùng chung vùng VI, đọc thành nhóm để phân biệt người nói rồi trả kết quả về từng EN ID. Giữ dấu `-` khi cue EN tương ứng có nhiều người nói, bỏ khi EN hiện tại chỉ có một người.
-4. **Chưa tìm thấy lời VI (`missing`)**: Chỉ dùng `missing` sau khi đã tìm rộng quanh thời gian dự kiến, xét độ lệch timing và đối chiếu EN kề/đồng thời. `Effect` (`split`/`merge`/`missing`) do script tính từ tham chiếu nguồn thực tế; cờ `missing_review` / `semantic_review` không phải bằng chứng tự tạo.
-5. **Rà phong cách và xác minh bằng JP**: Rút ghi chú gọn theo nhân vật/quan hệ từ tập Việt đã duyệt (xưng hô, thuật ngữ, khẩu ngữ, nhịp). JP dùng xác nhận nghĩa và giải quyết chỗ EN lệch, không thay VI nguồn. Giữ EN ẩn và nhãn ghép/tách trong bản Full auditable; chỉ dọn provenance khi người dùng yêu cầu riêng bản biên tập cuối.
+## Vietnamese Wording & Line-Break Standards
 
----
-
-## Quy chuẩn câu chữ & ngắt dòng tiếng Việt (Wording & Line Breaks)
-
-- **Bảo toàn bản dịch nguồn**: Giữ đúng nghĩa, mức lịch sự và xưng hô đã xác lập; không viết lại bản Việt chỉ để giống cấu trúc câu EN. Sửa lỗi chính tả/dấu câu rõ ràng, bỏ khoảng trắng thừa nhưng giữ nguyên ASS tags và nội dung có chủ đích. Không thêm nội dung không có trong nguồn VI.
-- **Chọn điểm ngắt dòng (`\N`) dễ đọc**: Ưu tiên ranh giới cụm/mệnh đề tự nhiên; tránh tách đôi từ, tên riêng, số kèm đơn vị hoặc cụm từ gắn liền. Cân bằng độ rộng dòng, tốc độ đọc và nhịp hình thay vì ép một ngưỡng ký tự cứng. Chỉ giữ gạch đầu dòng phân vai `-` khi một cue đích thật sự chứa hai người nói. Khi không cần sửa chữ/reflow, giữ nguyên văn phần nguồn đã chọn.
-
+- **Preserve the source translation**: Maintain established meaning, politeness level, and pronouns; do not rewrite Vietnamese just to mirror English syntax. Fix clear typos/punctuation and extra whitespace while preserving ASS tags and intentional phrasing. Never inject content absent from the VI source.
+- **Readable line breaks (`\N`)**: Prefer natural phrase/clause boundaries; avoid splitting compound words, proper names, numbers with units, or tight collocations. Balance visual line width, reading speed, and cut rhythm rather than enforcing a rigid character cap. Keep speaker dashes (`-`) only when a target cue truly contains two speakers. When no wording fix or reflow is needed, keep the selected source span verbatim.

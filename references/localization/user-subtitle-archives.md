@@ -1,56 +1,49 @@
-# Sổ tay tra cứu các kho phụ đề và tài nguyên của người dùng
+# User Subtitle Archives & Resource Lookup Handbook
 
-Tài liệu này ghi nhớ toàn bộ các kho phụ đề local, cloud và nguồn tra cứu của người dùng `CuongBa956` / `CuongwtBas`. Khi bắt đầu dự án mới hoặc cần tìm kiếm phụ đề tham khảo, tra cứu theo danh mục dưới đây trước khi tìm kiếm bên ngoài.
+This handbook records the local, cloud, and external subtitle archives belonging to `CuongBa956` / `CuongwtBas`. When starting a new project or searching for reference subtitles, check these sources before searching externally.
 
----
+## 1. Hugging Face Cloud Archive (Personal Dataset)
 
-## 1. Kho Cloud Hugging Face (Dataset cá nhân)
-
-- **URL kho chính**: `https://huggingface.co/datasets/CuongBa956/Subtitles/tree/main`
-- **Chủ sở hữu**: `CuongBa956`
-- **Cấu trúc lưu trữ**:
-  - Mỗi tác phẩm được đóng gói trong một thư mục định dạng: `<Tên Anime/Phim> (<GoogleDrive_Album_ID>)`.
-  - Bên trong mỗi thư mục gồm:
-    - Các file phụ đề `.ass` / `.srt` từ các nguồn fansub Việt (`[TPN]`, `[KOGA]`, `[WSF-Hoshi]`, `[Waya]`,...) hoặc bản quyền (`[Bilibili]`, `[iQIYI]`,...).
-    - Thư mục con `Fonts/`: Chứa toàn bộ các file font `.ttf` / `.otf` phục vụ riêng cho các file sub của tác phẩm đó.
-    - File `media_info.json`: Chứa bảng thống kê chi tiết số tập, track sub, font trích xuất.
-    - File `.zip`: Gói nén backup toàn bộ album (`<GoogleDrive_Album_ID>.zip`).
-- **Cách tra cứu & tải qua API HTTP (Python / curl)**:
-  - **Duyệt cây thư mục**:
+- **Primary repo URL**: `https://huggingface.co/datasets/CuongBa956/Subtitles/tree/main`
+- **Owner**: `CuongBa956`
+- **Directory layout**:
+  - Each title is packaged in a folder formatted as `<Anime/Film Title> (<GoogleDrive_Album_ID>)`.
+  - Inside each folder:
+    - `.ass` / `.srt` subtitles from Vietnamese fansubs (`[TPN]`, `[KOGA]`, `[WSF-Hoshi]`, `[Waya]`, ...) or official streams (`[Bilibili]`, `[iQIYI]`, ...).
+    - `Fonts/` subfolder: all `.ttf` / `.otf` fonts used by that title's subtitles.
+    - `media_info.json`: detailed statistics on episode count, subtitle tracks, and extracted fonts.
+    - `.zip`: full album backup archive (`<GoogleDrive_Album_ID>.zip`).
+- **HTTP API lookup & download (Python / curl)**:
+  - **Browse directory tree**:
     `https://huggingface.co/api/datasets/CuongBa956/Subtitles/tree/main/<URL_ENCODED_PATH>`
-  - **Tải file raw trực tiếp**:
+  - **Download raw file directly**:
     `https://huggingface.co/datasets/CuongBa956/Subtitles/resolve/main/<URL_ENCODED_PATH>/<FILE_NAME>`
 
----
+## 2. Local Storage (Personal External Drive)
 
-## 2. Kho lưu trữ Local (Ổ cứng cá nhân)
-
-Thư mục gốc: `/media/cuongba956/External/Subtitles/`
+Root path: `/media/cuongba956/External/Subtitles/`
 
 - **`CuongwtBas Collection/`**:
-  - Kho phụ đề tuyển chọn chất lượng cao của chính người dùng, phân chia theo chữ cái từ `#` đến `A` - `Z`.
-  - Chứa các bản rip softsub hoàn chỉnh, bản remake, file `.ass` đã qua biên tập kỹ lưỡng kèm font gốc.
+  - Curated high-quality personal collection indexed alphabetically from `#` and `A`–`Z`.
+  - Contains complete softsub rips, remakes, and carefully edited `.ass` files bundled with original fonts.
 - **`vietnamese subtitles/`**:
-  - Kho dump Subscene offline cực lớn (hơn 100,000 file zip/srt/ass của anime và phim điện ảnh/truyền hình).
-  - Định dạng: Từng thư mục slug phim chứa các file zip `*_vietnamese-*.zip`.
+  - Large offline Subscene dump (100,000+ `.zip`/`.srt`/`.ass` files for anime, films, and TV series).
+  - Layout: per-title slug folders containing `*_vietnamese-*.zip` archives.
 - **`Sub + Font/` & `Sub/Soft/` & `Sub/Hard/`**:
-  - Kho lưu trữ phụ đề theo từng mùa phát sóng, chia theo softsub và hardsub.
-- **Thư mục nền tảng bản quyền**:
-  - `Ani-One/`, `Bilibili/`, `Iqiyi/`, `FPT/`, `Crunchyroll/`: Phụ đề trích xuất từ các dịch vụ streaming chính thức.
-- **Mirror phụ đề Nhật & Anh**:
-  - `kitsunekko-mirror-main/`: Kho mirror phụ đề tiếng Nhật / tiếng Anh từ Kitsunekko.
+  - Seasonal anime subtitle archives split into softsub and hardsub.
+- **Official streaming platform folders**:
+  - `Ani-One/`, `Bilibili/`, `Iqiyi/`, `FPT/`, `Crunchyroll/`: subtitles extracted from official licensed streams.
+- **Japanese & English subtitle mirror**:
+  - `kitsunekko-mirror-main/`: local mirror of Japanese and English subtitles from Kitsunekko.
 
----
-
-## 3. Các nền tảng tra cứu quốc tế
+## 3. International Lookup Platforms
 
 - **SeaDex (`releases.moe`)**:
-  - Hệ thống thẩm định và chấm điểm bản raw / release anime tốt nhất cộng đồng.
-  - API PocketBase: `https://releases.moe/api/collections/entries/records?filter=(alID='<AniList_ID>')`
+  - Community index ranking the best anime raw/mux releases.
+  - PocketBase API: `https://releases.moe/api/collections/entries/records?filter=(alID='<AniList_ID>')`
 - **Typesetting Subs (`subs.typesetting.cc`)**:
-  - Kho tổng hợp phụ đề Typeset chất lượng cao và font trọn gói.
-  - Xác thực qua biến môi trường `ASS_STUDIO_SUBS_PASSWORD` hoặc chạy `scripts/typesetting_subs.py login --password <PASS>` (lưu cấu hình riêng quyền `600`, không lưu mật khẩu trong repo).
-  - Endpoint tải font theo face ID: `https://subs.typesetting.cc/api/fonts/zip?faces=<FaceID_1>,<FaceID_2>`
+  - Curated archive of high-craft typeset subtitles and complete font packs.
+  - Authenticate via `ASS_STUDIO_SUBS_PASSWORD` or `scripts/typesetting_subs.py login --password <PASS>` (stored in a `600`-permission local config; never commit passwords to the repo).
+  - Font download endpoint by face ID: `https://subs.typesetting.cc/api/fonts/zip?faces=<FaceID_1>,<FaceID_2>`
 - **Nyaa (`nyaa.si`)**:
-  - Kho chia sẻ torrent raw BD/WEB anime.
-
+  - Public anime BD/WEB raw torrent index.

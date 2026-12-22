@@ -1,34 +1,34 @@
-# Palette liên tục và bảo toàn màu khi đổi matrix
+# Continuous Palettes & Color Preservation Across Matrix Changes
 
-Đọc khi chỉnh gradient từng char/line, palette quay vòng, hoặc mask đổi màu sau resample/migration. Phần grade theo footage đã ở [visual-reasoning.md](../typeset-motion/visual-reasoning.md); tài liệu này xử lý invariants của màu và pipeline.
+Read this when editing per-character/per-line gradients, cycling palettes, or masks whose colors shift after resampling/migration. Footage-relative grading lives in [visual-reasoning.md](../typeset-motion/visual-reasoning.md); this document covers color invariants and pipeline behavior.
 
-## Gradient có đủ palette và cùng phase
+## Full-Palette, Phase-Continuous Gradients
 
-Lấy palette thực và các màu bị yêu cầu loại bỏ từ source, tách màu anchor khỏi màu nội suy. “Cả 6 màu quay vòng đều” cần đủ mọi màu tham gia cả chu kỳ, không chỉ màu mint xuất hiện ở đầu rồi chạy 5 màu còn lại. Số anchor khác số mã RGB duy nhất sau nội suy. Không tự tăng palette lên 8 khi brief cuối đã quay lại 6.
+Extract the actual palette and any colors requested for removal from the source, separating anchor colors from interpolated values. "All 6 colors cycling evenly" requires every color to participate in the full cycle, not just mint appearing at the start while the remaining 5 cycle. Anchor count differs from unique RGB codes after interpolation. Never expand a palette to 8 when the final brief reverted to 6.
 
-Định nghĩa tiến trình toàn sequence theo grapheme/độ dài nhìn thấy hoặc thời gian tùy effect. Mang phase qua ranh giới dòng, đừng reset ở mỗi dòng nếu yêu cầu nối màu. Chọn mật độ chu kỳ và nội suy riêng: tăng tốc vòng không thay việc làm mượt giữa char. Không tính override, dấu cách vô hình hoặc source reference như ký tự có màu trừ khi thiết kế cần.
+Define global sequence progress by visible grapheme/length or by time depending on the effect. Carry phase across line boundaries instead of resetting on each line when continuous color flow is requested. Choose cycle density and interpolation independently: speeding up the cycle does not replace smooth per-character interpolation. Do not count override tags, invisible spaces, or source references as colored characters unless the design calls for it.
 
-Kiểm tra boundary màu cuối dòng → đầu dòng sau, độ nhảy RGB trong phần visible, đủ anchor xuất hiện và tỷ trọng phân bổ phù hợp. Punctuation/space có thể làm hue liên tục dù không thấy pixel; đối chiếu render mới chốt. Nếu style một dòng dùng gradient outline thì giữ kênh 3c riêng; không đổi thành gradient fill để đồng nhất script.
+Inspect end-of-line → start-of-next-line color continuity, visible RGB step deltas, full anchor coverage, and balanced distribution. Punctuation or spaces may advance hue continuously even with no visible pixels—verify by rendering. If a line's style uses an outline gradient, keep the `3c` channel separate rather than converting it into a fill gradient for script uniformity.
 
-Với palette-only, chỉ sửa RGB các kênh được yêu cầu. Giữ alpha, outline/blur, timing, char positions, layer, tags và text; không blanket replace mọi `&H...&` vì alpha và nhiều data cũng có biểu diễn hex. Case 25 dòng từng cần xử lý riêng 12–13 và loại hai màu đơn trong khi bảo toàn border gradient.
+For palette-only edits, modify only the requested RGB channels. Preserve alpha, outline/blur, timing, character positions, layers, tags, and text; never blanket-replace every `&H...&` token since alpha and other fields also use hex notation. The 25-line reference case required special handling for lines 12–13 and removing two flat colors while preserving border gradients.
 
-## YCbCr Matrix không chỉ là nhãn
+## YCbCr Matrix Is More Than a Label
 
-Theo [hướng dẫn libass](https://github.com/libass/libass/wiki/ASS-File-Format-Guide#ycbcr-matrix), header và range/matrix video liên quan cách host diễn giải màu; một số host xử lý khác nhau. [Aegisub Resampler](https://aegisub.org/docs/latest/resolution_resampler/) hỗ trợ resample, nhưng thay aspect ratio không bảo toàn chính xác blur/rotation 3D. Không lấy thay header hay công thức convert làm bằng chứng đã giữ ngoại hình.
+Per the [libass ASS File Format Guide](https://github.com/libass/libass/wiki/ASS-File-Format-Guide#ycbcr-matrix), the matrix header interacts with video range/matrix in how hosts interpret colors, and hosts differ. [Aegisub Resampler](https://aegisub.org/docs/latest/resolution_resampler/) assists with resampling, but aspect-ratio changes do not preserve blur or 3D rotations exactly. Never treat a header edit or formula conversion as proof that visual appearance was preserved.
 
-Một chat cũ đưa lời khuyên “chỉ đổi header sang TV.709 và giữ tags”. Không dùng nó thành fix chung: header đổi có thể đổi pixel hiển thị, còn converter cũng thay style/tag. Trước tiên xác định mục tiêu: giữ appearance của bản đã QC, hay author lại theo metadata raw mới. Tạo copy và giữ bản render trước làm tham chiếu.
+An old chat suggested "just change the header to `TV.709` and keep tags." Do not apply that as a universal fix: changing the header can alter rendered pixels, and converters also modify styles/tags. First clarify the goal: preserve the QC'd appearance, or re-author for the new raw's metadata. Work on a copy and keep prior renders as reference.
 
-## Phép so có kiểm soát
+## Controlled Comparisons
 
-Ghi raw hash, matrix/range/transfer/primaries/SAR, ASS header, colors trong style/override/t, renderer/player/video provider và display pipeline. So raw **không sub** trước/sau để biết video provider có đổi diễn giải hình hay không. Nếu nền thay mà sub không, đo màu mask trong screenshot mới có thể làm người sửa đuổi theo sai pipeline.
+Record raw hash, matrix/range/transfer/primaries/SAR, ASS header, colors across styles/overrides/`\t`, renderer/player/video provider, and display pipeline. Compare the raw **without subtitles** before and after to verify whether the video provider changed image interpretation. If the background shifted while subtitles did not, sampling mask colors in a new screenshot will send you chasing the wrong pipeline.
 
-Chụp cùng native PTS ở cấu hình cố định. So vùng mask opaque, mép antialias/blur, màu fill/outline và alpha trên nền thật; translucent màu phụ thuộc nền. Thử header-only riêng với full conversion để biết thay đổi nào gây sai, đừng đổi cả matrix, range và palette trong một phép thử. Giữ fonts và render resolution giống nhau.
+Capture at identical native PTS under a fixed configuration. Compare opaque mask interiors, antialiased/blurred edges, fill/outline colors, and alpha over real footage; translucent colors depend on the background. Test header-only edits separately from full conversions to isolate which change caused a shift—never alter matrix, range, and palette in a single test. Keep fonts and render resolution identical.
 
-Nếu cần appearance match sau migration, tìm màu/alpha theo target render với scene sample; đối chiếu toàn palette và các frame grade. Rounding/clipping, color-management và HDR có thể cản equality tuyệt đối. Overlay RGBA từ helper libass không mô phỏng mọi host color mangling/blend, nên nó không đủ nghiệm thu matrix. Báo metric/diff và target đã thử thay vì hứa “601→709 giữ nguyên 100%”.
+When appearance matching is needed after migration, fit colors/alpha against the target renderer using scene samples across the full palette and graded frames. Rounding/clipping, color management, and HDR can prevent bit-exact equality. RGBA overlays from the `libass` helper do not emulate every host's color mangling or blending, so they are insufficient for matrix sign-off. Report metrics/diffs and tested targets instead of promising "100% lossless 601→709."
 
-### Pipeline FFmpeg burn-in chuẩn `RGB24 -> BT.709` (tương thích FFmpeg 6.x–8.x)
+### Standard `RGB24 -> BT.709` FFmpeg Burn-In Pipeline (FFmpeg 6.x–8.x)
 
-Không chạy `-vf ass=...` trực tiếp trên luồng `yuv420p`, vì FFmpeg có thể suy đoán sai ma trận BT.601 hoặc làm nhòe màu do chroma subsampling. **Lưu ý FFmpeg >= 7.1**: truyền `-colorspace/-color_primaries/-color_trc` ở output sẽ đẩy ngược vào quá trình `libavfilter` negotiation — hãy gắn metadata bằng `setparams` ở cuối `-vf` kết hợp `-x264-params` VUI thay vì cờ output. Đồng thời xử lý rõ `color_range` (`pc` → `tv`), `pal8`, lọc bỏ `attached_pic` (cover art) khi chọn `-map`, và cảnh báo nếu nguồn là HDR:
+Never run `-vf ass=...` directly on `yuv420p`, as FFmpeg may assume BT.601 or blur colors via chroma subsampling. **FFmpeg >= 7.1 note**: passing output flags `-colorspace/-color_primaries/-color_trc` pushes back into `libavfilter` negotiation—tag metadata with `setparams` at the end of `-vf` plus `-x264-params` VUI instead of output flags. Also handle `color_range` (`pc` → `tv`), `pal8`, exclude `attached_pic` (cover art) in `-map`, and warn on HDR sources:
 
 ```bash
 ffmpeg -i input.mp4 \
@@ -38,41 +38,40 @@ ffmpeg -i input.mp4 \
   output_preview.mp4
 ```
 
-Kiểm chứng gamma số bằng **test-patch 50% grey (`RGB 128`)** (nhảy lên `150+` chứng tỏ lệch gamma Rec.709 `2.4` vs sRGB `2.2` vs QuickTime `~1.96`; không duyệt màu trên QuickTime). Nếu đường dẫn chứa `[brackets]` hoặc dấu cách, tạo symlink tạm trong thư mục sạch (hoặc dùng `scripts/visual_evidence.py preview-burn`).
+Verify numeric gamma with a **50% grey test patch (`RGB 128`)** (jumping to `150+` signals a Rec.709 `2.4` vs. sRGB `2.2` vs. QuickTime `~1.96` gamma shift; never approve color in QuickTime). If paths contain `[brackets]` or spaces, create a temporary symlink in a clean directory (or use `scripts/visual_evidence.py preview-burn`).
 
-### Cân màu mask & nghiệm thu `YCbCr Matrix`: bắt buộc đo bằng `mpv` thật (cấm dùng `ffmpeg -vf ass`)
+### Mask Color Matching & `YCbCr Matrix` Sign-Off: Measure in Real `mpv` (Never `ffmpeg -vf ass`)
 
-- **Tách bạch hai mục đích:** chuỗi FFmpeg ở trên (kể cả `visual_evidence.py preview-burn`) chỉ dùng để **preview bố cục, tracking, cadence và encode hardsub** — **cấm dùng `ffmpeg -vf ass` làm thước đo cân màu mask** hoặc nghiệm thu `YCbCr Matrix`.
-- **Bẫy lệch ma trận 601→709 của FFmpeg:** `ffmpeg -vf ass` (nhất là chạy trực tiếp) thường chuyển màu ASS theo BT.601 rồi ép lên khung BT.709, làm màu nóng/bão hòa (như cam) bị đẩy sáng giả khoảng `+9..10 R, +9 G` chỉ riêng trong FFmpeg. Ngay cả khi bọc qua `format=rgb24`, `vf_subtitles` vẫn bỏ qua header `YCbCr Matrix` trong file ASS và chịu thêm sai số nén `yuv420p`/H.264. Nếu kéo tối màu mask xuống để đạt `Δ=0` trong FFmpeg, khi mở bằng `mpv` hoặc Aegisub thật (đọc đúng `YCbCr Matrix: TV.709`) vùng mask sẽ tụt ngược `-9..10 RGB` thành mảng tối/đỏ sậm.
-- **Chuẩn đo & cân màu mask:** luôn render khung PNG trực tiếp bằng `mpv` sạch (tắt config/shader cá nhân để tránh lệch color-management) tại đúng timestamp cần đo, rồi so màu mask với vùng nền liền kề ngay trên ảnh đó:
+- **Separate the two purposes:** the FFmpeg chain above (including `visual_evidence.py preview-burn`) is strictly for **layout, tracking, cadence previews, and hardsub encoding** — **never use `ffmpeg -vf ass` to color-match masks** or sign off on `YCbCr Matrix`.
+- **FFmpeg 601→709 matrix trap:** `ffmpeg -vf ass` (especially direct runs) often converts ASS colors via BT.601 onto a BT.709 frame, artificially brightening warm/saturated hues (e.g., orange) by ~`+9..10 R, +9 G` inside FFmpeg alone. Even wrapped in `format=rgb24`, `vf_subtitles` ignores the ASS `YCbCr Matrix` header and adds `yuv420p`/H.264 compression error. Darkening a mask to hit `Δ=0` in FFmpeg will cause it to drop `-9..10 RGB` into a dark/muddy patch in real `mpv` or Aegisub (which properly honor `YCbCr Matrix: TV.709`).
+- **Authoritative mask measurement:** always render a PNG frame directly with a clean `mpv` instance (user config/shaders disabled to prevent color-management drift) at the exact timestamp, then compare mask color against adjacent background pixels on that image:
 
 ```bash
 mpv --no-config --vo=image --vo-image-format=png --vo-image-outdir=work/mpv_qc \
   --sub-file=candidate.ass --start=00:01:23.450 --frames=1 raw.mkv
 ```
 
-Nếu máy không có `mpv`, lấy ảnh xuất trực tiếp từ Aegisub hoặc player đích và ghi rõ renderer đã dùng trong báo cáo QC.
+If `mpv` is unavailable, capture directly from Aegisub or the target player and record the exact renderer in the QC report.
 
-## Tìm nguyên nhân sai màu, alpha và softness
+## Isolating Color, Alpha & Softness Mismatches
 
-Giữ cùng frame, renderer, font và background, rồi thử từng thành phần. Màu composite có thể đổi do foreground, alpha, border/glow hoặc video pipeline. Mô hình blend đơn giản `C = alpha*F + (1-alpha)*B` giúp nhận ra rằng một pixel C không xác định duy nhất cả F và alpha; color management/gamma/host còn có thể làm phép so phức tạp hơn. Lấy vùng opaque để đo màu fill, mép/halo để xét blur và nhiều nền tương ứng để xét alpha nếu có dữ liệu. Đừng đổi palette cả bài để chữa một mask bán trong chỉ sai trên một nền.
+Hold frame, renderer, font, and background constant, then vary one factor at a time. Composite color shifts can stem from foreground, alpha, border/glow, or the video pipeline. The simple blend model `C = alpha*F + (1-alpha)*B` shows that a single pixel `C` cannot uniquely determine both `F` and `alpha`; color management, gamma, and host blending complicate it further. Sample opaque interiors for fill color, edges/halos for blur, and multiple backgrounds for alpha where available. Never alter an entire song's palette to fix one semi-transparent mask that only looks off over a single shot.
 
-Khi chữ nhìn quá mờ/đậm, render fill-only rồi thêm outline, blur và glow từng bước. So core nét, độ rộng halo, opacity và chiều vệt riêng. Tăng blur và tăng alpha có thể cho footprint khác nhau dù bbox gần giống; motion trail có hướng cần bằng chứng riêng, không tự thêm bản sao chữ ở frame kế. Giữ các lớp có vai trò rõ để sửa tiếp đúng tham số.
+When text looks too soft or heavy, render fill-only first, then layer outline, blur, and glow incrementally. Compare stroke core, halo width, opacity, and streak direction separately. Increasing blur vs. increasing alpha yields different footprints even with similar bounding boxes; directional motion trails require direct evidence rather than fabricating ghost copies on adjacent frames. Keep layer roles distinct so subsequent tuning targets the right parameter.
 
-Khi màu đổi theo cảnh, dùng cùng ROI đã đăng ký hình và so raw không sub trước. Tách grade thật của footage, thay bề mặt/ánh sáng và cách player diễn giải video. Chỉ tạo curve màu/alpha của sub sau khi xác định sự thay đổi cần theo; giữ bước nhảy ở cut nếu raw thực sự có nó.
+When colors shift across a shot, use the same registered ROI and compare unsubbed raw first. Separate real footage grading, lighting/surface changes, and player interpretation. Author subtitle color/alpha curves only after confirming what actually needs tracking; keep hard jumps at cuts if the raw actually cuts.
 
-## Sửa chữ mà giữ thiết kế gradient
+## Editing Text While Preserving Gradient Design
 
-Trước khi thay text, xác định gradient đang phụ thuộc vào index glyph, vị trí x, grapheme, syllable, thời gian hay phase toàn sequence; kênh fill/outline và alpha nào được phép đổi. Giữ những anchor/phase/clock đã duyệt rồi tính lại mapping cho chuỗi mới bằng đúng cơ chế đó. Một gradient theo vị trí hình học không thể bảo toàn chỉ bằng phân bố đều theo số ký tự.
+Before changing text, identify whether the gradient depends on glyph index, x-position, grapheme, syllable, time, or global sequence phase, and which fill/outline/alpha channels may change. Keep approved anchors, phase, and clocks, then recompute the mapping for the new string using that exact mechanism. A geometric-position gradient cannot be preserved simply by distributing colors evenly by character count.
 
-Nội suy RGB theo `i/(M-1)` chỉ nên giữ khi nguồn thực sự dùng sRGB (hoặc 2 màu rất gần nhau). Lưu ý `libass \t(\c)` luôn nội suy tuyến tính trên **8-bit RGB**, dễ tạo vùng giữa xám/đục khi chuyển qua 2 màu bổ túc (xanh→vàng, xanh→đỏ). Với gradient mới hoặc OP/ED, ưu tiên **OKLab / OKLCH** (dùng `motion_studio.py clip-gradient --space oklab|oklch`, ma trận Ottosson); **bắt buộc guard `C < 0.02 → rơi về OKLab`** khi dùng OKLCH để tránh dải cầu vồng trên màu trung tính (xám/trắng/đen) do góc `H` suy biến. Với palette nền tối, ưu tiên `L = 0.70–0.85, C = 0.12–0.18` và thêm 3–5% grain để khử banding. Ghi ASS theo `&HBBGGRR&` và giữ alpha đảo ngược; không blanket replace mọi số hex hoặc tách dấu kết hợp thành ký tự độc lập.
+Linear sRGB interpolation via `i/(M-1)` should be kept only when the source actually uses sRGB (or two very close hues). Note that `libass \t(\c)` always interpolates linearly in **8-bit RGB**, which creates muddy/grey midpoints between complementary hues (blue→yellow, green→red). For new gradients or OP/EDs, prefer **OKLab / OKLCH** (`motion_studio.py clip-gradient --space oklab|oklch`, Ottosson matrices); **enforce the `C < 0.02 → fall back to OKLab` guard** in OKLCH to prevent rainbow banding on neutrals (grey/white/black) from degenerate hue `H`. On dark backgrounds, favor `L = 0.70–0.85, C = 0.12–0.18` and add 3–5% grain to suppress banding. Emit ASS colors as `&HBBGGRR&` with inverted alpha; never blanket-replace hex tokens or split combining marks into standalone characters.
 
-Kiểm cả câu sau sửa bằng font đã shape: điểm nối màu, khoảng trắng/dấu câu, dấu Việt, outline và highlight/outro. Thử chuỗi dài/ngắn hoặc xóa một cụm lặp trên candidate để xác minh mapping vẫn hợp lý; no-edit roundtrip chỉ chứng minh trường hợp nguyên bản.
+Verify the edited line with the actual shaped font: color joins, spaces/punctuation, Vietnamese diacritics, outlines, and highlights/outros. Test longer/shorter strings or deleted repeats on a candidate to confirm the mapping generalizes; a no-edit roundtrip proves only the untouched original.
 
-## Nguồn HDR (PQ/HLG/BT.2020), sRGB Gamma Dark Fringe & Tương phản OKLab hai lớp
+## HDR Sources (PQ/HLG/BT.2020), sRGB Gamma Dark Fringe & Dual-Layer OKLab Contrast
 
-- **Phát hiện và Tone-map nguồn HDR trước khi lấy mẫu/preview:** khi video gốc có `color_transfer` là `smpte2084` (PQ) hoặc `arib-std-b67` (HLG) hoặc `color_primaries=bt2020`, tuyệt đối không lấy mẫu RGB thô hay chạy `ass=` trực tiếp (ảnh sẽ xám đục và màu lệch hoàn toàn). Dùng `video_frames.py --tonemap auto` và `visual_evidence.py preview-burn --tonemap auto` (chèn chuỗi `zscale` tuyến tính + `tonemap=hable:desat=0` về `BT.709 SDR` trước bộ lọc `ass=`, đồng thời giữ lớp `format=rgb24` chống sọc 4:2:0).
-- **Cấu hình player HDR (`mpv`):** ASS chỉ mã hóa màu SDR 8-bit; khi phát trên màn HDR, khuyến nghị người xem/pipeline phát đặt `--sub-hdr-peak=100` đến `203` nits (tránh phụ đề trắng chói 1000 nits) và chú ý `--blend-subtitles=yes` (blend trong không gian video trước color management) so với `no` (blend ở cuối theo display space) có thể làm sai khác rõ độ sáng halo/alpha.
-- **Bù sRGB Gamma Dark Fringe trên chữ/viền bán trong:** vì `libass` và nhiều player blend alpha trong miền sRGB gamma-encoded (~2.2) thay vì ánh sáng tuyến tính, biên chống răng cưa giữa hai màu bổ túc độ chói cao (ví dụ đỏ rực trên xanh lục) thường sinh viền tối mỏng (*dark fringe*). Khi gặp viền tối này trên sign sạch, tăng nhẹ `\blur0.5–0.8` kết hợp tách lớp viền mềm mỏng trùng tông nền thay vì cố tăng độ bão hòa lõi.
-- **Đo độ dễ đọc hai lớp bằng OKLab $\Delta L$ (`visual_evidence.py readability-check`):** không chỉ kiểm tương phản lõi chữ–nền thô; đo tách biệt hai lớp bằng công thức OKLab (Public Domain, không phụ thuộc gói license đặc thù): (1) **Core vs Border** (chữ với viền) và (2) **Outer Sign vs Background Ring `3–8 px`** (viền/chữ với vòng nền ngay sát mép). Mục tiêu tối thiểu cho thoại và sign đọc rõ: `OKLab |ΔL| >= 0.45` (hoặc WCAG `>= 4.5:1`); cảnh báo nếu `< 0.35`.
-
+- **Detect & tone-map HDR sources before sampling/previewing:** when raw video has `color_transfer` of `smpte2084` (PQ) or `arib-std-b67` (HLG) or `color_primaries=bt2020`, never sample raw RGB or run `ass=` directly (output turns washed-out grey with severe color drift). Use `video_frames.py --tonemap auto` and `visual_evidence.py preview-burn --tonemap auto` (inserting linear `zscale` + `tonemap=hable:desat=0` down to `BT.709 SDR` before `ass=`, while retaining `format=rgb24` against 4:2:0 chroma artifacts).
+- **HDR player configuration (`mpv`):** ASS encodes 8-bit SDR colors only; on HDR displays, recommend `--sub-hdr-peak=100` to `203` nits (avoiding blinding 1000-nit white subs) and note that `--blend-subtitles=yes` (blending in video space pre-color-management) vs. `no` (blending post-CMS in display space) noticeably alters halo/alpha brightness.
+- **Compensate sRGB gamma dark fringe on semi-transparent text/borders:** because `libass` and many players alpha-blend in gamma-encoded sRGB (~2.2) rather than linear light, antialiased edges between high-luminance complementary colors (e.g., bright red over green) produce a thin *dark fringe*. On clean signs, counter it with a subtle `\blur0.5–0.8` plus a thin soft border tinted toward the background instead of cranking core saturation.
+- **Dual-layer OKLab $\Delta L$ readability check (`visual_evidence.py readability-check`):** go beyond raw core-vs-background contrast; measure two layers separately using Public Domain OKLab math: (1) **Core vs Border** (glyph vs. outline) and (2) **Outer Sign vs Background Ring `3–8 px`** (outer edge vs. immediate surrounding ring). Minimum target for legible dialogue and signs: `OKLab |ΔL| >= 0.45` (or WCAG `>= 4.5:1`); warn below `0.35`.

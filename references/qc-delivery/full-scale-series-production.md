@@ -1,30 +1,26 @@
-# Quản trị Dự án Phụ đề Full-Scale (Nhiều Tập) & Cổng Kiểm Toán Tự Động
+# Full-Scale Series Production & Automated Audit Gates
 
-> **Quick-Start**: Chốt `series_bible.json` trước khi chia tập · chạy cổng đa tập bằng `studio_pipeline.py series-qc ep*.ass --out-dir series_qc/ --compact` và tổ chức fold chuẩn với `ass_organize.py organize --compact` trước khi đóng gói.
+> **Quick-Start**: Lock `series_bible.json` before splitting episodes · run multi-episode gates with `studio_pipeline.py series-qc ep*.ass --out-dir series_qc/ --compact` and organize folds cleanly with `ass_organize.py organize --compact` before packaging.
 
-Đọc khi triển khai phụ đề cho một bộ phim truyền hình/anime dài tập (12–26 tập), một series phim chiếu rạp nhiều phần hoặc khi nhận bàn giao một dự án phụ đề lớn có nhiều người cùng tham gia.
+Read this when producing subtitles for a multi-episode TV/anime series (12–26 episodes), a multi-part film series, or taking over a large multi-contributor subtitle project.
 
-Tài liệu này chuẩn hóa **cấu trúc 5 tầng của file ASS**, hồ sơ dự án (`series_bible.json`) và **4 cổng kiểm toán tự động** bằng `scripts/ass_tools.py` để đảm bảo chất lượng kỹ thuật đồng đều và ngăn ngừa lỗi lan truyền qua các tập.
+This document standardizes the **5-layer ASS file architecture**, the project bible (`series_bible.json`), and **4 automated audit gates** in `scripts/ass_tools.py` to enforce technical consistency and stop defects from propagating across episodes.
 
----
+## 1. Five Technical Layers of a Standard ASS File
 
-## 1. Năm Tầng Kỹ Thuật của một File ASS Chuẩn
+Each `.ass` file in a production series follows a strict 5-layer structure rather than free-form text:
 
-Mỗi file `.ass` trong một dự án series chuyên nghiệp không phải là một văn bản tự do, mà phải tuân thủ nghiêm ngặt cấu trúc 5 tầng:
-
-| Tầng (Layer) | Section trong ASS | Vai trò & Quy định bất biến | Lỗi thường gặp cần tránh |
+| Layer | ASS Section | Role & Invariants | Common Pitfalls to Avoid |
 |---|---|---|---|
-| **Tầng 1 — Canvas & Không gian** | `[Script Info]` | Xác lập độ phân giải `PlayResX`, `PlayResY`, ma trận màu `YCbCr Matrix` (thường là `TV.709`), `WrapStyle: 2` (ngắt dòng thông minh có chủ đích) và tỷ lệ co giãn `ScaledBorderAndShadow: yes`. | Đổi PlayRes giữa các tập làm lệch toàn bộ kích thước chữ/viền; sai Matrix làm biến đổi sắc thái màu. |
-| **Tầng 2 — Bảng Kiểu Thống Nhất** | `[V4+ Styles]` | Tập hợp các style tiêu chuẩn: `Default`, `Alt`, `Narrator`, `OS`, `Signs`, `Flashback`, `OP`, `ED`. Tên style, font, size, màu và margin của các style chính phải khớp 100% giữa các tập. | Nhân bản các style rác (`Default_1`, `Style1`, `Copy of Signs`); tự ý đổi cỡ font thoại giữa các tập. |
-| **Tầng 3 — Dòng Thời Gian & Sự Kiện** | `[Events]` | Bao gồm các dòng `Dialogue` (thoại nhân vật) và `Comment` (ghi chú ngữ cảnh, trans note, template KFX). Phân quyền trường rõ ràng: Text (lời dịch), Name/Actor (nhân vật), Effect (chỉ thị kỹ thuật). | Trộn lẫn lời thoại vào dòng sign; chèn ghi chú phân tích dịch vào dòng sub chính; làm mất EN provenance khi căn. |
-| **Tầng 4 — Đóng Gói Font Đính Kèm** | `[Fonts]` | Chứa các file font nhúng đã mã hóa định dạng uuencode đặc thù của ASS (bắt đầu bằng `fontname: <FamilyName>_0.ttf`). | Lỗi giải mã làm hỏng file font; tách header làm mất payload; đặt font attachment xen giữa Styles và Events. |
-| **Tầng 5 — Siêu Dữ Liệu Dự Án** | `[Aegisub Project Garbage]` / `[Aegisub Extradata]` | Lưu cấu hình video, audio, timecode, điểm neo lưới và metadata macro của Aegisub. Cần bảo toàn ở cuối file. | Chèn các dòng event mới xuống sau Extradata làm Aegisub không thể nhận diện được các dòng này. |
+| **Layer 1 — Canvas & Space** | `[Script Info]` | Locks `PlayResX`, `PlayResY`, `YCbCr Matrix` (typically `TV.709`), `WrapStyle: 2` (intentional manual line breaking), and `ScaledBorderAndShadow: yes`. | Changing `PlayRes` between episodes scales every font/border; wrong matrix shifts colors. |
+| **Layer 2 — Unified Styles** | `[V4+ Styles]` | Standard style set: `Default`, `Alt`, `Narrator`, `OS`, `Signs`, `Flashback`, `OP`, `ED`. Names, fonts, sizes, colors, and margins of core styles must match 100% across episodes. | Duplicating junk styles (`Default_1`, `Style1`, `Copy of Signs`); drifting dialogue font size mid-series. |
+| **Layer 3 — Timeline & Events** | `[Events]` | `Dialogue` (spoken lines) and `Comment` (context notes, trans notes, KFX templates). Strict field separation: `Text` (rendered copy), `Name`/`Actor` (speaker/role), `Effect` (technical directives). | Mixing dialogue into sign styles; leaking translation analysis into visible lines; stripping `{EN}` provenance on aligned files. |
+| **Layer 4 — Embedded Fonts** | `[Fonts]` | Embedded font binaries encoded in ASS uuencode (`fontname: <FamilyName>_0.ttf`). | Decode corruption ruining embedded fonts; splitting headers from payloads; placing `[Fonts]` between Styles and Events. |
+| **Layer 5 — Project Metadata** | `[Aegisub Project Garbage]` / `[Aegisub Extradata]` | Stores Aegisub video/audio/timecode paths, grid anchors, and macro/fold metadata. Must stay intact at the end of the file. | Appending new events after `[Aegisub Extradata]`, making Aegisub ignore them. |
 
----
+## 2. Project Bible (`series_bible.json`)
 
-## 2. Hồ sơ Bộ Phim (`series_bible.json`)
-
-Để duy trì tính nhất quán xuyên suốt nhiều tập phim, thư mục gốc của dự án bắt buộc phải lưu trữ file `series_bible.json`:
+To keep terminology, pronouns, and technical contracts aligned across episodes, maintain `series_bible.json` at the project root:
 
 ```json
 {
@@ -49,14 +45,14 @@ Mỗi file `.ass` trong một dự án series chuyên nghiệp không phải là
           "stage_episodes": [1, 9],
           "self_pronoun": "tôi",
           "other_pronoun": "cậu",
-          "note": "Giai đoạn đầu quen biết"
+          "note": "Early acquaintance stage"
         },
         {
           "with": "kaito",
           "stage_episodes": [10, 12],
           "self_pronoun": "em",
           "other_pronoun": "anh",
-          "note": "Sau cảnh tỏ tình ở tập 10"
+          "note": "After episode 10 confession scene"
         }
       ]
     }
@@ -75,73 +71,66 @@ Mỗi file `.ass` trong một dự án series chuyên nghiệp không phải là
 }
 ```
 
----
+## 3. Four Automated Audit Gates (`scripts/ass_tools.py`)
 
-## 3. Bốn Cổng Kiểm Toán Tự Động (`scripts/ass_tools.py`)
-
-Trước khi đóng gói bàn giao bất kỳ tập phim nào, Agent phải chạy qua 4 cổng kiểm toán tự động:
+Before packaging any episode for delivery, run all four automated audit gates:
 
 ```mermaid
 flowchart LR
-    FileASS["File .ass Tập Phim"] --> Gate1["Cổng 1: lint-tags (Cú pháp thẻ)"]
-    Gate1 --> Gate2["Cổng 2: timing-qc (Nhịp đọc & Scene Cut)"]
-    Gate2 --> Gate3["Cổng 3: font-audit (Font & Dấu Việt)"]
-    Gate3 --> Gate4["Cổng 4: series-audit (Nhất quán qua nhiều tập)"]
-    Gate4 --> ReleaseReady["Release Candidate Sạch"]
+    FileASS["Episode .ass File"] --> Gate1["Gate 1: lint-tags (Tag Syntax)"]
+    Gate1 --> Gate2["Gate 2: timing-qc (CPS & Scene Cuts)"]
+    Gate2 --> Gate3["Gate 3: font-audit (Fonts & VI Diacritics)"]
+    Gate3 --> Gate4["Gate 4: series-audit (Cross-Episode Consistency)"]
+    Gate4 --> ReleaseReady["Clean Release Candidate"]
 ```
 
-### Cổng 1: Kiểm toán Cú pháp Thẻ (`lint-tags`)
+### Gate 1: Tag Syntax Audit (`lint-tags`)
 ```bash
 python3 scripts/ass_tools.py lint-tags episode_01.ass --strict
 ```
-- Quét các lỗi thẻ override: ngoặc nhọn chưa đóng (`{` thiếu `}`), dấu ngoặc thừa (`\}`), tag không có dấu gạch chéo (`bord2` thay vì `\bord2`).
-- Phát hiện **trùng lặp thẻ khối đơn nhất (duplicate singleton block tags)** trong cùng một cặp ngoặc: ví dụ `{\pos(100,200)\an5\pos(300,400)}` làm renderer hành xử không xác định.
-- Bắt các thẻ ảo thường bị LLM hallucinate: `\opacity`, `\scale`, `\rotate`, `\glow`.
+- Flags malformed override tags: unclosed braces (`{` missing `}`), stray `\}` escapes, missing backslashes (`bord2` instead of `\bord2`).
+- Detects **duplicate singleton block tags** in the same brace block (e.g., `{\pos(100,200)\an5\pos(300,400)}`), which causes undefined renderer behavior.
+- Catches hallucinated non-ASS tags often emitted by LLMs: `\opacity`, `\scale`, `\rotate`, `\glow`.
 
-### Cổng 2: Kiểm toán Nhịp Đọc & Cắt Cảnh (`timing-qc`)
+### Gate 2: Reading Speed & Scene-Cut Audit (`timing-qc`)
 ```bash
 python3 scripts/ass_tools.py timing-qc episode_01.ass --cps-warn 25.0 --flash-ms 100 --bleed-scene-cuts scene_cuts.json
 ```
-- **Tốc độ đọc (CPS - Characters Per Second)**: Cảnh báo khi CPS $> 25.0$ (quá nhanh người xem không kịp đọc).
-- **Flash Cues**: Phát hiện các dòng xuất hiện chớp nhoáng dưới 100ms.
-- **Micro-gaps**: Phát hiện các khoảng trống 1–2 frame giữa hai câu thoại liên tiếp (cần nối sát hoặc tách rộng ít nhất 120ms).
-- **Scene-Cut Bleeds**: Kiểm tra thoại đè qua vệt cắt cảnh $\pm 2$ frame. Tự động áp dụng **miễn trừ cho cụm thoại 1:N** khi nhiều nhân vật nói đè lên nhau.
+- **Characters Per Second (CPS)**: Warns above `25.0` CPS (too fast to read comfortably).
+- **Flash Cues**: Flags lines shorter than `100ms`.
+- **Micro-gaps**: Flags 1–2 frame gaps between consecutive dialogue lines (either snap flush or widen to at least `120ms`).
+- **Scene-Cut Bleeds**: Checks dialogue crossing scene cuts within `±2` frames, with automatic exemption for overlapping 1:N multi-speaker clusters.
 
-### Cổng 3: Kiểm toán Font & Dấu Tiếng Việt (`font-audit`)
+### Gate 3: Font & Vietnamese Diacritic Audit (`font-audit`)
 ```bash
 python3 scripts/ass_tools.py font-audit episode_01.ass --font-dir Fonts/ --check-vietnamese
 ```
-- Đối chiếu toàn bộ font trong `[V4+ Styles]` với các font cài đặt trên hệ thống hoặc font nhúng trong `[Fonts]`.
-- Giải mã trực tiếp phần uuencode trong section `[Fonts]` thành chuỗi byte gốc và kiểm tra mã băm SHA-256 để chống lỗi hỏng font nhúng.
-- Quét toàn bộ bảng ký tự (cmap) của font để đảm bảo hiển thị đúng 100% các ký tự tiếng Việt có dấu (`Đ`, `đ`, `ơ`, `ư`, `ạ`, `ễ`, `ở`, `ỹ`...) mà không bị lỗi ô vuông (tofu) hoặc fallback font.
+- Cross-checks all fonts in `[V4+ Styles]` against installed system fonts, `--font-dir`, or embedded `[Fonts]`.
+- Decodes `[Fonts]` uuencode payloads back into raw bytes and verifies SHA-256 hashes to catch corrupted attachments.
+- Scans font `cmap` tables to ensure 100% coverage of Vietnamese diacritics (`Đ`, `đ`, `ơ`, `ư`, `ạ`, `ễ`, `ở`, `ỹ`, etc.) with zero tofu or silent fallback.
 
-### Cổng 4: Kiểm toán Nhất Quán Giữa Các Tập (`series-audit`)
+### Gate 4: Cross-Episode Consistency Audit (`series-audit`)
 ```bash
 python3 scripts/ass_tools.py series-audit ep01.ass ep02.ass ep03.ass --strict-styles
 ```
-- So sánh ma trận kỹ thuật: `PlayResX`, `PlayResY`, `YCbCr Matrix`. Báo lỗi nếu tập 1 dùng `TV.709` còn tập 2 dùng `TV.601`.
-- So sánh bảng Style: Phát hiện style bị đổi màu, đổi font, đổi cỡ chữ, hoặc style xuất hiện ở tập này nhưng biến mất ở tập kia.
-- So sánh danh sách Actor: Phát hiện lỗi chính tả tên nhân vật (ví dụ tập 1 ghi `Ichika`, tập 2 ghi `Ichika-senpai`, tập 3 ghi `Itchika`).
+- Compares technical headers: `PlayResX`, `PlayResY`, `YCbCr Matrix` (flags e.g. ep01 `TV.709` vs. ep02 `TV.601`).
+- Compares `[V4+ Styles]`: detects color/font/size drift or styles missing in some episodes.
+- Compares `Actor` lists: flags typos/drift in character names (e.g., ep01 `Ichika`, ep02 `Ichika-senpai`, ep03 `Itchika`).
 
----
+## 4. Delivery Governance & Version Control
 
-## 4. Quy tắc Bàn Giao & Quản Trị Phiên Bản (Delivery Governance)
+1. **Lock Baseline Checksums**: Record pre-edit hashes for every change (`scripts/ass_tools.py compare`).
+2. **Never Overwrite Blindly**: Every macro, generator, or script writes to a candidate file first, passes all 4 audit gates plus render verification, and only then replaces the master.
+3. **Track Fonts via Git LFS**: Manage binary fonts (`.ttf`, `.otf`, `.ttc`) with Git LFS; never commit empty font files or broken LFS pointers to a release repo.
 
-1. **Khóa Checksum Baseline**: Mọi chỉnh sửa bắt buộc phải ghi nhận hash của file trước khi sửa (`scripts/ass_tools.py compare`).
-2. **Không Overwrite Mù Quáng**: Mọi macro, generator hoặc script tự động đều phải ghi ra file candidate trước, chạy qua 4 cổng audit và render kiểm chứng rồi mới được thay thế bản master.
-3. **Quản lý Font qua Git LFS**: File font binary (`.ttf`, `.otf`, `.ttc`) phải được quản lý qua Git LFS; không commit file font rỗng hoặc con trỏ pointer bị hỏng vào repository phát hành.
+## 5. Multi-Episode Deployment, NC Renders, Git/LFS & Container Traps
 
----
-
-## 5. Triển Khai Qua Tập, Bản Render NC, Git/LFS & Bẫy Container
-
-- **Kiểm chính artifact sẽ giao**: Mở lại đúng ZIP/MKV/ASS/video cuối (liệt kê file, giải nén thử, so hash manifest, probe track/language/default flags, kiểm font attachment và xem đầu–giữa–cuối) thay vì chỉ tin exit 0 của lệnh đóng gói.
-- **Triển khai OP/ED/Title qua nhiều tập**: Luôn dùng frozen editable source, xác minh từng tập có cùng cut/FPS/start_time và anchor riêng; thay khối cũ qua selector rõ (style/actor/fold + nội dung), không xóa mù mọi dòng rơi trong khoảng thời gian; cập nhật đồng bộ absolute clock trong config trước khi compile; stage từng tập và kiểm baseline hash trước khi install.
-- **Render NC & Variant**: Probe mở đầu/đuôi NCOP (không giả định bắt đầu tại câu đầu bài hát), xuất standalone synced ASS không burn-in phần ngoài scope; kiểm timebase khi chuyển MKV ↔ MP4; với trần dung lượng luôn encode từ raw nguồn thay vì re-encode bản nén trước.
-- **Git & Git LFS**: Chỉ stage tài sản được giao, không lộ token/credential, dùng `git lfs track --filename` cho tên có ngoặc/khoảng trắng, kiểm pointer và object thực sau khi push.
-- **Bẫy Container, Alpha & BT.1702**:
-  - `-c copy` có thể lùi sớm tới `1 GOP`; kiểm `elst` atom và `start_time` video/audio sau remux, căn ASS theo **đầu clip thực** sau khi probe output.
-  - Xuất overlay giữ kênh alpha dùng `ProRes 4444`, `qtrle`, `PNG` hoặc `VP9` (`libvpx-vp9`), không dùng `H.264`.
-  - **BT.1702**: tránh nháy độ sáng mạnh `> 3 flashes/s` chiếm `> 25%` diện tích màn hình.
-  - **Delivery Manifest**: xác nhận độ dài sub vs video, đủ `.ass` + fonts + MKV + chapters + phiên bản `ffmpeg`/`libass`.
-
+- **Verify the actual artifact being delivered**: Re-open the final ZIP/MKV/ASS/video (list contents, test extract, verify manifest hashes, probe tracks/language/default flags, verify font attachments, and inspect start–middle–end) rather than trusting exit code `0` from the packager.
+- **Deploying OP/ED/Title across episodes**: Always compile from a frozen editable source; verify each episode's cut, FPS, `start_time`, and own anchor; replace old blocks via explicit selectors (style/actor/fold + content) rather than blindly wiping all lines in a time window; update absolute clocks in config before compiling; stage per episode and verify baseline hashes before installing.
+- **NC & variant renders**: Probe NCOP head/tail (never assume it starts on the first lyric); export standalone synced ASS without burning in out-of-scope tracks; check timebases across MKV ↔ MP4; when targeting a byte cap, always encode from raw rather than re-encoding a prior compressed render.
+- **Git & Git LFS**: Stage only deliverables, never leak tokens/credentials, use `git lfs track --filename` for paths with brackets/spaces, and verify real LFS pointers and uploaded objects after pushing.
+- **Container, Alpha & BT.1702 Traps**:
+  - `-c copy` can seek early by up to `1 GOP`; probe `elst` atoms and video/audio `start_time` after remuxing, and align ASS to the **actual output clip start**.
+  - Export alpha-preserving overlays with `ProRes 4444`, `qtrle`, `PNG`, or `VP9` (`libvpx-vp9`), never `H.264`.
+  - **BT.1702**: avoid bright flashes `> 3 flashes/s` covering `> 25%` of screen area.
+  - **Delivery Manifest**: verify subtitle duration vs. video, complete `.ass` + fonts + MKV + chapters + exact `ffmpeg`/`libass` versions.

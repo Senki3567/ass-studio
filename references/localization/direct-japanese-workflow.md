@@ -1,38 +1,38 @@
-# Workflow trực dịch Nhật → Việt trên khung EN
+# Direct Japanese → Vietnamese Translation Workflow on an EN Frame
 
-## Đầu vào và vai trò
+## Inputs & Roles
 
-- **EN ASS** giữ thứ tự cue, timing, style, actor, tag và ranh giới đầu ra.
-- **Full.vi.ass từ workflow căn tích hợp** là khung đã căn và là điểm xuất phát cho file thứ hai. Dùng nó để giữ cue, nhận diện nội dung đã được biên tập và so sánh sau dịch; không lấy câu Việt của nó làm câu nguồn hay khuôn diễn đạt.
-- **JP ASS** là nguồn quyết định nội dung, cách hiểu và sắc thái. Timing và ranh giới cue Nhật có thể khác EN.
-- **Các tập Việt đã duyệt** giúp xác định giọng nhân vật, thuật ngữ và cách viết; không được lấn át nghĩa JP.
+- **EN ASS** defines cue order, timing, style, actor, tags, and output boundaries.
+- **`Full.vi.ass` from the integrated alignment workflow** provides the aligned structural shell and starting point for the second file. Use it to preserve cues, inspect what was edited, and compare post-translation; never use its Vietnamese text as your meaning source or phrasing template.
+- **JP ASS** is the authoritative source for meaning, interpretation, and nuance. Japanese timing and cue boundaries may differ from EN.
+- **Approved Vietnamese episodes** guide character voice, terminology, and spelling; they must never override JP meaning.
 
-## Tạo file thứ hai
+## Producing the Second File
 
-1. Đọc EN, Full và JP theo nghĩa, actor, đối thoại kề nhau; không ghép chỉ bằng timing hoặc số cue.
-2. Sao chép Full sang file mới. Giữ nguyên cue, thứ tự, timing, style, actor, tag và các trường event; chỉ thay Text hiển thị bằng bản dịch trực tiếp từ Nhật và thay Effect bằng trans note. Nếu Text có EN ẩn trong ngoặc nhọn theo quy ước dự án, giữ nguyên và xác nhận phần đó không hiện khi render. Không sửa file Full. Mặc định đặt file mới cạnh Full với hậu tố .vi.from-jp.ass; theo tên hoặc thư mục người dùng chỉ định nếu có.
-3. Ghép lời Nhật tới cue EN tương ứng theo ý. Cho phép cue Nhật gộp/tách hoặc lệch giờ; không ép tương ứng 1:1. Dùng EN như trợ giúp phát hiện cách hiểu, rồi kiểm lại với JP. Dịch từ JP, giữ chủ thể bị lược, cách gọi/kính ngữ, phủ định, điều kiện, mức chắc chắn, câu đệm, lặp và bỏ lửng. Câu Việt có thể dài hơn nếu cần giữ nghĩa; ưu tiên rõ và sát lời gốc.
-4. Rà tên và biệt danh theo mạch truyện, nhất là chữ Nhật cũng có thể là danh từ thường. Phân biệt điều văn bản file thực sự có với điều suy ra từ ngữ cảnh. Nếu EN và JP khác nhau, dịch theo JP và giải thích ảnh hưởng đó trong note khi cần biên tập.
-5. Chỉ đánh dấu missing khi không tìm thấy lời JP tương ứng sau khi xét cue kề và các đoạn gộp. Theo dõi thiếu hụt JP riêng với thiếu hụt VI nguồn ở bản Full. Nội dung JP không có cue EN thì ghép vào cue hợp lý nếu tự nhiên; nếu không, báo vị trí và lý do, không tự thêm event.
+1. Read EN, `Full`, and JP together by meaning, actor, and adjacent turns—never pair by timing or cue index alone.
+2. Copy `Full` to a new file. Preserve cues, order, timing, style, actor, tags, and all other event fields; replace only visible `Text` with the direct Japanese translation and `Effect` with the trans note. If `Text` carries hidden `{EN}` comments per project convention, keep them intact and confirm they do not render. Never modify `Full`. By default, place the new file beside `Full` with suffix `.vi.from-jp.ass`, or use the user-specified filename/folder.
+3. Map Japanese lines to the corresponding EN cue by meaning. Allow JP cues to merge, split, or shift in time; do not force 1:1 cue matching. Use EN as a diagnostic aid to spot interpretations, then verify against JP. Translate directly from JP, preserving elided subjects, forms of address/honorifics, negation, conditionals, certainty, discourse particles, repetition, and trailing-off lines. The Vietnamese line may run longer if needed to stay faithful—prioritize clarity and fidelity to the original.
+4. Track names and nicknames across the story, especially Japanese words that also read as common nouns. Separate what is explicitly in the script from what is inferred from context. When EN and JP diverge, translate from JP and explain the impact in the note when it matters for editing.
+5. Mark `missing` only when no corresponding JP utterance exists after inspecting adjacent cues and merged spans. Track JP gaps independently from VI-source gaps in `Full`. If JP content has no dedicated EN cue, fold it into a natural neighboring cue when appropriate; otherwise report its location and reason without inserting extra events on your own.
 
-## Trans note trong Effect
+## Trans Notes in `Effect`
 
-Viết một trans note riêng bằng tiếng Việt cho **mọi cue thoại**. Note phải giúp người dịch/biên tập chọn câu Việt: nêu nghĩa thực tế trong cảnh; giải thích từ/cấu trúc Nhật quan trọng và cách chúng đổi sắc thái hoặc hàm ý; chỉ rõ chủ thể bị lược, cách gọi, quan hệ, mức lịch sự, và liên hệ cue kế cận khi câu bị chia. Nêu cách đọc tên/biệt danh hoặc khác biệt JP–EN nếu có tác động đến lựa chọn dịch.
+Write a dedicated Vietnamese trans note for **every dialogue cue**. Each note must help a translator/editor pick the final Vietnamese line: state the actual meaning in context; explain key Japanese words/structures and how they shift nuance or implication; spell out elided subjects, forms of address, relationships, politeness level, and links to adjacent cues when a sentence spans cues. Note name/nickname readings or JP–EN divergences whenever they affect translation choices.
 
-Viết đủ cụ thể để dùng được, không chỉ ghi “thân mật”, “buồn” hay “ngạc nhiên”; nhưng đừng kéo dài cảm thán đơn giản cho đủ khuôn. Không mở đầu bằng mẫu JP quote followed by colon, và không chép nguyên câu Nhật nếu việc đó không giúp giải thích. Khi bản chép có vẻ sai nhưng ngữ cảnh chỉ ra chắc cách hiểu, ghi cách hiểu và căn cứ; chỉ yêu cầu nghe lại nếu còn ít nhất hai cách nghe hợp lý làm đổi nghĩa/dịch.
+Be specific enough to be actionable—never write generic labels like `"thân mật"`, `"buồn"`, or `"ngạc nhiên"`, yet do not pad simple interjections just to fill space. Do not open with a raw JP quote followed by a colon, and do not copy full Japanese sentences unless doing so genuinely clarifies the point. If a transcript looks slightly misheard but context makes the meaning certain, record the reading and evidence; request an audio re-check only when at least two plausible hearings would change the translation.
 
-Theo quy ước hiện tại của dự án Waiting in the Summer, đặt bốn dấu cách đầu mỗi note trong Effect. Với dự án khác, giữ định dạng đang dùng hoặc làm theo yêu cầu cụ thể. Tránh dấu phẩy ASCII trong Effect vì dấu phẩy phân cách trường ASS.
+Per the current Waiting in the Summer project convention, prefix every `Effect` note with four leading spaces. For other projects, follow their established format or explicit user instructions. Avoid ASCII commas inside `Effect` because commas delimit ASS event fields.
 
-## Token và kiểm tra đầu ra
+## Token Discipline & Output Verification
 
-Tạo ghi chú tra cứu ngắn cho thuật ngữ, quan hệ và câu lặp; không nạp nguyên nhiều tập vào mọi lô. Xử lý theo cụm hội thoại đủ ngữ cảnh và mở rộng khi có tên đa nghĩa, lời lặp, nguồn thiếu hoặc JP–EN mâu thuẫn. Không bỏ qua cue thoại nào.
+Maintain a compact lookup sheet for terminology, relationships, and recurring lines instead of reloading full reference episodes into every batch. Process in dialogue-sized chunks with sufficient context, expanding whenever you hit ambiguous names, callbacks, missing sources, or JP–EN conflicts. Never skip any dialogue cue.
 
-Trước khi giao:
-- Kiểm tra mọi cue thoại EN đều có bản dịch hoặc missing có căn cứ, và có trans note tương ứng.
-- Xác nhận file mới giữ đúng cue, timing, style, actor và tag của Full/EN.
-- Xác nhận Full không bị sửa; bản dịch trực tiếp được quyết định từ JP, không bị kéo theo câu chữ Full.
-- Kiểm tra cách thụt lề Effect theo quy ước dự án và rằng dấu câu không làm hỏng cấu trúc ASS.
+Before delivery:
+- Confirm every EN dialogue cue has either a translation or a justified `missing` marker, plus a matching trans note.
+- Confirm the new file preserves all cues, timing, styles, actors, and tags from `Full`/EN.
+- Confirm `Full` itself is untouched and that the direct translation follows JP rather than drifting toward `Full`'s wording.
+- Confirm `Effect` indentation matches project convention and punctuation does not break ASS field structure.
 
-## Công cụ trong ASS Studio
+## Tools in ASS Studio
 
-Dùng parser đã nêu trong [ass-model.md](../core/ass-model.md) và helper `scripts/ass_tools.py` để inspect/patch/compare bản riêng sau khi có map JP và quyết định dịch. Khung Full chỉ cung cấp structural fields/EN ẩn, không là lời nguồn để viết lại. Plan có scope Text + Effect và expected identity của cue; không chỉnh file Full gốc. Không cần gọi/cài một skill ngoài bộ này.
+Use the parser documented in [ass-model.md](../core/ass-model.md) and `scripts/ass_tools.py` to inspect, patch, and compare the separate output once the JP mapping and translation decisions are finalized. The `Full` shell supplies only structural fields and hidden `{EN}` comments—not source text to paraphrase. Scope the patch plan to `Text` + `Effect` with expected cue identity; never edit the original `Full` file. No external skill is required.

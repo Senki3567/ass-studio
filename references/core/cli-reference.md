@@ -1,110 +1,110 @@
-# Sổ tay Lệnh CLI (`ass-studio`) — Kiến Trúc 4 Lớp Agent-First
+# CLI Command Reference (`ass-studio`) — 4-Layer Agent-First Architecture
 
-## Quick-Start (Đọc 40 dòng đầu — Đừng đọc trọn file chỉ để tra 1 cờ)
+## Quick-Start (Read First 40 Lines — Never Read the Whole File Just to Look Up One Flag)
 
-> **Quy tắc tiết kiệm token**: Cần cờ chi tiết của bất kỳ script nào → chạy `python3 scripts/<tool>.py [<subcmd>] --schema --compact` (trả JSON Schema `ass-studio.cli-schema.v1` + ví dụ tối thiểu, ~150 token thay vì nạp 5.000+ token).
+> **Token-saving rule**: To inspect flags for any script, run `python3 scripts/<tool>.py [<subcmd>] --schema --compact` (returns JSON Schema `ass-studio.cli-schema.v1` + minimal example in ~150 tokens instead of loading 5,000+ tokens).
 
-| Tác vụ phổ biến | Lệnh copy-paste tối thiểu (28/28 entry-point đều hỗ trợ `--schema`, `--compact`, `--force`) |
+| Common Task | Minimal Copy-Paste Command (28/28 entry points support `--schema`, `--compact`, `--force`) |
 |---|---|
-| **QC 1 tập / đa tập** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
-| **Cổng bàn giao 1-lệnh** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --output-profile candidate-file --strict --compact` (hoặc `--output-profile paste-snippet --paste-out paste.txt`) |
-| **Đo sign 1-lệnh trước khi làm** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` |
-| **Visual QA (render + 2×)** | `python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 120 145 --out-dir vqa/ --compact` |
-| **Đo tọa độ & màu ASS / mpv** | `python3 scripts/visual_evidence.py ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` · `python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi x,y,w,h --compact` |
-| **Kiểm Style độc lập & FBF/Fold** | `python3 scripts/ass_tools.py style-torture sign.ass --verify-render --strict --compact` · `python3 scripts/ass_tools.py fbf-audit sign.ass --fps 23.976 --strict --compact` |
-| **Burn QA Tầng 1 → Tầng 2** | `python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi x,y,w,h --all-unique-sheet qa.png --force --compact` (sau đó zoom 2× chỉ `suspect_frames`: `--audit-frames 57,102 --zoom 2 --crop-out zoom2x.png`) |
-| **Uốn cong Hybrid 85/15** | `surface_warp.py auto-ribbon --export-spline prop.json --select-keyframes` → `surface_warp.py spline-fbf spec.json --output-ass cand.ass --compact` → vá 2–5 frame bằng `--override-frames delta.json` |
-| **Che khuất FBF (`\iclip`)** | `object_clip.py discover` → `object_clip.py segment --backend auto|onnx|color` → `object_clip.py apply --mode iclip` |
-| **So khớp & Việt hóa font** | `font_db.py match-font orig.ttf --text "Câu đích"` · `font_vi_patch.py patch base.ttf --out patched.ttf` |
-| **Sửa `.ass` khóa hash** | `ass_tools.py inspect ep.ass --compact` → `ass_tools.py patch ...` → `ass_tools.py compare orig.ass cand.ass --compact` |
+| **Single / Multi-Episode QC** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
+| **1-Command Delivery Gate** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --output-profile candidate-file --strict --compact` (or `--output-profile paste-snippet --paste-out paste.txt`) |
+| **1-Command Pre-Typeset Sign Probe** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` |
+| **Visual QA (Render + 2×)** | `python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 120 145 --out-dir vqa/ --compact` |
+| **Coordinate & ASS Color / mpv Probe** | `python3 scripts/visual_evidence.py ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` · `python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi x,y,w,h --compact` |
+| **Style Torture & FBF/Fold Audit** | `python3 scripts/ass_tools.py style-torture sign.ass --verify-render --strict --compact` · `python3 scripts/ass_tools.py fbf-audit sign.ass --fps 23.976 --strict --compact` |
+| **Burn QA Tier 1 → Tier 2** | `python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi x,y,w,h --all-unique-sheet qa.png --force --compact` (then 2× zoom on `suspect_frames` only: `--audit-frames 57,102 --zoom 2 --crop-out zoom2x.png`) |
+| **Hybrid 85/15 Surface Warp** | `surface_warp.py auto-ribbon --export-spline prop.json --select-keyframes` → `surface_warp.py spline-fbf spec.json --output-ass cand.ass --compact` → patch 2–5 frames via `--override-frames delta.json` |
+| **FBF Occlusion Masking (`\iclip`)** | `object_clip.py discover` → `object_clip.py segment --backend auto|onnx|color` → `object_clip.py apply --mode iclip` |
+| **Font Matching & VI Patching** | `font_db.py match-font orig.ttf --text "Câu đích"` · `font_vi_patch.py patch base.ttf --out patched.ttf` |
+| **Hash-Locked `.ass` Editing** | `ass_tools.py inspect ep.ass --compact` → `ass_tools.py patch ...` → `ass_tools.py compare orig.ass cand.ass --compact` |
 
-> **Chuẩn tọa độ & thời gian**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, chỉ số frame `0-based` / PTS đồng nhất (`frame_0001.png..N` tự rebase về `0..N-1` khi thiếu `frames.json`).
+> **Coordinate & Time Conventions**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, consistent `0-based` frame indices / PTS (`frame_0001.png..N` automatically rebases to `0..N-1` when `frames.json` is absent).
 
 ---
 
-## Bản Đồ Phân Tầng 4 Lớp (Entry-Point vs Module Nội Bộ)
+## 4-Layer Architecture Map (Entry Points vs. Internal Modules)
 
-| Lớp | Vai trò đối với Agent | Script Entry-Point chính |
+| Layer | Role for the Agent | Primary Entry-Point Scripts |
 |---|---|---|
-| **Lớp D — Orchestrators & Bridges** | Cổng gọi gọn 1-phát (ưu tiên dùng trước) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
-| **Lớp A — Visual & Measurement Primitives** | Giúp Agent *nhìn, đo tọa độ/màu, burn-in soi 2× / all-unique-sheet* nhanh | `video_frames.py`, `visual_evidence.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
-| **Lớp B — ASS & Geometry Core Primitives** | Thao tác cấu trúc `.ass` khóa hash & toán học vector thuần | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py` |
-| **Lớp C — Batch / FBF Automation Engines** | Chỉ gọi cho phần **lặp nhiều frame** hoặc **lặp nhiều glyph** | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
+| **Layer D — Orchestrators & Bridges** | 1-shot high-level gates (prefer first) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
+| **Layer A — Visual & Measurement Primitives** | Fast *view, coordinate/color probe, 2× burn-in / all-unique-sheet* inspection | `video_frames.py`, `visual_evidence.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
+| **Layer B — ASS & Geometry Core Primitives** | Hash-locked `.ass` structure ops & pure vector math | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py` |
+| **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
 
 <details>
-<summary><strong>Module nội bộ (Agent không cần gọi trực tiếp — chạy thẳng sẽ trả JSON `internal_module` trỏ về entry-point)</strong></summary>
+<summary><strong>Internal Modules (Do not invoke directly — direct execution returns an `internal_module` JSON pointing to the entry point)</strong></summary>
 
-- **Hạ tầng chung & hình học lõi**: `_common.py`, `agent_io.py`, `bezier_fit.py`, `depctrl_craft.py`.
-- **Module con của `surface_warp.py`**: `surface_warp_core.py`, `surface_warp_shading.py`, `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
-- **Module con của `object_clip.py`**: `object_clip_perception.py`, `object_clip_temporal.py`.
-- **Module con của `font_vi_patch.py` & font QA**: `font_render.py`, `font_vi_profiles.py`, `font_outline_utils.py`, `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
-- **Module con của `alignment/sub_align.py` & kho sub**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `typesetting_subs_mcp.py`.
-- **Colab GPU workers** (chạy gián tiếp qua `colab_bridge.py`, trừ chế độ offline `external_depth_png`): `colab_workers/*`, `colab_embed_worker.py`, `colab_vector_worker.py`.
+- **Shared infrastructure & core geometry**: `_common.py`, `ass_core.py`, `agent_io.py`, `bezier_fit.py`, `depctrl_craft.py`.
+- **`surface_warp.py` submodules**: `surface_warp_core.py`, `surface_warp_shading.py`, `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
+- **`object_clip.py` submodules**: `object_clip_perception.py`, `object_clip_temporal.py`.
+- **`font_vi_patch.py` & font QA submodules**: `font_render.py`, `font_vi_profiles.py`, `font_outline_utils.py`, `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
+- **`alignment/sub_align.py` & archive submodules**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `typesetting_subs_mcp.py`.
+- **Colab GPU workers** (invoked via `colab_bridge.py`, except offline `external_depth_png` mode): `colab_workers/*`, `colab_embed_worker.py`, `colab_vector_worker.py`.
 
 </details>
 
 ---
 
-## Lớp D — Orchestrators & Bridges (Cổng Gọi Gọn Ưu Tiên)
+## Layer D — Orchestrators & Bridges (Preferred 1-Shot Gates)
 
 ```bash
-# 1. Cổng QC 1 tập: lint-tags + timing-qc + font-audit + overflow* + compare*
+# 1. Single-episode QC gate: lint-tags + timing-qc + font-audit + overflow* + compare*
 python3 scripts/studio_pipeline.py qc /path/to/ep.ass \
   --font-dir /path/to/Fonts --cuts-json /path/to/cuts.json \
   --out-dir /path/to/qc_out --compact
 
-# 2. Vòng Render & Visual QA tổng hợp: trích frame (tái dùng cache) -> libass_render -> sheet + scaffold -> guard LayoutRes 3D -> readability-check*
+# 2. Unified Render & Visual QA loop: extract frames (cache reuse) -> libass_render -> sheet + scaffold -> 3D LayoutRes guard -> readability-check*
 python3 scripts/studio_pipeline.py visual-qa /path/to/ep.ass \
   --video /path/to/video.mkv --frames 120 145 180 \
   --font-dir /path/to/Fonts --ruler-grid 100 --som-marks /path/to/marks.json --roi 100,80,400,200 \
   --strict-3d-headers --out-dir /path/to/vqa_out --compact
 
-# 3. Kiểm toán đa tập (series-audit + qc từng tập)
+# 3. Multi-episode audit (series-audit + per-episode qc)
 python3 scripts/studio_pipeline.py series-qc /path/to/ep01.ass /path/to/ep02.ass \
   --font-dir /path/to/Fonts --with-overflow --out-dir /path/to/series_qc --compact
 
-# 4. Tổ chức Actor & Aegisub fold qua pipeline 1-phát
+# 4. 1-shot Actor & Aegisub fold organization
 python3 scripts/studio_pipeline.py organize /path/to/ep.ass \
   --output /path/to/ep.organized.ass --nest-subgroups --lint --compact
 
-# 5. MCP 6 Mega-Tool (ass_qc, ass_edit, ass_visual [+ruler_crop/+preview_burn 2x], ass_motion, ass_font, ass_colab)
+# 5. 6-Mega-Tool MCP server (ass_qc, ass_edit, ass_visual [+ruler_crop/+preview_burn 2x/+mpv_probe/+sign_probe], ass_motion, ass_font, ass_colab)
 python3 scripts/ass_studio_mcp.py --list-tools --compact
 
-# 6. Colab GPU offload có kiểm soát quota
+# 6. Quota-controlled Colab GPU offload
 python3 scripts/colab_bridge.py status --usage --compact
 python3 scripts/colab_bridge.py run mesh-track --mode ephemeral --gpu T4 --dry-run --compact
 
-# 7. Doctor-on-failure (chỉ chạy khi thiếu công cụ hoặc lệnh báo lỗi)
+# 7. Doctor-on-failure (run only when a tool is missing or a command errors)
 python3 scripts/studio_check.py --probe --compact
 ```
 
 ---
 
-## Lớp A — Visual & Measurement Primitives (Nhìn, Đo & Soi Burn-in 2×)
+## Layer A — Visual & Measurement Primitives (View, Measure & 2× Burn-In)
 
 ```bash
-# Trích frame 0-based chính xác + manifest frames.json (tự động tone-map HDR khi --tonemap auto)
+# Exact 0-based frame extraction + frames.json manifest (auto HDR tone-mapping with --tonemap auto)
 python3 scripts/video_frames.py /path/to/video.mkv --frames 0 24 48 --tonemap auto --output /path/to/frames --compact
 
-# [Agent-First] Phóng đại ROI + lưới tọa độ video gốc + lấy mẫu màu ASS &HBBGGRR& để tự viết vector/ASS sạch
+# [Agent-First] Zoomed ROI + native coordinate grid + ASS &HBBGGRR& color sampling for direct clean vector/ASS authoring
 python3 scripts/visual_evidence.py ruler-crop /path/to/frames/frame_000000.png \
   --roi 1475,0,175,270 --zoom 3 --points "1610,20;1750,20" --output /path/to/ruler.png --force --compact
 
-# [Cổng nghiệm thu mắt 1-lệnh] Burn libass thật + crop ROI phóng 2× (raw | burned | diff 8x), không cần xuất MP4 nếu chỉ soi PNG
+# [1-Command Visual Acceptance Gate] Real libass burn + 2× ROI crop (raw | burned | diff 8x), no MP4 needed for PNG inspection
 python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
   --video /path/to/video.mkv --audit-frames 0,24 --roi 1400,60,260,180 --zoom 2 \
   --crop-out /path/to/qa_2x.png --font-dir /path/to/Fonts --matrix auto --tonemap auto --force --compact
 
-# [Soi 100% frame độc nhất FBF] Tự dedup cadence + crop ROI + ghép 1–3 contact sheet [RAW | BURN]
+# [100% Unique-Frame FBF Audit] Auto cadence dedup + ROI crop + 1–3 [RAW | BURN] contact sheets
 python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
   --video /path/to/video.mkv --all-unique-sheet --range 0 48 --roi 120,80,640,320 \
   --crop-out /path/to/qa_all_unique.png --max-panels-per-sheet 12 --sheet-cols 3 --force --compact
 
-# Xuất video preview MP4 đầy đủ (vẫn hỗ trợ đồng thời --audit-frames/--roi/--zoom/--crop-out)
+# Full MP4 preview export (also supports --audit-frames/--roi/--zoom/--crop-out simultaneously)
 python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
   --video /path/to/video.mkv --out /path/to/preview.mp4 --font-dir /path/to/Fonts --matrix auto --tonemap auto --compact
 
-# Các primitive đo đạc & kiểm chứng thị giác khác
+# Additional measurement & visual verification primitives
 python3 scripts/shot_detect.py detect /path/to/video.mkv --output /path/to/cuts.json --compact
 python3 scripts/shot_detect.py sync-alass /path/to/ref.mkv /path/to/in.ass /path/to/out.ass --compact
 python3 scripts/libass_render.py /path/to/ep.ass --font-dir /path/to/Fonts --size 1920x1080 --times-ms 1000 2000 --png-dir /path/to/rgba --report /path/to/render.json --summary-stats --fail-on-font-fallback --compact
@@ -119,10 +119,10 @@ python3 scripts/scan_layout_overflow.py /path/to/ep.ass --font-dir /path/to/Font
 
 ---
 
-## Lớp B — ASS & Geometry Core Primitives (Cấu Trúc An Toàn & Hình Học Thuần)
+## Layer B — ASS & Geometry Core Primitives (Safe Structure & Pure Vector Math)
 
 ```bash
-# Kiểm tra, vá khóa hash, so sánh scope, lint, timing, font, sync FBF, subset & ASS2TTF (tất cả đều có --schema)
+# Inspect, hash-locked patch, scope compare, lint, timing, fonts, FBF sync, subset & ASS2TTF (all support --schema)
 python3 scripts/ass_tools.py inspect /path/to/ep.ass --compact
 python3 scripts/ass_tools.py patch /path/to/ep.ass /path/to/plan.json --output /path/to/candidate.ass --compact
 python3 scripts/ass_tools.py compare /path/to/before.ass /path/to/after.ass --allowed-fields Effect --style-fingerprint --compact
@@ -134,17 +134,17 @@ python3 scripts/ass_tools.py sync-fbf /path/to/source.ass --offset-frames 3711 -
 python3 scripts/ass_tools.py font-subset /path/to/ep.ass --font-dir /path/to/Fonts --out-dir /path/to/subset_fonts --compact
 python3 scripts/ass_tools.py ass2ttf --shapes-json /path/to/shapes.json --output /path/to/shapes.ttf --family "SignShapes" --compact
 
-# Tổ chức Actor taxonomy & Aegisub `_aegi_folddata` fold
+# Actor taxonomy & Aegisub `_aegi_folddata` fold organization
 python3 scripts/ass_organize.py organize /path/to/ep.ass --output /path/to/ep.organized.ass --nest-subgroups --fold-style aegisub --lang vi --preserve-dialogue-actor --compact
 python3 scripts/ass_organize.py wrap /path/to/ep.ass --output /path/to/ep.wrapped.ass --group 03_SURFACE --title "Bottle Label" --lines 12:48 --collapsed --compact
 python3 scripts/ass_organize.py lint /path/to/ep.organized.ass --strict --compact
 python3 scripts/ass_organize.py inspect-folds /path/to/ep.organized.ass --compact
 python3 scripts/ass_organize.py strip-folds /path/to/ep.organized.ass --output /path/to/ep.stripped.ass --compact
 
-# Tối ưu FBF & gộp gradient (kèm đối chiếu RGBA qua libass)
+# FBF optimization & gradient coalescing (with libass RGBA parity verification)
 python3 scripts/ass_optimize.py --input /path/to/fbf.ass --output /path/to/opt.ass --prune-invisible --coalesce-gradients --max-px-err 0.25 --verify-rgba --report /path/to/opt.json --compact
 
-# Hình học vector `\p1` & cầu nối SVG / Craft Apps
+# Vector `\p1` geometry & SVG / Craft Apps bridge
 python3 scripts/shape_ops.py mask-to-ass --input /path/to/mask.png --backend bezier --sign-roi 120,100,200,120 --epsilon 1.5 --scale 2 --compact
 python3 scripts/shape_ops.py offset --drawing "m 0 0 l 100 0 100 50 0 50" --delta 4 --join round
 python3 scripts/shape_ops.py stroke-to-outline --drawing "m 0 0 l 100 0 100 50" --width 6
@@ -161,17 +161,17 @@ python3 scripts/craft_bridge.py render-compare /path/to/candidate.ass --time-s 1
 
 ---
 
-## Lớp C — Batch / FBF Automation Engines (Chỉ Gọi Khi Lặp Nhiều Frame / Glyph)
+## Layer C — Batch / FBF Automation Engines (Invoke Only for Multi-Frame / Multi-Glyph Repetition)
 
 ### C.1 Tracking, Motion IR, 3D & 11 DepCtrl Craft Primitives
 
 ```bash
-# Tracking phẳng CV (PyrLK + ECC + occlusion guard + color tracking) & Fit landmark CSV
+# CV planar tracking (PyrLK + ECC + occlusion guard + color tracking) & CSV landmark fit
 python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --ref-frame 0 --mode hybrid --model euclidean --occlusion-guard --only-suspects --max-items 20 --out /path/to/track.json --compact
 python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --color-track --ring-px 6 --out /path/to/color_track.json --compact
 python3 scripts/motion_fit.py /path/to/points.csv --model similarity --threshold-px 1.5 --output /path/to/track.json
 
-# Motion Studio: probe, fit-curve, compile, 3D, text-to-shape (hỗ trợ multi-line \N), gradient & warp
+# Motion Studio: probe, fit-curve, compile, 3D, text-to-shape (multi-line \N supported), gradient & warp
 python3 scripts/motion_studio.py probe /path/to/frames/frames.json --roi 100 80 600 320 --track /path/to/track.json --output /path/to/probe.json --compact
 python3 scripts/motion_studio.py fit-curve /path/to/series.json --output /path/to/curve.json --compact
 python3 scripts/motion_studio.py compile /path/to/motion_spec.json --output-report /path/to/compiled.json --output-ass /path/to/events.ass --compact
@@ -188,7 +188,7 @@ python3 scripts/motion_studio.py tps-warp /path/to/tps_spec.json --output-ass /p
 python3 scripts/motion_studio.py per-char-warp /path/to/char_spec.json --output-ass /path/to/skin.ass --compact
 python3 scripts/motion_studio.py fold-shading /path/to/fold_spec.json --output-ass /path/to/shade.ass --compact
 
-# 11 DepCtrl Craft Primitives thuần Python (gọi qua motion_studio.py)
+# 11 pure-Python DepCtrl Craft Primitives (invoked via motion_studio.py)
 python3 scripts/motion_studio.py magic-gradient /path/to/magic_spec.json --output-ass /path/to/magic.ass
 python3 scripts/motion_studio.py gradient-by-char /path/to/gbc_spec.json --output-ass /path/to/gbc.ass
 python3 scripts/motion_studio.py reveal-phantom /path/to/phantom_spec.json --output-ass /path/to/phantom.ass
@@ -202,7 +202,7 @@ python3 scripts/motion_studio.py resample-perspective /path/to/resample_spec.jso
 python3 scripts/motion_studio.py align-distribute /path/to/align_spec.json
 ```
 
-### C.2 Surface Warp Phi Tuyến FBF (`surface_warp.py`)
+### C.2 Non-Linear FBF Surface Warping (`surface_warp.py`)
 
 ```bash
 python3 scripts/surface_warp.py diagnose --frames-dir /path/to/frames --roi 100,80,320,180 --surface-hint auto --compact
@@ -215,7 +215,7 @@ python3 scripts/surface_warp.py adhere /path/to/adhere_spec.json --output-ass /p
 python3 scripts/surface_warp.py shade-fbf /path/to/shade_spec.json --output-ass /path/to/shade_fbf.ass --expanded --compact
 ```
 
-### C.3 Object Clip & Che Khuất FBF Hợp Nhất (`object_clip.py`)
+### C.3 Unified FBF Object Clip & Occlusion (`object_clip.py`)
 
 ```bash
 python3 scripts/object_clip.py discover --frames-dir /path/to/frames --sign-roi 120,100,200,120 --out-dir /path/to/disc_out --compact
@@ -227,10 +227,10 @@ python3 scripts/object_clip.py apply --ass /path/to/ep.ass --masks /path/to/mask
 python3 scripts/object_clip.py qa --masks /path/to/masks.json --out-dir /path/to/clip_qa --compact
 ```
 
-### C.4 Font Intelligence, Việt Hóa 2 Tầng (M7.1) & Cel-Ink
+### C.4 Font Intelligence, 2-Tier Vietnamese Localization (M7.1) & Cel-Ink
 
 ```bash
-# Tra cứu DB cục bộ + FontDNA-V2 (manifest lazy-download) & catalog fonts.typesetting.cc (tất cả hỗ trợ --schema --compact)
+# Local DB + FontDNA-V2 (manifest lazy-download) & fonts.typesetting.cc catalog (all support --schema --compact)
 python3 scripts/font_db.py inspect /path/to/font_or_family --compact
 python3 scripts/font_db.py embed-dna --vi-only --download-model --compact
 python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --remote --contact-sheet /path/to/compare.png --verify-libass --compact
@@ -242,7 +242,7 @@ python3 scripts/typesetting_fonts.py preview <id1> <id2> --text "Câu tiếng Vi
 python3 scripts/typesetting_fonts.py ass-fonts /path/to/episode.ass --compact
 python3 scripts/typesetting_fonts.py download <family_id> --mode hero --out ~/.local/share/fonts --compact
 
-# Tầng 1 (Việt hóa hàng loạt) & Tầng 2 (tinh chỉnh tương tác) + Cel-Ink + Subset/ASS2TTF
+# Tier 1 (batch VI patching) & Tier 2 (interactive refinement) + Cel-Ink + Subset/ASS2TTF
 python3 scripts/font_vi_patch.py --list-profiles --compact
 python3 scripts/font_vi_patch.py plan /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --profile auto --compact
 python3 scripts/font_vi_patch.py patch /path/to/orig.ttf --ass /path/to/episode.ass --style Sign_Title --scope sign --profile auto --out-dir /path/to/Fonts --save-recipe /path/to/Fonts/sign_recipe.json --patch-ass /path/to/episode_vi.ass --compact
@@ -254,19 +254,19 @@ python3 scripts/font_pack.py subset /path/to/ep.ass --font-dir /path/to/Fonts --
 python3 scripts/cel_font.py /path/to/orig.ttf --out /path/to/orig_cel.ttf --wobble-px 0.8 --step-px 4 --seed 42 --strip-hinting --compact
 ```
 
-### C.5 OCR, Căn EN–VI, Karaoke & Kho Phụ Đề
+### C.5 OCR, EN–VI Alignment, Karaoke & Subtitle Archives
 
 ```bash
 python3 scripts/ocr_worker.py --schema --compact
 python3 scripts/alignment/sub_align.py --schema --compact
 python3 scripts/kfx_inspect.py /path/to/karaoke.ass --only-suspects --compact
-# Đặt biến môi trường ASS_STUDIO_SUBS_PASSWORD (hoặc login 1 lần để lưu token chmod 600)
+# Set env var ASS_STUDIO_SUBS_PASSWORD (or log in once to store a chmod 600 token)
 python3 scripts/typesetting_subs.py login --password <PASS> --compact
 python3 scripts/typesetting_subs.py search "<anime_title>" --compact
 python3 scripts/typesetting_subs.py download 123 --output /path/to/subs --compact
 ```
 
-### C.6 Colab GPU Offload Workers (Chạy qua `colab_bridge.py` hoặc offline)
+### C.6 Colab GPU Offload Workers (Invoked via `colab_bridge.py` or Offline)
 
 ```bash
 python3 scripts/colab_workers/mesh_track_roto_worker.py --task roto --roto-backend sam2+matanyone --frames-dir /path/to/frames --box 100,80,240,320 --neg-points "20,20" --out-dir /path/to/roto_out --compact
@@ -279,8 +279,8 @@ python3 scripts/colab_vector_worker.py prepare --input-dir /path/to/sign_crops -
 
 ---
 
-## Chính Sách Dependency & Bảo Toàn Dữ Liệu
+## Dependency & Data-Preservation Policy
 
-- **0 dependency bắt buộc mới**: `ass_tools.py`, `studio_pipeline.py`, `agent_io.py`, `depctrl_craft.py`, `kfx_inspect.py`, `studio_check.py`, `alignment/sub_align.py` chạy thuần thư viện chuẩn Python 3.
-- **Lazy-import tùy chọn có fallback sạch**: `uharfbuzz`, `vtracer`, `svgelements`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`, `onnxruntime` chỉ nạp khi gọi chế độ tương ứng.
-- **Bảo toàn dữ liệu**: `ass_tools.py` giữ nguyên BOM, newline, thứ tự dòng và bảo vệ section `[Fonts]` khỏi dòng uuencode bắt đầu bằng `[`. `kfx_inspect.py` chỉ kiểm kê cấu trúc/clock, không chạy Lua và không tự xóa dòng `fx`.
+- **Zero Mandatory New Dependencies**: `ass_core.py`, `ass_tools.py`, `studio_pipeline.py`, `agent_io.py`, `depctrl_craft.py`, `kfx_inspect.py`, `studio_check.py`, and `alignment/sub_align.py` run on Python 3 stdlib only.
+- **Optional Lazy-Imports with Clean Fallbacks**: `uharfbuzz`, `vtracer`, `svgelements`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`, and `onnxruntime` are loaded only when their mode is invoked.
+- **Data Preservation**: `ass_tools.py` preserves BOM, newlines, and event order, and guards `[Fonts]` against uuencoded lines starting with `[`. `kfx_inspect.py` inventories structure/clocks only—it never runs Lua or deletes `fx` lines.

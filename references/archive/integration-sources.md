@@ -1,10 +1,10 @@
-# Nguồn bộ tích hợp (Lưu trữ lịch sử / Archived Provenance)
+# Integrated Module Provenance (Archived History)
 
-> **Lưu ý lưu trữ**: Bảng dưới đây là bản chụp lịch sử SHA256 tại thời điểm hợp nhất mã nguồn từ các skill độc lập trước đây (`softsub-align`, `hardsub-ocr`, `ja-vi-from-jp`). Các đường dẫn trong bảng chỉ mang tính đối chiếu nguồn gốc; mã nguồn vận hành hiện tại nằm trong `scripts/alignment/`, `scripts/ocr_worker.py` và `references/localization/`.
+> **Archive Note**: The table below is a historical SHA-256 snapshot from when standalone skills (`softsub-align`, `hardsub-ocr`, `ja-vi-from-jp`) were merged into `ass-studio`. Paths in this table are provenance references only; live code lives in `scripts/alignment/`, `scripts/ocr_worker.py`, and `references/localization/`.
 
-Scripts căn lấy từ bản `softsub-align` thời điểm tích hợp; worker OCR lấy từ `hardsub-ocr` và đổi loader credential sang file/env (`~/.config/ass-studio/ocr_api_keys`). Workflow JP được đưa trực tiếp vào `references/`.
+Alignment scripts were imported from `softsub-align` at merge time; the OCR worker came from `hardsub-ocr` with its credential loader switched to local file/env (`~/.config/ass-studio/ocr_api_keys`). The direct-JP workflow was moved straight into `references/`.
 
-| Nguồn | SHA256 tại lúc tích hợp |
+| Source | SHA-256 at Integration |
 |---|---|
 | softsub-align/SKILL.md | ce8af1add19fd16978640c9e7262dc85b68d5c80d196341e74e8ba89d54e5659 |
 | softsub-align/references/alignment_rubric.md | 90ef3ffc884ca971d554035c960b0f49c2d1b3c9880f9c146da51561c9b26f9e |
@@ -15,14 +15,14 @@ Scripts căn lấy từ bản `softsub-align` thời điểm tích hợp; worker
 | softsub-align/scripts/sub_align.py | 7df442deb779eb89191f7cc66d5075719a87dca91843d539181338b59948f725 |
 | softsub-align/scripts/test_sub_align.py | 6edb1edcf021f0b5bb0db9cdd5922013cfcc3dcc936459a3c01ce10e9afe4473 |
 | softsub-align/scripts/text_utils.py | 8e3771cc4708a68b08410a14993e6eaf19ae70c49d18e5766a0ec824dce918ea |
-| hardsub-ocr/SKILL.md | 91e06e4b0d6de85c98e53ca95bacd37ff7e3ed3493401513890c0d2c171e2835 |
+| hardsub-ocr/SKILL.md | 91e06e4b0d6de85c98e53ca95bacd37ff7e3ed3493401513890c0d2c171e896 |
 | hardsub-ocr/scripts/extract_tiles.py | 058c7e49b9a9258dbf1d2ad1c73deb41a8364481c80bf48bfe4f1f481df1e896 |
 | ja-vi-from-jp/SKILL.md | 8ee4b2b3884c020cfbf6d5d1b7cc3d0d97d4857260470d5556799ed2e6f46828 |
 | ja-vi-from-jp/references/direct-japanese-workflow.md | 537976c9b41a8be7b90d66517bb000682754585e94c22f8f3442453e56d16a20 |
 
-## Điều chỉnh khi tích hợp
+## Adjustments Made During Integration
 
-- Loader OCR đọc key riêng/env, không đọc credential từ SKILL.md. Không thay logic extraction/rescue/provenance.
-- Suite căn gốc import một heuristic is_compound_break đã bị xóa khỏi text_utils; bỏ import và đúng một test obsolete ấy. 18 test còn lại chạy đạt, không thêm lại heuristic ngôn ngữ.
-- Giải quyết mâu thuẫn prose về cleanup: bản Full auditable giữ EN ẩn và nhãn exporter; cleanup chỉ theo yêu cầu riêng.
-- Các workflow dùng đường dẫn tương đối trong bộ skill. Script căn giữ nguyên; integration được kiểm tra CLI end-to-end và OCR capture/PR/export offline, không gọi API.
+- OCR loader reads local key files/env vars rather than credentials in `SKILL.md`; extraction, rescue, and provenance logic remained unchanged.
+- The original alignment test suite imported a removed `is_compound_break` heuristic from `text_utils`; dropped that import and its single obsolete test. The remaining 18 tests pass without re-adding linguistic heuristics.
+- Resolved prose contradiction on cleanup: auditable `Full` outputs preserve hidden `{EN}` comments and exporter labels; stripping provenance happens only on explicit separate request.
+- All workflows use relative paths inside the skill directory. Alignment scripts remained untouched; integration was verified end-to-end via CLI and offline OCR capture/PR/export without live API calls.

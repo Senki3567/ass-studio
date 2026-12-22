@@ -1,84 +1,84 @@
-# Nhận Diện Chủ Thể & Clip Vật Thể Frame-by-Frame (`\clip` / `\iclip`)
+# Subject Discovery & Frame-by-Frame Object Clipping (`\clip` / `\iclip`)
 
-## Quick-Start (Đọc 40 dòng đầu là đủ chạy)
+## Quick-Start (First 40 Lines Suffice to Run)
 
-> **Quy tắc Agent-First**: Vật cản tĩnh/đơn giản (1–3 lọn tóc tĩnh, cạnh tường) → dùng `visual_evidence.py ruler-crop --zoom 3` đọc tọa độ và viết thẳng `\iclip` 5–15 đỉnh (đừng vector hóa pixel răng cưa). Vật cản chuyển động nhiều frame → chạy chuỗi 4 lệnh dưới đây với công cụ hợp nhất `scripts/object_clip.py` (đã gộp ONNX `BiRefNet-ToonOut`/`ISNet-IS` & YOLO `detect`). Tra cờ chi tiết → `object_clip.py <subcmd> --schema --compact`.
+> **Agent-First Rule**: Static or simple occluders (1–3 static hair strands, wall edge) → run `visual_evidence.py ruler-crop --zoom 3` to read coordinates and author a clean 5–15 vertex `\iclip` directly (never vectorize jagged raster masks). Multi-frame moving occluders → run the 4-command chain below using the unified `scripts/object_clip.py` (integrates ONNX `BiRefNet-ToonOut`/`ISNet-IS` & YOLO `detect`). For detailed flags → `object_clip.py <subcmd> --schema --compact`.
 
 ```bash
-# 1. Kiểm tra backend cục bộ + tự đề xuất chủ thể (Set-of-Mark M1..Mk):
+# 1. Probe local backends + auto-propose subjects (Set-of-Mark M1..Mk):
 python3 scripts/object_clip.py probe --ass ep.ass --frames-dir frames/ --compact
 python3 scripts/object_clip.py discover --frames-dir frames/ --sign-roi x,y,w,h --out-dir disc/ --compact
 
-# 2. Phân vùng FBF (chọn M1 từ discovery_som.png, hoặc --backend onnx|color|grabcut|diff|masks):
+# 2. FBF segmentation (select M1 from discovery_som.png, or --backend onnx|color|grabcut|diff|masks):
 python3 scripts/object_clip.py segment --frames-dir frames/ --backend auto --proposals disc/proposals.json \
   --select M1 --cadence-dedup --smooth-contour 2.0 --vector-backend bezier --p-scale 4 --output masks.json --force --compact
 
-# 3. Tiêm FBF \iclip (che khuất sign) hoặc \clip (lộ trong vật thể) — không sửa đè file gốc:
+# 3. Inject FBF \iclip (occlude sign) or \clip (reveal inside object) — never overwrites source:
 python3 scripts/object_clip.py apply --ass ep.ass --masks masks.json --mode iclip --slug occluder --fold --output ep_clip.ass --force --compact
 
-# 4. Bắt buộc tự soi burn-in libass phóng 2× (không tin mù vào IoU/PASS):
+# 4. Mandatory 2× libass burn-in visual audit (never trust IoU/PASS blindly):
 python3 scripts/visual_evidence.py preview-burn ep_clip.ass --video v.mkv --audit-frames 0,12,24 --roi x,y,w,h --zoom 2 --crop-out clip_qa2x.png --force --compact
 ```
 
-- **Nhận diện bộ phận anime (face/head/hand)**: `python3 scripts/object_clip.py detect --image f.png --model anime_parts.onnx --compact`
-- **Ghi chú nguồn bổ trợ**: [geometry-animation.md](geometry-animation.md), [sign-fx-recipes.md](sign-fx-recipes.md), Colab GPU (`SAM 2.1`/`SAM 3`/`SAMURAI`/`MatAnyone 2`) qua `scripts/colab_bridge.py`.
+- **Anime Part Detection (face/head/hand)**: `python3 scripts/object_clip.py detect --image f.png --model anime_parts.onnx --compact`
+- **Related References**: [geometry-animation.md](geometry-animation.md), [sign-fx-recipes.md](sign-fx-recipes.md), Colab GPU (`SAM 2.1`/`SAM 3`/`SAMURAI`/`MatAnyone 2`) via `scripts/colab_bridge.py`.
 
 ---
 
-## 0. Nguyên Tắc Cốt Lõi — Agent Suy Nghĩ Trước, Script Chỉ Là Đòn Bẩy
+## 0. Core Principle — Agent Judges First, Scripts Are Leverage
 
-`object_clip.py` **không phải nút bấm "1-click ra sản phẩm hoàn hảo"**. Nhiệm vụ của script là tự động hóa các thao tác lặp lại tốn thời gian (trích frame, chống sôi nét cadence, bám biên nhiều frame, tiêm centisecond FBF), còn **khả năng quan sát, phán đoán hình học và quyết định phương pháp phải thuộc về Agent**:
+`object_clip.py` is **not a 1-click perfection button**. Scripts automate repetitive, time-consuming work (frame extraction, cadence anti-boiling, multi-frame contour tracking, centisecond FBF injection), while **scene observation, geometric judgment, and method selection remain with the Agent**:
 
-1. **Quan sát cảnh trước khi chọn cách cắt**:
-   - **Vật cản tĩnh hoặc hình học anime đơn giản** (1–3 lọn tóc nhọn tĩnh, cạnh tường, khung cửa, vai nhân vật đứng yên): **ĐỪNG** dùng phân vùng pixel raster thô rồi vector hóa ra đường răng cưa 40+ đỉnh. Hãy chạy `visual_evidence.py ruler-crop frame.png --roi x,y,w,h --zoom 3 --points "..." --output ruler.png --force --compact` để đọc trực tiếp tọa độ biên + mã màu ASS rồi viết thẳng đường Bézier sạch (`\iclip` chỉ 5–15 lệnh `m/l/b`) — vừa sắc tuyệt đối, vừa nhẹ, vừa không bao giờ răng cưa.
-   - **Vật cản chuyển động cel-shaded** (tóc lắc, tay vẫy nhiều frame): Dùng script để tự động hóa phần lặp FBF, nhưng luôn bật `--smooth-contour 1.8` (hoặc `2.0–2.5`) + `--vector-backend bezier --p-scale 4` + `--cadence-dedup` để triệt tiêu răng cưa pixel; ưu tiên `color` + `--include-outline` + `--morph-close` thay vì `diff` nếu nền chữ gốc có rung 1px gây đốm đen bám mép.
-2. **Không bao giờ tin mù vào `IoU` hay `quality_gate = PASS`**:
-   - Một mask có `IoU = 0.90+` vẫn có thể **nham nhở, răng cưa, hoặc lộ đốm chữ gốc** khi burn thật qua `libass`.
-   - Bắt buộc mở ảnh burn-in `libass` phóng to 2× (crop đúng vùng sign + mép vật cản) bằng 1 lệnh `visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png --force --compact` để tự kiểm bằng mắt. Nếu thấy mép cắt răng cưa, lộ viền chữ cũ hoặc miếng đè nền bị phẳng thô — **tuyệt đối không bàn giao**, phải sửa phương pháp cắt / làm mượt biên / xử lý nền đè rồi render kiểm lại.
-3. **Miếng đè nền (paint-over) phải hòa vào khung anime**:
-   - Không dán một hình chữ nhật đơn sắc phẳng lên bảng gỗ/tường có vân sáng tối; luôn lấy mẫu màu đa vùng/gradient, làm mềm biên (`\blur`) vừa đủ và khớp độ mềm nét chữ (`\blur`) của khung hình gốc.
+1. **Inspect the Scene Before Choosing a Cut Method**:
+   - **Static or simple anime geometry** (1–3 pointed hair strands, wall edge, doorframe, stationary shoulder): **DO NOT** run coarse raster segmentation and vectorize a jagged 40+ vertex polygon. Run `visual_evidence.py ruler-crop frame.png --roi x,y,w,h --zoom 3 --points "..." --output ruler.png --force --compact` to read exact boundary coordinates and ASS colors, then author a crisp 5–15 command `m/l/b` Bézier `\iclip` directly—razor sharp, lightweight, zero stair-stepping.
+   - **Moving cel-shaded occluders** (swaying hair, waving hand across many frames): Use the script for FBF repetition, always enabling `--smooth-contour 1.8` (or `2.0–2.5`) + `--vector-backend bezier --p-scale 4` + `--cadence-dedup` to suppress pixel stair-stepping; prefer `color` + `--include-outline` + `--morph-close` over `diff` when 1px background jitter causes black speckles along edges.
+2. **Never Trust `IoU` or `quality_gate = PASS` Blindly**:
+   - A mask with `IoU = 0.90+` can still be **jagged, aliased, or leak original text specks** when actually burned by `libass`.
+   - Always open a 2× zoomed `libass` burn-in cropped around the sign + occluder edge via `visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png --force --compact`. If you spot jagged cut edges, leaked original strokes, or a flat/artificial paint-over patch—**do not deliver**; fix the cut method, contour smoothing, or background blend and re-verify.
+3. **Paint-Over Patches Must Blend into Anime Artwork**:
+   - Never slap a flat monochrome rectangle over a textured wooden sign or shaded wall; sample multi-zone colors or gradients, feather edges with calibrated `\blur`, and match the raw frame's text softness (`\blur`).
 
 ---
 
-## 1. Quy Trình 6 Giai Đoạn Chuẩn (Stage 0 → Stage 5)
+## 1. Standard 6-Stage Pipeline (Stage 0 → Stage 5)
 
 ```
 [0] discover   ──▶  [1] probe  ──▶  [2] segment  ──▶  [3] stabilize + PlayRes Bézier  ──▶  [4] apply  ──▶  [5] qa
-(đề xuất chủ thể,   (đọc ASS,       (--proposals +    (cadence-dedup chống sôi nét,       (inject FBF      (Quality Gate
- xuất SoM M1..Mk &   frames,         --select M1,M2    DIS flow smoothing, depth-order     \clip/\iclip,    PASS|WARN|FAIL,
- discovery_som.png)  backends)       hoặc bbox/prompt) gate, Marching Squares + Bézier)    soft-bands)      header-strip QA)
+(propose subjects,  (read ASS,      (--proposals +    (cadence-dedup anti-boiling,         (inject FBF      (Quality Gate
+ emit SoM M1..Mk &   frames,         --select M1,M2    DIS flow smoothing, depth-order      \clip/\iclip,    PASS|WARN|FAIL,
+ discovery_som.png)  backends)       or bbox/prompt)   gate, Marching Squares + Bézier)     soft-bands)      header-strip QA)
 ```
 
-- **Luật an toàn**: không bao giờ ghi đè file `.ass` gốc; luôn xuất candidate và đối chiếu bằng `ass_tools.py compare`.
-- **Stage 0 — Set-of-Mark Grounding (`discover`)**: thay vì đoán mò tọa độ pixel bằng mắt, chạy `object_clip.py discover` để tự gom đề xuất (anime YOLO ONNX `person/head/face/hand` + `BiRefNet-ToonOut`/`ISNet-IS` + motion blobs + LAB saliency), xuất `proposals.json`, `som_marks.json` và ảnh lưới `discovery_som.png` gắn nhãn `M1..Mk`. Agent chỉ cần nhìn `discovery_som.png` rồi chọn `--proposals proposals.json --select M1,M2` ở bước `segment` (hoặc tính vùng tránh mặt bằng `safe-zones`).
-- **Chế độ chọn tag**:
-  - `--mode iclip` (**che khuất sign**): vật thể đi *trước* sign → loại vùng vật thể khỏi sign (nên truyền `--sign-roi` để tối ưu hóa độ mịn biên trong vùng sign và giản lược thô bên ngoài).
-  - `--mode clip` (**lộ sign bên trong vật thể**): chữ chỉ hiển thị *bên trong* màn hình/tấm bảng/vật thể di chuyển.
-- **Nhãn `Actor` & Fold** (theo chuẩn `ass_organize.py`):
-  - Dòng FBF đã clip: `CLIP:<slug>.mask` (hoặc giữ hậu tố vai trò nguồn bằng `--preserve-role`: ví dụ `SIGN:board.header` → `CLIP:<slug>.header` và backup `SRC:<slug>.header`).
-  - Dòng gốc sao lưu `Comment:`: `SRC:<slug>` (hoặc `SRC:<slug>.<role>` khi bật `--preserve-role`).
-  - Nhóm fold: `04_CLIP` (`--fold`, `--fold-title`).
+- **Safety Rule**: never overwrite the original `.ass`; always write a candidate and verify via `ass_tools.py compare`.
+- **Stage 0 — Set-of-Mark Grounding (`discover`)**: instead of guessing pixel coordinates, run `object_clip.py discover` to fuse proposals (anime YOLO ONNX `person/head/face/hand` + `BiRefNet-ToonOut`/`ISNet-IS` + motion blobs + LAB saliency), emitting `proposals.json`, `som_marks.json`, and labeled grid `discovery_som.png` (`M1..Mk`). Inspect `discovery_som.png` and pass `--proposals proposals.json --select M1,M2` to `segment` (or check face/hand collisions via `safe-zones`).
+- **Tag Mode**:
+  - `--mode iclip` (**occlude sign**): object passes *in front of* the sign → subtract object region from sign (pass `--sign-roi` to allocate fine curve precision inside the sign and coarse simplification outside).
+  - `--mode clip` (**reveal inside object**): text appears *only inside* a moving screen/board/object.
+- **`Actor` Labels & Folds** (per `ass_organize.py`):
+  - Clipped FBF lines: `CLIP:<slug>.mask` (or preserve source role suffix via `--preserve-role`: e.g., `SIGN:board.header` → `CLIP:<slug>.header` and backup `SRC:<slug>.header`).
+  - Original `Comment:` backup: `SRC:<slug>` (or `SRC:<slug>.<role>` with `--preserve-role`).
+  - Fold group: `04_CLIP` (`--fold`, `--fold-title`).
 
 ---
 
-## 2. Cây Quyết Định Chọn Backend Phân Vùng
+## 2. Backend Selection Decision Tree
 
-| Đặc điểm vật thể / cảnh | Backend khuyến nghị | Lệnh / Ghi chú |
+| Object / Scene Characteristics | Recommended Backend | Command / Notes |
 |---|---|---|
-| Tóc mảnh, váy áo chuyển động, motion blur, cần alpha matting mềm | **`sam2+matanyone` / `birefnet+matanyone` (Colab GPU) → `masks`** | Chạy `colab_bridge.py run roto --mode ephemeral --gpu T4 -- --roto-backend sam2+matanyone ...` (ưu tiên `MatAnyone 2` → fallback v1), nạp vào `object_clip.py segment --backend masks --soft-bands 2` |
-| Cảnh đông nhân vật, bị che khuất chéo dài (re-entry), cần lọc nhảy mục tiêu | **`samurai` (Colab GPU) → `masks`** | SAM 2.1 + bộ lọc Kalman motion-aware (`--roto-backend samurai`), hỗ trợ `--neg-points`, `--prompts-json`, `--objects` |
-| Mở khóa theo mô tả ngữ nghĩa (open-vocabulary) không cần chấm tay | **`sam3` / `grounded-sam2` (Colab GPU) → `masks`** | Truyền `--text-prompt "anime girl foreground"` (không bắt buộc `--roi`) |
-| Nhân vật anime / cel animation (local CPU có `onnxruntime`) | **`onnx`** / **`birefnet`** (ưu tiên `BiRefNet-ToonOut`) hoặc **`isnetis`** | `object_clip.py` tự nhận kiến trúc (`--arch auto\|birefnet\|isnetis` trong `probe`, `--backend onnx\|birefnet\|isnetis` trong `segment`, và lệnh `detect` cho YOLO anime part), trả soft alpha `0..255` chuẩn cho Marching Squares + Bézier |
-| Vật thể rõ biên tương phản màu/sáng với nền, chỉ có bbox/điểm neo | **`grabcut`** (local CPU) | Truyền `--proposals ... --select M1` hoặc `--roi`/`--points`/`--neg-points`; tự kéo mask bằng dense DIS optical flow (fallback PyrLK) |
-| Vật thể có **màu đồng nhất / cel phẳng** khác nền | **`color`** (local CPU) | Truyền `--target-rgb #RRGGBB` hoặc `--points x,y` + `--color-space lab\|hsv\|bgr` + `--color-tol` |
-| Nền **tĩnh** (hoặc có clean-plate), chỉ vật thể chuyển động | **`diff`** (local CPU) | Truyền `--clean-plate bg.png` hoặc `--ref-frame K` + `--diff-thresh` |
-| Đã có chuỗi mask/alpha PNG từ AE / Blender / roto thủ công | **`masks`** (local CPU) | Truyền `--masks-dir masks/` hoặc `--masks-manifest roto_manifest.json` (`--invert-mask` nếu đảo cực) |
+| Fine hair strands, flowing clothes, motion blur, soft alpha matting needed | **`sam2+matanyone` / `birefnet+matanyone` (Colab GPU) → `masks`** | Run `colab_bridge.py run roto --mode ephemeral --gpu T4 -- --roto-backend sam2+matanyone ...` (prefers `MatAnyone 2`, falls back to v1), feed into `object_clip.py segment --backend masks --soft-bands 2` |
+| Crowded scene, long cross-occlusion / re-entry, target-jump rejection | **`samurai` (Colab GPU) → `masks`** | SAM 2.1 + motion-aware Kalman filter (`--roto-backend samurai`), supports `--neg-points`, `--prompts-json`, `--objects` |
+| Open-vocabulary text prompt without manual clicks | **`sam3` / `grounded-sam2` (Colab GPU) → `masks`** | Pass `--text-prompt "anime girl foreground"` (`--roi` optional) |
+| Anime character / cel animation (local CPU with `onnxruntime`) | **`onnx`** / **`birefnet`** (prefer `BiRefNet-ToonOut`) or **`isnetis`** | `object_clip.py` auto-detects architecture (`--arch auto\|birefnet\|isnetis` in `probe`, `--backend onnx\|birefnet\|isnetis` in `segment`, and `detect` for YOLO anime parts), returning `0..255` soft alpha ready for Marching Squares + Bézier |
+| Clear color/luminance edge contrast with only a bbox or seed points | **`grabcut`** (local CPU) | Pass `--proposals ... --select M1` or `--roi`/`--points`/`--neg-points`; propagates masks via dense DIS optical flow (fallback PyrLK) |
+| **Uniform / flat cel color** distinct from background | **`color`** (local CPU) | Pass `--target-rgb #RRGGBB` or `--points x,y` + `--color-space lab\|hsv\|bgr` + `--color-tol` |
+| **Static background** (or clean plate available), only foreground moves | **`diff`** (local CPU) | Pass `--clean-plate bg.png` or `--ref-frame K` + `--diff-thresh` |
+| Pre-existing PNG mask/alpha sequence from AE / Blender / manual roto | **`masks`** (local CPU) | Pass `--masks-dir masks/` or `--masks-manifest roto_manifest.json` (`--invert-mask` if inverted) |
 
 ---
 
-## 3. Lệnh Từng Bước
+## 3. Step-by-Step Commands
 
-### Giai đoạn 0 — Tự đề xuất chủ thể & Set-of-Mark (`discover`) & Vùng an toàn (`safe-zones`)
+### Stage 0 — Subject Discovery, Set-of-Mark (`discover`) & Safe Zones (`safe-zones`)
 
 ```bash
 python3 scripts/object_clip.py discover \
@@ -87,20 +87,20 @@ python3 scripts/object_clip.py discover \
   --detector-models models/anime_face.onnx,models/anime_hand.onnx \
   --out-dir disc_out/ --compact
 
-# Kiểm tra vị trí đặt sign/thoại có đè mặt hay tay nhân vật không:
+# Check whether sign/dialogue placement collides with character faces or hands:
 python3 scripts/object_clip.py safe-zones \
   --proposals disc_out/proposals.json --check-box 520,260,500,140 --compact
 ```
 
-### Giai đoạn 1 — Khảo sát (`probe`)
+### Stage 1 — Probe (`probe`)
 
 ```bash
 python3 scripts/object_clip.py probe --ass ep.ass --frames-dir frames/ --model models/birefnet_toonout.onnx --lines 42 --compact
 ```
 
-### Giai đoạn 2 & 3 — Phân vùng, chống sôi nét, kiểm chiều sâu & vector hóa Bézier (`segment`)
+### Stages 2 & 3 — Segment, Anti-Boiling, Depth Gate & Bézier Vectorization (`segment`)
 
-Local CPU từ kết quả Stage-0 SoM + chống sôi nét anime (`--cadence-dedup`) + DIS flow smoothing + cổng kiểm vật thể đi trước/sau sign (`--depth-dir` + `--occlusion-gate auto`) + đường cong Bézier subpixel (`--vector-backend bezier --p-scale 2`):
+Local CPU from Stage-0 SoM + anime anti-boiling (`--cadence-dedup`) + DIS flow smoothing + foreground/background depth gate (`--depth-dir` + `--occlusion-gate auto`) + subpixel Bézier curves (`--vector-backend bezier --p-scale 2`):
 
 ```bash
 python3 scripts/object_clip.py segment \
@@ -113,7 +113,7 @@ python3 scripts/object_clip.py segment \
   --save-masks-dir clip_masks/ --output clip_masks.json --compact
 ```
 
-Từ đầu ra Colab GPU (`sam2+matanyone`, `samurai`, hoặc `sam3`):
+From Colab GPU output (`sam2+matanyone`, `samurai`, or `sam3`):
 
 ```bash
 python3 scripts/colab_bridge.py run roto --mode ephemeral --gpu T4 --dry-run --compact \
@@ -126,11 +126,11 @@ python3 scripts/object_clip.py segment \
   --ass ep.ass --output clip_masks.json --compact
 ```
 
-### Giai đoạn 4 — Tiêm thẻ FBF `\clip`/`\iclip` vào file ASS (`apply`)
+### Stage 4 — Inject FBF `\clip`/`\iclip` into ASS (`apply`)
 
-- Tự căn mốc thời gian theo trung điểm **bội số 10ms (centisecond)** chống khe hở 1 frame trên `libass`/Aegisub.
-- Hỗ trợ `--soft-bands 2|3` (khi `masks.json` có `soft_band_drawings`) để chồng lớp `\iclip` có chuyển sắc `\alpha` mượt cho tóc/motion blur.
-- Nếu dòng gốc chứa `\fad`/`\fade`/`\t`/`\move`/`\k`, lệnh mặc định từ chối — hãy bake bằng `motion_studio.py fbf-bake` trước (chỉ dùng `--allow-time-tags` khi chấp nhận rủi ro).
+- Snaps timestamps to **10ms (centisecond) midpoints** to prevent 1-frame gaps in `libass`/Aegisub.
+- Supports `--soft-bands 2|3` (when `masks.json` contains `soft_band_drawings`) to stack feathered `\alpha` `\iclip` layers for hair/motion blur.
+- Refuses by default if the source line contains `\fad`/`\fade`/`\t`/`\move`/`\k`—bake with `motion_studio.py fbf-bake` first (pass `--allow-time-tags` only when accepting the risk).
 
 ```bash
 python3 scripts/object_clip.py apply \
@@ -139,9 +139,9 @@ python3 scripts/object_clip.py apply \
   --fold --output ep_clipped.ass --report apply_report.json --compact
 ```
 
-### Giai đoạn 5 — Subject Quality Gate & Kiểm chứng hình ảnh (`qa`)
+### Stage 5 — Subject Quality Gate & Visual Verification (`qa`)
 
-`qa` chạy `evaluate_subject_quality_gate` (`PASS` | `WARN` | `FAIL`) kiểm tra OOB, empty spikes, mid-span IoU, `area_jitter_p95`, `vertex_over_budget_frames`, `gated_background_frames` kèm `agent_hints` gợi ý cách sửa. Overlay PNG gắn dải header riêng 28px ở trên cùng (**không đè chữ lên pixel video gốc**):
+`qa` runs `evaluate_subject_quality_gate` (`PASS` | `WARN` | `FAIL`) checking OOB, empty spikes, mid-span IoU, `area_jitter_p95`, `vertex_over_budget_frames`, and `gated_background_frames` with actionable `agent_hints`. Overlay PNGs place metadata in a dedicated 28px top header strip (**never drawing text over raw video pixels**):
 
 ```bash
 python3 scripts/object_clip.py qa \
@@ -152,14 +152,15 @@ python3 scripts/ass_tools.py compare ep.ass ep_clipped.ass --compact
 
 ---
 
-## 4. Bẫy Thường Gặp & Cách Xử Lý
+## 4. Common Traps & Fixes
 
-1. **Sôi nét (line boiling) trên anime vẽ 2s/3s**: bật `--cadence-dedup` (tự gom frame đứng cel chung 1 mask & 1 vector), kết hợp `--vector-backend bezier --p-scale 2`.
-2. **Nhân vật đi *phía sau* sign nhưng vẫn bị cắt nhầm `\iclip`**: truyền `--depth-dir` (Depth Anything V2 / Metric3D) + `--occlusion-gate auto` để tự kiểm tra độ sâu tiền cảnh/hậu cảnh trước khi xuất contour.
-3. **Lệch tọa độ video vs `PlayRes`**: luôn truyền `--ass ep.ass` hoặc `--play-res WxH` ở bước `segment`; `apply` báo lỗi cứng nếu `mask.play_res != ASS.PlayRes`.
-4. **Nháy 1 frame / lỗ thủng / tràn ngân sách đỉnh**: bật `--track-cc`, `--fill-holes`, `--temporal-window 3` (mặc định dùng DIS flow warping), đặt `--sign-roi` + `--outside-epsilon 4.0` và `--max-vertices 200`.
-5. **Hở mép anti-alias hoặc tóc mảnh / DoF blur**: dùng `--soft-bands 2` với alpha mềm (`birefnet`/`matanyone`), hoặc chỉnh nhẹ `--dilate-px 1` (viền gắt) / `--erode-px 1` (quầng DoF blur loang rộng).
-6. **Đảo nhầm `\clip` vs `\iclip`**: `\iclip(mask)` **ẩn** vùng trong mask (vật thể che chữ); `\clip(mask)` **chỉ hiện** vùng trong mask (chữ nằm trong vật thể).
+1. **Line boiling on 2s/3s anime**: enable `--cadence-dedup` (groups held cel frames to share one mask & vector), combined with `--vector-backend bezier --p-scale 2`.
+2. **Character passes *behind* the sign but still triggers `\iclip`**: supply `--depth-dir` (Depth Anything V2 / Metric3D) + `--occlusion-gate auto` to verify depth ordering before emitting contours.
+3. **Video vs. `PlayRes` coordinate mismatch**: always pass `--ass ep.ass` or `--play-res WxH` during `segment`; `apply` hard-fails if `mask.play_res != ASS.PlayRes`.
+4. **1-frame flicker / holes / vertex budget overflow**: enable `--track-cc`, `--fill-holes`, `--temporal-window 3` (defaults to DIS flow warping), `--sign-roi` + `--outside-epsilon 4.0`, and `--max-vertices 200`.
+5. **Anti-alias edge leaks or fine hair / DoF blur**: use `--soft-bands 2` with soft alpha (`birefnet`/`matanyone`), or apply subtle `--dilate-px 1` (hard borders) / `--erode-px 1` (wide DoF blur halos).
+6. **Inverted `\clip` vs. `\iclip`**: `\iclip(mask)` **hides** the interior of the mask (object occludes text); `\clip(mask)` **reveals only** the interior (text lives inside the object).
+
 ## Combining Occlusion with Region-Clipped Grain & High-Zoom QA
 - **Base layers vs. grain layers**: Apply `\iclip(m ...)` directly to base mask/slot/text layers on partially occluded frames. For font-grain layers that already consume `\clip(...)` for their color region, compute `region_poly.difference(occluder_poly)` via `shapely` and emit a single clean `\clip(m ...)`.
 - **6×–10× close-up QA gate**: Full-frame thumbnails hide `2–3 px` dark-border overhang and sparse bright grain dots bleeding outside letters. Always inspect a `6×–10×` side-by-side (`RAW` vs `BURNED` in `BT.709 RGB` space) close-up on every sign plus all partial-occlusion and flash boundary frames before finalizing.

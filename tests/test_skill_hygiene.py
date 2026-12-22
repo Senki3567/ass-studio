@@ -568,7 +568,7 @@ class TestStudioPipelineAndSync(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(p_bogus.returncode, 2)
-        self.assertIn("Đích không hợp lệ", p_bogus.stderr)
+        self.assertIn("Invalid target", p_bogus.stderr)
 
         # Self-sync / overlapping destination MUST exit non-zero
         p_self = subprocess.run(
@@ -576,7 +576,7 @@ class TestStudioPipelineAndSync(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(p_self.returncode, 2)
-        self.assertIn("không an toàn", p_self.stderr)
+        self.assertIn("Unsafe destination path", p_self.stderr)
 
         # Duplicate targets deduplicate cleanly
         p_dup = subprocess.run(

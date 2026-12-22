@@ -1,69 +1,69 @@
-# Dựng font từ sign và thiết kế dấu Việt
+# Font Reconstruction from Signs & Vietnamese Diacritic Design
 
-> **Quick-Start**: Việt hóa font gốc theo 2 tầng: Tầng 1 dựng hàng loạt (`font_vi_patch.py plan` → `patch` → `verify`) rồi Tầng 2 tinh chỉnh từng dấu (`font_vi_patch.py tweak --set ... --rebuild --compact`), luôn soi cả sheet thường lẫn sheet `\bord4`.
+> **Quick-Start**: Localize source fonts in 2 tiers: Tier 1 batch patching (`font_vi_patch.py plan` → `patch` → `verify`) followed by Tier 2 per-mark refinement (`font_vi_patch.py tweak --set ... --rebuild --compact`), always inspecting both normal and `\bord4` QA sheets.
 
-Đọc khi người dùng cần bộ chữ riêng từ footage, chữ editable bằng font, hoặc glyph/dấu chưa đồng bộ. Dựng giống hình gốc và tìm font tương tự là hai nhiệm vụ khác nhau; yêu cầu dựng từ hình không được thay bằng chọn font gần giống.
+Read this when a project requires custom glyphs reconstructed from footage, font-editable lettering, or cohesive Vietnamese diacritics. Reconstructing exact footage glyphs and finding a similar existing font are distinct tasks; never substitute a lookalike font when reconstruction was requested.
 
-## Kiến trúc 2 Tầng: Việt hóa thô tự động (`M7.1`) → Tinh chỉnh tương tác ([vi-font-refinement.md](vi-font-refinement.md))
+## 2-Tier Architecture: Automated Draft Patching (`M7.1`) → Interactive Refinement ([vi-font-refinement.md](vi-font-refinement.md))
 
-Khi có sẵn file font gốc (`.ttf`/`.otf`/`.ttc`) thiếu dấu Việt và người dùng **bắt buộc giữ nguyên font gốc** (không đổi sang font tương tự), tách rạch ròi 2 tầng trách nhiệm:
+When an existing font file (`.ttf`/`.otf`/`.ttc`) lacks Vietnamese diacritics and the user **must keep the original font** (no swap to a similar font), split responsibilities cleanly into 2 tiers:
 
-| Tầng | Phạm vi | Công cụ / Lệnh | Đầu ra & Hợp đồng bàn giao |
+| Tier | Scope | Tool / Command | Output & Handoff Contract |
 |---|---|---|---|
-| **Tầng 1: Việt hóa thô tự động (`M7.1`)** | Luồng E1 (`font-selection.md`) — tạo nền tảng sạch topology/metrics hàng loạt hoặc từng sign | `font_vi_patch.py plan` → `patch --scope sign --profile auto --save-recipe` → `verify` | `Orig_VI_xxxxxx.ttf` + `sign_recipe.json` + `qa_sheet.png` & `qa_bord4.png` |
-| **Tầng 2: Tinh chỉnh tương tác theo phản hồi** | [vi-font-refinement.md](vi-font-refinement.md) — nắn dáng dấu, vị trí chồng, bóng 3D, hạt rỗ hoặc vẽ tay glyph theo mắt người / yêu cầu user | `font_vi_patch.py tweak <recipe.json> --profile / --set ... --rebuild --verify-sheet` hoặc `export-svg` → VectorCraft → `svg_path` | Font đã tinh chỉnh + `recipe.json` cập nhật + ảnh QA mới đã xem qua `read_file` |
+| **Tier 1: Automated Draft Patching (`M7.1`)** | Flow E1 (`font-selection.md`) — build a topology/metrics-clean foundation for batches or single signs | `font_vi_patch.py plan` → `patch --scope sign --profile auto --save-recipe` → `verify` | `Orig_VI_xxxxxx.ttf` + `sign_recipe.json` + `qa_sheet.png` & `qa_bord4.png` |
+| **Tier 2: Interactive Feedback Refinement** | [vi-font-refinement.md](vi-font-refinement.md) — tune mark shapes, stacking, 3D shadows, distressed speckles, or hand-draw glyphs | `font_vi_patch.py tweak <recipe.json> --profile / --set ... --rebuild --verify-sheet` or `export-svg` → VectorCraft → `svg_path` | Refined font + updated `recipe.json` + fresh QA sheets visually inspected via `read_file` |
 
-> **Vai trò Agent trong quy trình 2 Tầng**: Tầng 1 (`font_vi_patch.py`) là đòn bẩy tự động hóa 85–90% công đoạn lặp (khóa `OS/2`, hàn boolean, căn dấu hàng loạt); **không** coi `PASS` kỹ thuật là kết thúc. Agent bắt buộc mở `qa_sheet.png` và `qa_bord4.png` soi bằng mắt các tổ hợp khó (`Đ/đ`, `ư/ơ`, dấu chồng `Ấ/Ế/Ố/Ự`) rồi chủ động chuyển sang Tầng 2 (`tweak`/`export-svg`) hoặc đổi chiến lược khi dáng dấu chưa hòa vào nét gốc.
+> **Agent Role in the 2-Tier Workflow**: Tier 1 (`font_vi_patch.py`) automates 85–90% of repetitive mechanics (`OS/2` locking, boolean welding, batch placement); **never** treat technical `PASS` as done. Always inspect `qa_sheet.png` and `qa_bord4.png` visually on difficult combinations (`Đ/đ`, `ư/ơ`, stacked `Ấ/Ế/Ố/Ự`), then proactively escalate to Tier 2 (`tweak`/`export-svg`) or switch strategy if marks do not harmonize with the original strokes.
 
-### Quy tắc kỹ thuật cốt lõi của động cơ M7.1
-1. **Kiểm tra Tier 0 & Phân luồng (`plan --profile auto`)**:
-   - Nếu đã có bản Việt hóa thật trong DB (`USE_EXISTING_VI`) hoặc trên `fonts.typesetting.cc` / `https://vietfont.vn/cua-hang/rows.json?n=2045`, dùng lại trực tiếp (vẫn kiểm `cap_scale` và `usWinAscent`).
-   - Với `GO_SIGN_PATCH` / `CONDITIONAL_SIGN_PATCH` (cả `glyf` TTF lẫn `CFF` OTF không CID), `analyze_font_profile()` tự chọn trong 10 profile (`standard_sans`, `high_contrast_serif`, `script_italic`, `condensed_narrow`, `wide_heavy_display`, `hollow_outline` hỗ trợ bóng 3D `hollow_shadow_dx/dy`, `distressed_textured` với `erode_and_speckle`, `allcaps_compact`, `hairline_light`, `angular_pixel_display` cho cả pixel 8-bit `pixel_grid` và Blackletter có kiểm chứng `0x00D0` `eth_verify`). Luôn hàn boolean union (`font_vi_ff_ops.py`), khóa cứng byte-for-byte `OS/2.usWinAscent/Descent` + `hhea`, và giữ cờ `ITALIC` (`0x0001`).
-   - **Tuyệt đối không dùng AI/neural raster-to-trace hay LLM sinh trực tiếp đường cong SVG** (`FontDiffuser`, `VQ-Font`, `StarVector`, `VecGlypher`) vì tạo node răng cưa, self-intersection và hỏng stem weight.
-   - Với CID-keyed `CFF`, `cmap` hỏng, hoặc font phấn/rỗ nét siêu mảnh (`edge_roughness >= 1.20` + `stroke_ratio <= 0.08` như `DK Crayon Crumble`), chuyển sang Mode C (`render-p1` `\p1`) hoặc thay bằng song sinh `FontDNA-V2`.
-2. **Chuyển tiếp sang Tầng 2 ([vi-font-refinement.md](vi-font-refinement.md))**: Luôn lưu `--save-recipe <recipe.json>` ở Tầng 1 và tự mở `qa_sheet.png`/`qa_bord4.png` bằng `read_file`. Nếu người dùng muốn chỉnh chi tiết từng dấu/glyph, chuyển sang [vi-font-refinement.md](vi-font-refinement.md) (`tweak` hoặc `export-svg` → VectorCraft).
+### Core Engineering Rules of the M7.1 Engine
+1. **Tier-0 Lookup & Routing (`plan --profile auto`)**:
+   - If a verified Vietnamese version already exists in the local DB (`USE_EXISTING_VI`), on `fonts.typesetting.cc`, or in `https://vietfont.vn/cua-hang/rows.json?n=2045`, use it directly (still verify `cap_scale` and `usWinAscent`).
+   - For `GO_SIGN_PATCH` / `CONDITIONAL_SIGN_PATCH` (both `glyf` TTF and non-CID `CFF` OTF), `analyze_font_profile()` selects among 10 profiles (`standard_sans`, `high_contrast_serif`, `script_italic`, `condensed_narrow`, `wide_heavy_display`, `hollow_outline` with 3D `hollow_shadow_dx/dy`, `distressed_textured` with `erode_and_speckle`, `allcaps_compact`, `hairline_light`, `angular_pixel_display` covering 8-bit `pixel_grid` and Blackletter with `0x00D0` `eth_verify`). Always run boolean union welding (`font_vi_ff_ops.py`), byte-lock `OS/2.usWinAscent/Descent` + `hhea`, and preserve the `ITALIC` flag (`0x0001`).
+   - **Never use neural raster-to-trace or LLM-generated SVG curves** (`FontDiffuser`, `VQ-Font`, `StarVector`, `VecGlypher`): they produce jagged nodes, self-intersections, and broken stem weights.
+   - For CID-keyed `CFF`, broken `cmap`, or ultra-thin chalk/rough fonts (`edge_roughness >= 1.20` + `stroke_ratio <= 0.08`, e.g., `DK Crayon Crumble`), route to Mode C (`render-p1` `\p1`) or a `FontDNA-V2` twin.
+2. **Handoff to Tier 2 ([vi-font-refinement.md](vi-font-refinement.md))**: Always save `--save-recipe <recipe.json>` in Tier 1 and open `qa_sheet.png`/`qa_bord4.png` via `read_file`. When fine per-mark or per-glyph tweaks are needed, continue in [vi-font-refinement.md](vi-font-refinement.md) (`tweak` or `export-svg` → VectorCraft).
 
 ---
 
-## Chọn mẫu đủ hình trước khi trace
+## Gather Complete Reference Samples Before Tracing
 
-Xem nhiều native frame rõ, cùng kích thước và không có sub thử nghiệm. Chữ trong wipe/split/occlusion có thể chỉ hiện một nửa: không lấy phần nhìn thấy làm silhouette đầy đủ. Case JAPAN BRANCH từng làm thân trái B quá mỏng vì B đang bị hai nửa chuyển động che nhau; cần frame mở đủ trước khi quyết định tỷ lệ.
+Inspect multiple sharp native frames at identical scale with no test subtitles overlaid. Letters inside wipes, splits, or occlusions may only be half visible—never treat a partial view as the full silhouette. (In the JAPAN BRANCH case, the left stem of `B` was drawn too thin because two moving halves overlapped; wait for a fully unobstructed frame before locking proportions.)
 
-Rectify phối cảnh/scale của ROI về frame tham chiếu nếu cần. Lưu ảnh mẫu và đường bao đã dựng riêng; đừng trace blur, grain hay antialias thành nhiều điểm vụn. Lấy các chữ có thật làm bộ quy tắc: thân nét, đường vát, góc nối, counter, cap height, baseline, độ mở và tỷ lệ ngang. Chữ chưa có mẫu được suy ra từ quy tắc ấy, ghi rõ phần tự thiết kế.
+Rectify perspective/scale of the ROI onto the reference frame when needed. Keep reference crops and traced contours separate; never trace blur, grain, or antialiasing into noisy vertices. Derive construction rules from visible letters: stem weight, terminals, joins, counters, cap height, baseline, aperture, and aspect ratio. Infer missing characters from those rules and note which glyphs were designed by extrapolation.
 
-## Dựng font editable thật
+## Building Truly Editable Fonts
 
-Có thể dùng FontTools và pen phù hợp để tạo TTF/OTF từ contour, nhưng xem đúng API của phiên bản được cài trước khi viết generator. Giữ outlines, metrics, cmap và tên family/style trong nguồn; đừng chỉ giao một shape ráp chữ nếu yêu cầu font chỉnh sửa được. Dựng các chữ cần cho sign trước; không cần tự vẽ cả alphabet khi không có nhu cầu.
+Use `fontTools` and appropriate pens to build TTF/OTF from contours, verifying the exact API of the installed version before writing a generator. Preserve outlines, metrics, `cmap`, and internal family/style names in source—never deliver a stitched `\p1` shape when an editable font was requested. Build only the glyphs required for the sign first; do not draw a full alphabet unless needed.
 
-Dùng cùng hệ đơn vị cho mọi glyph. Tách chiều rộng đường bao, advance, left/right bearing và kerning; bbox giống nhau không chứng minh spacing đều. Tên family trong ASS phải là tên nội bộ của font, không phải tên file. Cập nhật phiên bản hoặc nạp lại renderer/font cache khi đổi font; kiểm tra log fontselect để tránh render font cũ hoặc fallback.
+Use one consistent unit system across all glyphs. Separate outline width, advance, left/right sidebearings, and kerning; identical bounding boxes do not guarantee even spacing. The `\fn` family name in ASS must match the font's internal name, not its filename. Bump version or clear renderer/font caches when updating fonts, and check fontselect logs to prevent stale or fallback loads.
 
-Chữ A và các A có dấu phải reuse cùng thân và metrics. Thiết kế dấu theo độ dày, góc, điểm kết thúc và khoảng trắng của bộ chữ; dấu giống một chữ nhỏ đặt lên trên chưa chắc hợp phong cách. Kiểm tra tổ hợp dấu mũ + dấu thanh, dấu nặng dưới baseline, Đ và các chữ có dấu ở cả kích thước sử dụng lẫn bảng glyph.
+Base `A` and accented `A` variants must reuse the exact same stem and metrics. Design diacritics to match the face's stroke weight, angle, terminals, and whitespace—shrinking a random mark on top rarely fits. Inspect stacked circumflex/breve + tone marks, dot-below under baseline, `Đ/đ`, and accented letters at both target render size and specimen sheet scale.
 
-Bounds dọc phải chứa glyph cao/thấp nhất gồm dấu; kiểm tra ascender/descender và các metric dọc mà renderer sử dụng. Không nới khung rồi vô tình đổi vị trí/scale chữ: render cùng baseline trước/sau. Kiểm tra NFC và chuỗi dấu kết hợp theo nội dung thật; có glyph precomposed không tự bảo đảm mọi combining sequence đều được shaping đúng.
+Vertical bounds must contain the tallest/lowest accented glyphs; check ascender/descender and renderer vertical metrics. Never expand vertical bounds and accidentally shift scale/position—compare renders on the same baseline before/after. Verify both NFC precomposed glyphs and combining sequences on real copy; having precomposed glyphs does not guarantee combining marks shape properly.
 
-## Kiểm tra hình và spacing
+## Visual & Spacing Verification
 
-Tạo bảng glyph ở **cùng font size và cùng tỷ lệ**, cùng baseline, có ô metric và mép nét nhìn thấy. Không resize từng glyph về cùng bbox để chứng minh “đều”. So thân nét, chiều cao, độ rộng chủ đích và trọng lượng quang học. Chữ I/B có thể hẹp hơn H/N mà vẫn đúng; A có cạnh vát có thể nhìn nhỏ dù cap height bằng nhau. Sửa theo hình gốc và cảm quan có đo đạc, không ép tất cả chữ bằng chiều rộng.
+Build specimen sheets at **identical font size and scale** on a shared baseline with metric boxes and visible ink bounds. Never rescale individual glyphs to the same box to prove "uniformity." Compare stem weight, optical height, intentional width, and optical balance (`I`/`B` are naturally narrower than `H`/`N`; pointed `A` may look optically shorter at equal cap height). Adjust by measured reference and visual balance, never forcing monospaced widths.
 
-Render toàn câu, các cặp có dấu và chữ hai bên dấu cách bằng đúng shaping engine. Chỉnh bearing/kerning khi cần; đừng chữa mọi lỗi spacing bằng dịch từng char trong ASS vì làm nguồn khó sửa. Nếu có splitting, dựng layout **toàn câu một lần** quanh tâm/anchor đã chốt rồi mới tách; không căn giữa hai nửa riêng.
+Render full sentences, accented pairs, and word spaces through the real shaping engine. Fix spacing via sidebearings/kerning instead of per-character ASS positioning hacks that ruin editability. For split signs, lay out the **entire phrase once** around the locked anchor before splitting—never center each half independently.
 
-Cần xem silhouette/counter khi blur=0 trước, sau đó render blur thực tế. Nếu font thành shape, so dấu, counter, baseline, advance và điểm nối với bản font ở cùng scale. Giữ dòng font/source dưới dạng comment hoặc file editable theo yêu cầu, kèm generator; outline đã duyệt là nguồn để tạo shape, không trace lại video ở bước cuối.
+Inspect silhouettes/counters at `blur=0` first, then with real scene blur. If converting the font to shapes, verify diacritics, counters, baseline, advances, and joins against the font render at identical scale. Keep editable font/source lines (as comments or source files) alongside generators; approved outlines drive downstream shapes rather than re-tracing video at the end.
 
-## Đưa font vào target
+## Delivering Fonts to the Target Environment
 
-Font bên cạnh ASS không đảm bảo player/editor tự nạp. Nạp trực tiếp khi render thử, attach font khi mux nếu phù hợp target, hoặc cài font khi được yêu cầu. Font nhúng trong ASS cần đúng mã hóa/section và phải thử trên target thật; không coi mọi player hỗ trợ như nhau. Xem [render-performance.md](../qc-delivery/render-performance.md) và [geometry-animation.md](../typeset-motion/geometry-animation.md).
+Placing a font beside an `.ass` file does not guarantee players or editors load it. Load directly during test renders, attach in MKV when targeting softsubs, or install locally if requested. Embedded ASS `[Fonts]` require valid uuencoding/section formatting and target-player verification—support varies across players. See [render-performance.md](../qc-delivery/render-performance.md) and [geometry-animation.md](../typeset-motion/geometry-animation.md).
 
-## 6. Kiểm định Tương thích Windows/GDI, Hình học Dấu & Auto-Kerning (`font_vi_qa.py`, `font_vi_geometry.py`)
+## Windows/GDI Compatibility, Diacritic Geometry & Auto-Kerning (`font_vi_qa.py`, `font_vi_geometry.py`)
 
-- **Luôn tự động bật khi `patch`:** `OS/2.ulCodePageRange1` bit 8 (Windows-1258 Vietnamese) + dải Unicode Việt, và gộp trùng feature tag trong `GSUB`/`GPOS` `LangSys` mà **không** phá khóa `usWinAscent`/`usWinDescent` của ASS.
-- **Khóa dòng ASS vs Tương thích Word/GDI:** Mặc định giữ `win_locked=True` để khớp baseline tuyệt đối trên `libass`/Aegisub. Chỉ truyền `--compat-word` khi font cần dùng thêm cho Word/Office/GDI để nâng `usWinAscent`/`usWinDescent` bằng mực thật dấu chồng chữ hoa (`Ấ Ầ Ế Ề Ố Ồ Ễ Ỗ`) và tắt `USE_TYPO_METRICS` (bit 7) nếu `sTypoAscender` thấp hơn mực.
-- **Auto-kerning sau râu (`--autokern-horn`):** Đo khoảng hở thực tế theo lát ngang (`shapely` tùy chọn) và sinh lookup `PairPos` cho `kern` sau `ơ ư Ơ Ư` (và các chữ tổ hợp có râu) để khép các cặp hay hở (`ươ`, `ưa`, `ơi`, `ơn`).
-- **Kiểm tra độc lập bất kỳ font Việt hóa nào (`qa`):**
+- **Auto-Enabled on `patch`:** sets `OS/2.ulCodePageRange1` bit 8 (Windows-1258 Vietnamese) + Vietnamese Unicode ranges, and deduplicates `GSUB`/`GPOS` `LangSys` feature tags **without** breaking ASS `usWinAscent`/`usWinDescent` locks.
+- **ASS Line Lock vs. Word/GDI Compatibility:** defaults to `win_locked=True` for exact `libass`/Aegisub baseline parity. Pass `--compat-word` only when the font must also work in Word/Office/GDI, raising `usWinAscent`/`usWinDescent` to cover real stacked uppercase ink (`Ấ Ầ Ế Ề Ố Ồ Ễ Ỗ`) and clearing `USE_TYPO_METRICS` (bit 7) if `sTypoAscender` sits below ink.
+- **Post-Horn Auto-Kerning (`--autokern-horn`):** measures horizontal scanline gaps (optional `shapely`) and emits `kern` `PairPos` lookups after `ơ ư Ơ Ư` (and horned compounds) to tighten chronically loose pairs (`ươ`, `ưa`, `ơi`, `ơn`).
+- **Standalone QA on Any Localized Font (`qa`):**
   ```bash
   python3 scripts/font_vi_patch.py qa Font_VI.ttf --src Font_Orig.ttf
   python3 scripts/font_vi_patch.py qa Font_VI.ttf --fix --compat-word --autokern-horn --out-font Font_VI_fixed.ttf
   ```
-- **Nguyên tắc hình học dấu & Plan B không cần font mẫu:**
-  - `plan` tự chạy `measure_self_median_strokes` (đo trung vị nét đứng `H/I/l/n`, nét ngang mảnh `H/E/e/o`, giọt đầu nét `r/a/c/f/g` bằng `cv2.distanceTransform`, không dùng `skimage`) và `measure_acute_grave_slant` (đo độ lệch đối xứng sắc/huyền gốc).
-  - `refit_contours_extrema_cubic` tối giản contour dấu dựng mới theo cực trị ngang/dọc + góc nhọn trên nền `bezier_fit.py`.
-  - `verify` tự gắn thêm báo cáo `windows_compat` (overflow mực, `USE_TYPO_METRICS`, bit 1258, `CFF` width, `TTF lsb`, trùng `GSUB/GPOS`) và `diacritic_consistency` (độ đồng bộ chiều cao đỉnh dấu theo nhóm chữ).
+- **Diacritic Geometry & Donor-Free Plan B:**
+  - `plan` automatically runs `measure_self_median_strokes` (measuring median vertical stems on `H/I/l/n`, thin horizontals on `H/E/e/o`, and terminals on `r/a/c/f/g` via `cv2.distanceTransform`, no `skimage`) and `measure_acute_grave_slant` (measuring native acute/grave slant symmetry).
+  - `refit_contours_extrema_cubic` simplifies synthesized mark contours at horizontal/vertical extrema and sharp corners via `bezier_fit.py`.
+  - `verify` attaches `windows_compat` (ink overflow, `USE_TYPO_METRICS`, bit 1258, `CFF` width, `TTF lsb`, duplicate `GSUB/GPOS`) and `diacritic_consistency` (peak-height uniformity across letter groups).

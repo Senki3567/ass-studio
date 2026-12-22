@@ -17,32 +17,32 @@ usage() {
   cat <<'EOF'
 Usage: bash scripts/sync_skill.sh [OPTIONS] [CUSTOM_DST]
 
-Đồng bộ repo ass-studio sang các harness/IDE hỗ trợ:
-  claude           -> ~/.claude/skills/ass-studio (và ~/.claude/agents/ với --with-agents)
-  codex            -> ~/.agents/skills/ass-studio (kèm ~/.codex/skills/ass-studio nếu ~/.codex tồn tại)
-  opencode         -> ~/.config/opencode/skills/ass-studio (và ~/.config/opencode/agents/ với --with-agents)
+Sync the ass-studio skill repository to supported harnesses/IDEs:
+  claude           -> ~/.claude/skills/ass-studio (and ~/.claude/agents/ with --with-agents)
+  codex            -> ~/.agents/skills/ass-studio (plus ~/.codex/skills/ass-studio if ~/.codex exists)
+  opencode         -> ~/.config/opencode/skills/ass-studio (and ~/.config/opencode/agents/ with --with-agents)
   antigravity-ide  -> ~/.gemini/config/skills/ass-studio
   antigravity-cli  -> ~/.gemini/antigravity-cli/skills/ass-studio
 
-Mặc định tự phát hiện các thư mục harness đã tồn tại trên máy và đồng bộ bản core gọn
-(loại tests/, evals/, references/archive/, references/evals/, colab_workers/, colab_*.py,
+By default, auto-detects existing harness directories on this machine and syncs the lean core
+(excluding tests/, evals/, references/archive/, references/evals/, colab_workers/, colab_*.py,
 agents/claude|opencode, models/**/*.onnx, .git/, __pycache__/, .venv/).
 
 Options:
-  --targets <csv>   Chọn đích cụ thể, cách nhau bằng dấu phẩy (ví dụ: claude,codex,opencode)
-  --all-targets     Đồng bộ cả 5 đích kể cả khi thư mục cha chưa tồn tại
-  --with-agents     Cài thêm 3 subagent đọc-only (chỉ copy 3 file, không xóa agent khác của bạn)
-  --with-colab      Gồm thêm scripts/colab_bridge.py, colab_*_worker.py, colab_workers/ và doc Colab
-  --full            Đồng bộ đầy đủ bao gồm tests/, evals/, colab, references/archive/, references/evals/
-  --gemini-zip [p]  Đóng gói file zip cho Gemini cloud (mặc định: dist/ass-studio.zip, khóa cứng <= 100 file)
-  --dry-run         Chỉ kiểm tra pre-flight và in kế hoạch đồng bộ, không ghi lên đĩa
-  -h, --help        Hiển thị hướng dẫn này
+  --targets <csv>   Comma-separated target list (e.g., claude,codex,opencode)
+  --all-targets     Sync all 5 targets even if parent directories do not exist yet
+  --with-agents     Also install the 3 read-only subagents (copies only those 3 files; never deletes your other agents)
+  --with-colab      Include scripts/colab_bridge.py, colab_*_worker.py, colab_workers/, and Colab docs
+  --full            Full sync including tests/, evals/, colab, references/archive/, references/evals/
+  --gemini-zip [p]  Package a zip for Gemini cloud (default: dist/ass-studio.zip, hard cap <= 100 files)
+  --dry-run         Run pre-flight checks and print sync plan without writing to disk
+  -h, --help        Show this help message
 EOF
 }
 
 require_arg() {
   if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
-    echo "ERROR: Thiếu giá trị cho $1" >&2
+    echo "ERROR: Missing value for $1" >&2
     exit 2
   fi
 }
@@ -88,13 +88,13 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     -*)
-      echo "ERROR: Tham số không hợp lệ: $1" >&2
+      echo "ERROR: Invalid option: $1" >&2
       usage >&2
       exit 2
       ;;
     *)
       if [[ -n "$CUSTOM_DST" ]]; then
-        echo "ERROR: Chỉ chấp nhận một CUSTOM_DST: $1" >&2
+        echo "ERROR: Only one CUSTOM_DST is accepted: $1" >&2
         exit 2
       fi
       CUSTOM_DST="$1"
@@ -106,12 +106,12 @@ done
 # Pre-flight integrity gate (runs in both real and --dry-run modes)
 SKILL_MD="$SRC/SKILL.md"
 if [[ ! -f "$SKILL_MD" ]]; then
-  echo "ERROR: Không tìm thấy $SKILL_MD" >&2
+  echo "ERROR: Missing $SKILL_MD" >&2
   exit 2
 fi
 SKILL_BYTES="$(wc -c < "$SKILL_MD" | tr -d '[:space:]')"
 if (( SKILL_BYTES > 10240 )); then
-  echo "ERROR: SKILL.md vượt ngân sách 10240 bytes (hiện tại: ${SKILL_BYTES} bytes)" >&2
+  echo "ERROR: SKILL.md exceeded 10240-byte budget (current: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
 PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
@@ -179,7 +179,7 @@ validate_target_name() {
   case "$name" in
     claude|codex|opencode|antigravity-ide|antigravity-cli) return 0 ;;
     *)
-      echo "ERROR: Đích không hợp lệ: '$name' (hỗ trợ: ${ALL_NAMED_TARGETS[*]})" >&2
+      echo "ERROR: Invalid target: '$name' (supported: ${ALL_NAMED_TARGETS[*]})" >&2
       exit 2
       ;;
   esac
@@ -228,13 +228,13 @@ import os, sys
 src = os.path.realpath(sys.argv[1])
 dst = os.path.realpath(os.path.abspath(sys.argv[2]))
 if dst == src or dst.startswith(src + os.sep) or src.startswith(dst + os.sep):
-    sys.stderr.write(f"ERROR: Đường dẫn đích không an toàn (trùng hoặc lồng với repo nguồn): {dst}\n")
+    sys.stderr.write(f"ERROR: Unsafe destination path (overlaps or nests with source repo): {dst}\n")
     sys.exit(2)
 PY
 }
 
 if [[ -n "$CUSTOM_DST" && ( -n "$TARGETS_CSV" || "$ALL_TARGETS" -eq 1 ) ]]; then
-  echo "ERROR: Không thể dùng CUSTOM_DST cùng lúc với --targets hoặc --all-targets" >&2
+  echo "ERROR: Cannot combine CUSTOM_DST with --targets or --all-targets" >&2
   exit 2
 fi
 
@@ -270,7 +270,7 @@ elif [[ -n "$TARGETS_CSV" ]]; then
     add_unique_name "$trimmed"
   done
   if [[ ${#SELECTED_NAMES[@]} -eq 0 ]]; then
-    echo "ERROR: --targets rỗng" >&2
+    echo "ERROR: --targets is empty" >&2
     exit 2
   fi
 elif [[ "$ALL_TARGETS" -eq 1 ]]; then
@@ -393,7 +393,7 @@ sync_agents_for() {
   esac
 
   if [[ ! -d "$src_dir" ]]; then
-    echo "WARN: Không tìm thấy $src_dir" >&2
+    echo "WARN: Missing $src_dir" >&2
     return 0
   fi
 
@@ -416,7 +416,7 @@ done
 
 if [[ "$WITH_AGENTS" -eq 1 ]]; then
   if [[ -n "$CUSTOM_DST" ]]; then
-    echo "NOTE: --with-agents chỉ áp dụng cho đích claude/opencode (bỏ qua khi dùng CUSTOM_DST)."
+    echo "NOTE: --with-agents applies only to claude/opencode targets (ignored with CUSTOM_DST)."
   else
     for name in "${SELECTED_NAMES[@]}"; do
       if [[ "$name" == "claude" || "$name" == "opencode" ]]; then
@@ -458,8 +458,8 @@ with tempfile.TemporaryDirectory(prefix="ass_sync_compile_") as td:
     for idx, src in enumerate(sys.argv[1:]):
         py_compile.compile(src, cfile=str(td_p / f"{idx}_{pathlib.Path(src).name}.pyc"), doraise=True)
 PY
-PYTHONDONTWRITEBYTECODE=1 python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB chưa khởi tạo trên máy này"
-PYTHONDONTWRITEBYTECODE=1 python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py chưa sẵn sàng trên máy này"
+PYTHONDONTWRITEBYTECODE=1 python3 "$PRIMARY_DST/scripts/font_db.py" stats >/dev/null 2>&1 && echo "OK: font_db.py DB ready" || echo "NOTE: font_db.py DB is not initialized on this machine"
+PYTHONDONTWRITEBYTECODE=1 python3 "$PRIMARY_DST/scripts/font_vi_patch.py" --list-profiles >/dev/null 2>&1 && echo "OK: font_vi_patch.py M7.1 ready" || echo "NOTE: font_vi_patch.py is not ready on this machine"
 SYNC_FILES="$(find "$PRIMARY_DST" -type f | wc -l | tr -d '[:space:]')"
 SYNC_KB="$(du -sk "$PRIMARY_DST" | awk '{print $1}')"
 echo "POST-SYNC OK: $PRIMARY_DST (files=${SYNC_FILES}, size=${SYNC_KB}KB)"

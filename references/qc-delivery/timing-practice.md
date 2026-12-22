@@ -1,47 +1,47 @@
-# Time thoại và câu hát từ audio, cut và PTS
+# Timing Dialogue & Lyrics from Audio, Cuts & PTS
 
-Đọc khi tạo hoặc sửa timing. Các guide timing của cộng đồng mô tả nhiều phong cách; số mili giây mặc định của một nhóm chỉ là điểm thử. Timing postprocessor không thay QC thủ công, và keyframe không phải danh sách đầy đủ của mọi scene cut. [unanimated: Timing Basics](https://unanimated.github.io/timing-basics.htm), [Timing without TPP](https://unanimated.github.io/timing-without-tpp.htm), [Timing Notes](https://unanimated.github.io/timing-notes.htm), [yaneura: timing links and QC warning](https://yaneura.neocities.org/fansub).
+Read this when authoring or editing timing. Community timing guides describe multiple styles; any group's default millisecond offsets are starting points, not universal law. Timing postprocessors (TPP) do not replace manual QC, and encoded keyframes are not a complete list of scene cuts. [unanimated: Timing Basics](https://unanimated.github.io/timing-basics.htm), [Timing without TPP](https://unanimated.github.io/timing-without-tpp.htm), [Timing Notes](https://unanimated.github.io/timing-notes.htm), [yaneura: timing links and QC warning](https://yaneura.neocities.org/fansub).
 
-## Bằng chứng trước thao tác
+## Evidence Before Editing
 
-Xác nhận video/audio đúng bản, độ trễ audio, CFR/VFR và timecodes. Dùng waveform và nghe để đánh dấu âm đầu/cuối, khoảng im, người nói và câu bị chồng; dùng frame/PTS để ghi cut. Scene detector hoặc keyframe file chỉ gợi ý vị trí kiểm tra: keyframe mã hoá không nhất thiết là cut, cut không nhất thiết tạo keyframe phù hợp. Đừng suy thoại từ waveform một mình hoặc từ Text EN.
+Confirm the exact video/audio master, audio delay, CFR/VFR status, and timecodes. Use waveform plus actual listening to mark speech onset/offset, silences, speakers, and overlaps; use real frames/PTS to log cuts. Scene detectors and keyframe files only suggest places to inspect—encoded keyframes are not always scene cuts, and real cuts do not always align with keyframes. Never infer speech solely from a waveform or English text.
 
-Với mỗi cue, lưu mốc nghe được `speech_start/speech_end`, cue Start/End dự kiến, cut gần nhất và lý do nếu lệch. Câu hát lưu onset từng syllable/nguyên âm hoặc nhịp nhạc theo nguồn đã được duyệt; giữ mốc tuyệt đối trước khi sinh `\k` và effect. Khi thiếu audio hoặc khác bản video, gắn cờ cần nghe/đối chiếu thay vì gán thời gian chính xác giả.
+For each cue, record heard `speech_start`/`speech_end`, proposed cue `Start`/`End`, nearest cut, and rationale for any offset. For lyrics, log per-syllable/vowel onsets or musical beats against the approved source, keeping absolute timestamps before generating `\k` and effects. When audio is missing or from a different master, flag it for listening/verification instead of inventing false precision.
 
-Một record đủ để người khác kiểm lại có thể gồm: cue identity/hash; speaker hoặc `unknown`; `audio_span`; Start/End trước và sau; cut trước/sau; cue kề và khoảng gap/overlap; loại quyết định (`onset`, `lead`, `link`, `snap`, `split`, `merge`, `shift`); lý do và mức chắc chắn. Không cần bảng này cho từng cue sạch, nhưng phải có cho batch shift, cue tranh chấp và ngoại lệ.
+An auditable timing record includes: cue identity/hash; speaker or `unknown`; `audio_span`; before/after `Start`/`End`; preceding/following cuts; neighboring cues and gap/overlap; decision type (`onset`, `lead`, `link`, `snap`, `split`, `merge`, `shift`); rationale and confidence. You do not need a full table for clean cues, but it is required for batch shifts, disputed cues, and exceptions.
 
-## Ba lượt thao tác
+## Three-Pass Workflow
 
-1. **Rough từ audio:** nghe một đoạn đủ ngữ cảnh, đánh dấu lượt nói và vùng âm thanh. Waveform giúp định vị, nhưng phụ âm nhẹ, hơi thở, nhạc/SFX và thoại chồng cần nghe lại. Với nguồn dịch có split/merge, gom mẩu thành một span lời nói trước khi đánh giá cắt âm.
-2. **Fine từng biên:** nghe trước/sau Start và End trong playback bình thường; điều chỉnh theo âm đầu/cuối, nhịp đọc và câu kế. Quét cut bằng frame thật; quyết định snap hoặc giữ qua cut dựa vào cảnh và người nói, không theo keyframe mã hóa. Với sign, Start/End ưu tiên frame sign thực xuất hiện/mất; với thoại, onset/end và khả năng đọc là bằng chứng chính.
-3. **QC liên tục:** chạy cả đoạn không dừng ở từng cue. Kiểm flash, lead-in/out quá lớn, gap vô lý, hai cue đổi người nói, thoại chồng, cut bleed và đoạn sau OP/recap. Xem diff trước/sau TPP; chỉnh ngoại lệ thay vì lặp postprocessor. [unanimated: timing without TPP](https://unanimated.github.io/timing-without-tpp.htm) nêu lý do rough timing có thể nhanh hơn khi không dựa hoàn toàn vào TPP.
+1. **Rough pass from audio:** listen across sufficient context, marking turns and speech regions. Waveforms aid navigation, but soft consonants, breaths, music/SFX, and overlapping speech require real listening. When translated sources split/merge differently, group child cues into one utterance span before judging cutoffs.
+2. **Fine pass per boundary:** listen before and after `Start` and `End` in normal playback; tune to speech onset/end, reading cadence, and the next cue. Verify cuts on real frames; snap or bridge across cuts based on shot and speaker, never encoded keyframes. For signs, `Start`/`End` follow exact visual appearance/disappearance frames; for dialogue, speech onset/end and readability govern.
+3. **Continuous QC pass:** watch the full segment without pausing on every cue. Catch flashes, excessive lead-in/out, awkward gaps, speaker switches, overlaps, cut bleeds, and post-OP/recap drift. Diff before/after TPP and fix exceptions manually rather than re-running postprocessors. [unanimated: timing without TPP](https://unanimated.github.io/timing-without-tpp.htm) explains why rough timing can be faster without leaning entirely on TPP.
 
-## Chọn biên cue
+## Choosing Cue Boundaries
 
-- Đặt Start gần sự bắt đầu lời, nhưng xét nhận thức người xem và cut. Đặt End đủ để đọc câu sau khi âm dứt nếu cảnh cho phép; không kéo qua shot làm subtitle thuộc về cảnh khác.
-- Với hai cue nối nhau, ưu tiên rõ ràng người nói và nhịp nghĩa. Đừng dùng overlap hoặc nối kín mọi khoảng im theo thói quen. Nếu hai người nói đồng thời, mô hình thành hai cue/layer theo yêu cầu hiển thị, không ép chung thành một câu.
-- Với câu dài, đo xem người xem có đọc được ở tốc độ thực; split tại đơn vị nghĩa, không chỉ tại dấu câu hoặc một ngưỡng ký tự cố định. Sau split/merge, nghe và kiểm tra toàn vùng lân cận.
-- Snap vào cut khi ranh giới nghĩa và shot cho phép. Nếu không, giữ nhịp nói; một cut không tự chứng minh cue phải kết thúc tại đó. Kiểm tra frame trước/tại/sau cut và hiện tượng bleed.
+- Place `Start` near speech onset while accounting for viewer perception and cuts. Place `End` with enough reading time after speech finishes when the shot allows; never bleed across a shot cut so a line lingers into an unrelated scene.
+- Between consecutive cues, prioritize speaker clarity and semantic cadence. Do not overlap or chain-link every silence out of habit. When two people speak simultaneously, model two cues/layers per display requirements rather than mashing them into one line.
+- For long lines, verify whether viewers can read them at real playback speed; split at semantic units, not blindly at punctuation or a fixed character cap. After any split/merge, listen and inspect the whole neighborhood.
+- Snap to a cut when meaning and shot boundaries align. Otherwise preserve speech rhythm—a cut alone never forces a cue to terminate there. Check frames before, at, and after cuts for bleed.
 
-ASS Start/End lượng tử centisecond nhưng video có frame PTS riêng. Quy tắc rounding phải hướng tới frame đầu/cuối thực cần hiển thị; dùng `[Start, End)` và xác nhận bằng render ở hai phía biên. VFR không thể kiểm chứng bằng giả định `frame = round(t * fps)` cố định. TPP/lead-in/lead-out có thể cải thiện hàng loạt rồi gây overlap, clip ở cut hoặc sai cue ngắn; áp trên bản sao, xem diff thời gian và QC các ngoại lệ thay vì chạy lại mù quáng. [visual-reasoning.md](../typeset-motion/visual-reasoning.md) giải thích đo PTS và lấy frame.
+ASS `Start`/`End` quantize to centiseconds while video has its own frame PTS. Round toward the exact first/last frame that should display; treat intervals as half-open `[Start, End)` and verify via render on both sides of the boundary. VFR cannot be verified by assuming a fixed `frame = round(t * fps)`. TPP lead-in/lead-out can improve averages while introducing overlaps, cut clips, or broken short cues—always run on a copy, inspect timing diffs, and manually QC exceptions instead of re-running blindly. See [visual-reasoning.md](../typeset-motion/visual-reasoning.md) for PTS measurement and frame extraction.
 
-Nếu hai speaker ngắt nhau, phân biệt **âm thanh thực sự đồng thời** với một chuyển lượt nhanh. Khi không cần hai dòng cùng hiện để hiểu, một cue đổi ngay lúc người thứ hai bắt đầu có thể dễ đọc hơn; nếu đồng thời có ý nghĩa, giữ hai event và kiểm vị trí/layer. Đừng để TPP tự nối hai dòng độc lập rồi tạo kết luận giả về overlap. [unanimated: Timing Notes](https://unanimated.github.io/timing-notes.htm) bàn riêng tình huống này. Không lấy các con số lead/CPS trong guide làm luật cứng cho VI hay cho mọi thể loại.
+When two speakers interrupt each other, distinguish **truly simultaneous speech** from a fast turn handoff. If both lines do not need to appear simultaneously for comprehension, switching right as the second speaker begins can read cleaner; if simultaneity matters, keep two events and verify position/layer. Never let TPP chain-link two independent lines and create false overlap conclusions. [unanimated: Timing Notes](https://unanimated.github.io/timing-notes.htm) covers this case specifically. Do not treat English guide numbers for lead-in/CPS as hard rules for Vietnamese or every genre.
 
-Batch operation phải nêu invariant: shift giữ duration và quan hệ nội bộ; link chỉ đổi boundary đã chọn; snap không được tạo overlap hoặc tăng tải đọc ngoài mức chấp nhận; split/merge giữ toàn bộ lời và speaker order. Chạy trên candidate, thống kê cue đổi theo loại, rồi nghe/xem sample ở đầu–giữa–cuối và mọi ranh version/cut. Một batch có số delta đồng đều vẫn có thể sai nếu nó đi qua OP/recap khác bản.
+Batch operations must state explicit invariants: shifts preserve duration and internal spacing; linking alters only selected boundaries; snapping must not introduce overlaps or unacceptable reading load; split/merge preserves full wording and speaker order. Run on a candidate, summarize modified cues by type, then spot-check start–middle–end plus every version/cut boundary. A batch with uniform deltas can still be wrong if it crosses a version-shifted OP or recap.
 
-## Chẩn đoán khi timing “không khớp”
+## Diagnosing "Out-of-Sync" Timing
 
-| Dạng lỗi quan sát | Bằng chứng cần thêm | Chọn phép sửa |
+| Observed Pattern | Additional Evidence Needed | Corrective Action |
 |---|---|---|
-| Nhiều anchor lệch gần cùng một lượng | Nghe/xem mốc độc lập đầu–giữa–cuối của đúng bản media | Thử offset cố định, rồi kiểm lại anchor và cut; không ép clustering nếu không có bước nhảy |
-| Càng về cuối càng lệch | Timebase/tốc độ media, các delta theo thời gian | Kiểm drift/rate trước; không kéo từng cue thủ công để che một lỗi tốc độ chung |
-| Chỉ nhảy sau OP/recap/cảnh chèn | Frame/câu hai bên ranh và khác biệt bản phát hành | Chia đoạn/anchor theo cut thật; giữ mapping cho vùng không đổi |
-| Một câu bị flag “cắt âm” nhưng cue kế nối tiếp ý | Audio cả lượt nói và mapping split/merge | Kiểm span tổng rồi các biên nội bộ; tránh flag mọi cue con là cutoff |
-| Chữ đọc quá gấp dù biên âm đúng | Playback thật, wording/line break và khoảng trống cảnh | Chọn ngắt/gộp, biên tập hoặc điều timing trong quyền được giao; CPS đơn lẻ không quyết định |
-| Chỉ player/preview lệch | Cùng native frame/PTS, event active, fonts và pipeline phát | Dùng [render-performance.md](render-performance.md); không đổi timing nguồn trước khi xác định nơi lệch |
+| Multiple anchors off by roughly a constant | Listen/inspect independent start–middle–end anchors on the exact media master | Test a global offset, then re-verify anchors and cuts; do not force clustering if no jump exists |
+| Drift grows steadily toward the end | Media timebase/rate and delta vs. timestamp | Diagnose rate/FPS drift first; never hand-drag cues to mask a global speed error |
+| Jumps only after OP, recap, or insert | Frames/lines on both sides of the boundary and release differences | Segment/anchor on real cuts; leave unaffected regions untouched |
+| Line flagged as "cutoff" while next cue continues the thought | Full utterance audio and split/merge mapping | Check total span first, then internal boundaries; avoid flagging every child cue as cutoff |
+| Text feels rushed despite accurate speech edges | Real playback, wording/line breaks, and scene breathing room | Adjust splits/merges, copy, or timing within authorized scope; raw CPS alone never decides |
+| Only player/preview looks off | Same native frame/PTS, active events, fonts, and playback pipeline | Check [render-performance.md](render-performance.md); never alter source timing before locating where drift occurs |
 
-Khi nghe chưa rõ vì nhạc/SFX, nghe vùng rộng hơn hoặc nguồn audio đúng/khác kênh đã được cấp nếu có; spectrogram chỉ hỗ trợ tìm vùng âm, không tự chứng minh speaker/từ. Sau mỗi kiểu sửa, kiểm vùng vừa đổi và mốc kiểm độc lập; giữ bất định cụ thể thay vì gán độ chính xác không có bằng chứng.
+When music/SFX obscures speech, listen to a wider window or alternate supplied audio channels; spectrograms help locate energy regions but never prove speaker identity or words. After every edit class, verify both the modified region and independent check anchors; keep remaining uncertainty explicit instead of asserting unsupported precision.
 
-## Pass cuối
+## Final Pass
 
-Quét theo thứ tự playback để phát hiện flash, cue quá ngắn, khoảng trống bất thường, out-of-order, cut bleed, subtitle của nhân vật còn hiện sau khi người khác nói, và nhịp lặp OP/ED lệch audio. Sau khi retime toàn tập, kiểm tra đầu/giữa/cuối để phân biệt offset cố định với drift. Báo cue nào nghe chưa xác thực; chỉ sửa trường Start/End nếu phạm vi cho phép.
+Scan sequentially in playback order for flashes, ultra-short cues, awkward micro-gaps, out-of-order events, cut bleeds, a character's line lingering after someone else starts speaking, and OP/ED rhythmic drift against audio. After a full-episode retime, verify start, middle, and end to distinguish constant offset from drift. Report any cues not verified by audio; modify `Start`/`End` only when within authorized scope.
