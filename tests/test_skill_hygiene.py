@@ -245,6 +245,130 @@ class TestSubagentAndHarnessSchemas(unittest.TestCase):
         for key in ("interface:", "display_name:", "short_description:", "default_prompt:"):
             self.assertIn(key, yaml_txt)
 
+    def test_antigravity_plugin_bundle_and_guard_hooks(self):
+        agy_root = ROOT / "agents" / "antigravity"
+        manifest = json.loads((agy_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("name"), "ass-studio")
+        self.assertLessEqual(len(manifest.get("suggestedPrompts", [])), 3)
+        self.assertTrue((agy_root / manifest["logo"]).is_file())
+
+        hooks_cfg = json.loads((agy_root / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("ass-studio-guard", hooks_cfg)
+        for ev in ("PreToolUse", "PostToolUse", "PreInvocation", "Stop"):
+            self.assertIn(ev, hooks_cfg["ass-studio-guard"])
+
+        # Read-only verifier subagents must not grant write/edit tools
+        for role in self.ROLES:
+            path = agy_root / "agents" / role
+            self.assertTrue(path.is_file(), f"Missing Antigravity adapter: {path}")
+            fm = _extract_frontmatter(path.read_text(encoding="utf-8"))
+            self.assertIn("subagent: true", fm)
+            self.assertIn("mainAgent: false", fm)
+            self.assertNotIn("write_to_file", fm)
+            self.assertNotIn("replace_file_content", fm)
+
+        # Functional test of ass_guard.py fast-exit and .ass overwrite guard
+        guard = agy_root / "hooks" / "ass_guard.py"
+        with tempfile.TemporaryDirectory() as td:
+            non_ass = Path(td) / "notes.txt"
+            non_ass.write_text("hi", encoding="utf-8")
+            base_ass = Path(td) / "ep01.ass"
+            base_ass.write_text(SAMPLE_ASS_CLEAN, encoding="utf-8")
+            cand_ass = Path(td) / "work" / "ep01.cand.ass"
+            cand_ass.parent.mkdir(parents=True)
+            cand_ass.write_text(SAMPLE_ASS_CLEAN, encoding="utf-8")
+
+            def run_hook(payload: dict) -> dict:
+                p = subprocess.run(
+                    [sys.executable, str(guard)],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return json.loads(p.stdout)
+
+            # 1. Non-.ass fast-exits with empty dict
+            self.assertEqual(
+                run_hook({
+                    "hookEventName": "PreToolUse",
+                    "cwd": td,
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(non_ass)}},
+                }),
+                {},
+            )
+            # 2. Existing baseline .ass prompts ask
+            res_base = run_hook({
+                "hookEventName": "PreToolUse",
+                "cwd": td,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(base_ass)}},
+            })
+            self.assertEqual(res_base.get("decision"), "ask")
+            # 3. Candidate/work .ass allowed without prompt
+            self.assertEqual(
+                run_hook({
+                    "hookEventName": "PreToolUse",
+                    "cwd": td,
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(cand_ass)}},
+                }),
+                {},
+            )
+            # 4. Sync --antigravity-plugin builds full plugin layout
+            plugin_dst = Path(td) / "plugin_out"
+            subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "sync_skill.sh"), "--antigravity-plugin", str(plugin_dst)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            for rel in (
+                "plugin.json",
+                "hooks.json",
+                "mcp_config.json",
+                "assets/logo.svg",
+                "hooks/ass_guard.py",
+                "agents/ass-studio.md",
+                "agents/ass-verifier.md",
+                "agents/perceptual-critic.md",
+                "agents/dialogue-auditor.md",
+                "skills/ass-studio/SKILL.md",
+            ):
+                self.assertTrue((plugin_dst / rel).is_file(), f"Missing synced plugin file: {rel}")
+            mcp_cfg = json.loads((plugin_dst / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("ass-studio", mcp_cfg.get("mcpServers", {}))
+            # 5. PostToolUse -> PreInvocation -> Stop catches broken .ass tag
+            bad_ass = Path(td) / "work" / "bad.cand.ass"
+            bad_ass.write_text(
+                "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(100,100Unclosed\n",
+                encoding="utf-8",
+            )
+            hook_env = {**os.environ, "PLUGIN_ROOT": str(plugin_dst)}
+
+            def run_hook_plugin(payload: dict) -> dict:
+                p = subprocess.run(
+                    [sys.executable, str(plugin_dst / "hooks" / "ass_guard.py")],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env=hook_env,
+                )
+                return json.loads(p.stdout)
+
+            common = {"conversationId": "test-conv", "artifactDirectoryPath": td, "cwd": td}
+            self.assertEqual(
+                run_hook_plugin({**common, "hookEventName": "PostToolUse", "toolCall": {"name": "write_file", "args": {"Path": str(bad_ass)}}}),
+                {},
+            )
+            preinv = run_hook_plugin({**common, "hookEventName": "PreInvocation", "invocationNum": 1})
+            self.assertIn("unclosed_brace_block", json.dumps(preinv))
+            stop1 = run_hook_plugin({**common, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+            self.assertEqual(stop1.get("decision"), "continue")
+            stop2 = run_hook_plugin({**common, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "continuationActive": True})
+            self.assertEqual(stop2, {})
+
 
 class TestAgentIOAndCompactCLI(unittest.TestCase):
     def test_agent_io_compact_payload_and_env(self):

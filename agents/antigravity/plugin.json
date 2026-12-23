@@ -1,0 +1,13 @@
+{
+  "name": "ass-studio",
+  "displayName": "ASS Studio",
+  "version": "2.0.0",
+  "description": "Evidence-driven ASS/SSA subtitle production suite: field-safe editing, sign/FX/KFX, motion tracking, OCR, EN-VI alignment, Vietnamese fonts, 6-tool MCP server, read-only verifier subagents, and .ass safety hooks.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/Senki3567/ass-studio",
+  "suggestedPrompts": [
+    "Inspect this .ass file and run studio_pipeline qc before making any edits",
+    "Typeset and visually verify this sign with 2x libass burn-in on the source video",
+    "Audit dialogue timing, fonts, and EN-VI alignment with read-only verifier subagents"
+  ]
+}

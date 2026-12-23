@@ -10,6 +10,8 @@ WITH_AGENTS=0
 WITH_COLAB=0
 FULL_SYNC=0
 GEMINI_ZIP=""
+AGY_PLUGIN_DST=""
+AGY_PLUGIN_EXPLICIT=0
 
 ALL_NAMED_TARGETS=(claude codex opencode antigravity-ide antigravity-cli)
 
@@ -34,6 +36,8 @@ Options:
   --with-agents     Also install the 3 read-only subagents (copies only those 3 files; never deletes your other agents)
   --with-colab      Include scripts/colab_bridge.py, colab_*_worker.py, colab_workers/, and Colab docs
   --full            Full sync including tests/, evals/, colab, references/archive/, references/evals/
+  --antigravity-plugin [p]
+                    Sync full native Antigravity plugin bundle (skill + 4 agents + MCP + hooks; default: ~/.gemini/config/plugins/ass-studio)
   --gemini-zip [p]  Package a zip for Gemini cloud (default: dist/ass-studio.zip, hard cap <= 100 files)
   --dry-run         Run pre-flight checks and print sync plan without writing to disk
   -h, --help        Show this help message
@@ -69,6 +73,16 @@ while [[ $# -gt 0 ]]; do
     --full)
       FULL_SYNC=1
       shift
+      ;;
+    --antigravity-plugin)
+      AGY_PLUGIN_EXPLICIT=1
+      if [[ $# -ge 2 && -n "${2:-}" && "${2:-}" != -* ]]; then
+        AGY_PLUGIN_DST="$2"
+        shift 2
+      else
+        AGY_PLUGIN_DST="${HOME}/.gemini/config/plugins/ass-studio"
+        shift
+      fi
       ;;
     --gemini-zip)
       if [[ $# -ge 2 && -n "${2:-}" && "${2:-}" != -* ]]; then
@@ -114,7 +128,7 @@ if (( SKILL_BYTES > 10240 )); then
   echo "ERROR: SKILL.md exceeded 10240-byte budget (current: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py
+PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py "$SRC/agents/antigravity/hooks/ass_guard.py"
 echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=10240B), core+Track1-3+MCP+Colab scripts compiled"
 
 if [[ -n "$GEMINI_ZIP" ]]; then
@@ -134,6 +148,7 @@ excluded_dirs = {
 excluded_prefixes = (
     "references/archive/",
     "references/evals/",
+    "agents/antigravity/",
     "agents/claude/",
     "agents/opencode/",
 )
@@ -275,13 +290,22 @@ elif [[ -n "$TARGETS_CSV" ]]; then
   fi
 elif [[ "$ALL_TARGETS" -eq 1 ]]; then
   SELECTED_NAMES=("${ALL_NAMED_TARGETS[@]}")
+elif [[ "$AGY_PLUGIN_EXPLICIT" -eq 1 ]]; then
+  # Explicit --antigravity-plugin without --targets/--all-targets syncs only the plugin bundle
+  :
 else
+  if [[ "$AGY_PLUGIN_EXPLICIT" -eq 0 && -d "${HOME}/.gemini/config/plugins/ass-studio" ]]; then
+    AGY_PLUGIN_DST="${HOME}/.gemini/config/plugins/ass-studio"
+  fi
   for name in "${ALL_NAMED_TARGETS[@]}"; do
+    if [[ "$name" == "antigravity-ide" && -n "$AGY_PLUGIN_DST" ]]; then
+      continue
+    fi
     if target_parent_exists "$name"; then
       add_unique_name "$name"
     fi
   done
-  if [[ ${#SELECTED_NAMES[@]} -eq 0 ]]; then
+  if [[ ${#SELECTED_NAMES[@]} -eq 0 && -z "$AGY_PLUGIN_DST" ]]; then
     SELECTED_NAMES=(antigravity-ide)
   fi
 fi
@@ -297,6 +321,9 @@ fi
 for DST in "${DEST_PATHS[@]}"; do
   check_safe_destination "$DST"
 done
+if [[ -n "$AGY_PLUGIN_DST" ]]; then
+  check_safe_destination "$AGY_PLUGIN_DST"
+fi
 
 RSYNC_EXCLUDES=(
   --exclude '/.git'
@@ -319,6 +346,7 @@ if [[ "$FULL_SYNC" -eq 0 ]]; then
     --exclude '/evals'
     --exclude '/references/archive'
     --exclude '/references/evals'
+    --exclude '/agents/antigravity'
     --exclude '/agents/claude'
     --exclude '/agents/opencode'
     --exclude '/.gitignore'
@@ -362,7 +390,7 @@ sync_one_dir() {
     find "$dst" -type f \( -name '*.pyc' -o -name '*.bak.*' -o -name '*.onnx' \) -delete 2>/dev/null || true
     if [[ "$FULL_SYNC" -eq 0 ]]; then
       rm -rf "$dst/tests" "$dst/evals" "$dst/references/archive" "$dst/references/evals" \
-             "$dst/agents/claude" "$dst/agents/opencode" "$dst/data"
+             "$dst/agents/antigravity" "$dst/agents/claude" "$dst/agents/opencode" "$dst/data"
       rm -f "$dst/.gitignore" "$dst/.gitattributes" "$dst/README.md" "$dst/scripts/sync_skill.sh"
       if [[ "$WITH_COLAB" -eq 0 ]]; then
         rm -rf "$dst/scripts/colab_workers"
@@ -410,9 +438,72 @@ sync_agents_for() {
   echo "Synced read-only agents ($kind) -> $dst_dir/"
 }
 
+sync_antigravity_plugin() {
+  local plugin_dst="$1"
+  local tpl="$SRC/agents/antigravity"
+  if [[ ! -d "$tpl" ]]; then
+    echo "ERROR: Missing $tpl" >&2
+    exit 2
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[DRY-RUN] Sync Antigravity plugin: $tpl + skill(lean) -> $plugin_dst"
+    return 0
+  fi
+  mkdir -p "$plugin_dst/agents" "$plugin_dst/assets" "$plugin_dst/hooks"
+  cp -f "$tpl/plugin.json" "$plugin_dst/plugin.json"
+  cp -f "$tpl/README.md" "$plugin_dst/README.md"
+  cp -f "$tpl/hooks.json" "$plugin_dst/hooks.json"
+  cp -f "$tpl/assets/logo.svg" "$plugin_dst/assets/logo.svg"
+  cp -f "$tpl/hooks/ass_guard.py" "$plugin_dst/hooks/ass_guard.py"
+  chmod +x "$plugin_dst/hooks/ass_guard.py"
+  rm -f "$plugin_dst/agents"/*.md
+  for f in "$tpl/agents"/*.md; do
+    [[ -f "$f" ]] || continue
+    cp -f "$f" "$plugin_dst/agents/$(basename "$f")"
+  done
+  sync_one_dir "$plugin_dst/skills/ass-studio"
+
+  local mcp_script="$plugin_dst/skills/ass-studio/scripts/ass_studio_mcp.py"
+  local py_bin
+  py_bin="$(command -v python3 || echo python3)"
+  local uv_bin
+  uv_bin="$(command -v uv || true)"
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$plugin_dst/mcp_config.json" "$mcp_script" "$py_bin" "$uv_bin" <<'PY'
+import json, pathlib, sys
+out_path, mcp_script, py_bin, uv_bin = sys.argv[1:5]
+if uv_bin:
+    server = {
+        "command": uv_bin,
+        "args": ["run", "--with", "mcp", "python3", mcp_script],
+        "env": {
+            "ASS_STUDIO_PYTHON": py_bin,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    }
+else:
+    server = {
+        "command": py_bin,
+        "args": [mcp_script],
+        "env": {
+            "ASS_STUDIO_PYTHON": py_bin,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    }
+pathlib.Path(out_path).write_text(
+    json.dumps({"mcpServers": {"ass-studio": server}}, indent=2) + "\n",
+    encoding="utf-8",
+)
+PY
+  echo "Synced Antigravity plugin -> $plugin_dst (skill + 4 agents + MCP + hooks)"
+}
+
 for DST in "${DEST_PATHS[@]}"; do
   sync_one_dir "$DST"
 done
+
+if [[ -n "$AGY_PLUGIN_DST" ]]; then
+  sync_antigravity_plugin "$AGY_PLUGIN_DST"
+fi
 
 if [[ "$WITH_AGENTS" -eq 1 ]]; then
   if [[ -n "$CUSTOM_DST" ]]; then
@@ -431,7 +522,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-PRIMARY_DST="${DEST_PATHS[0]}"
+PRIMARY_DST="${DEST_PATHS[0]:-${AGY_PLUGIN_DST}/skills/ass-studio}"
 COMPILE_LIST=(
   "$PRIMARY_DST/scripts/_common.py"
   "$PRIMARY_DST/scripts/studio_pipeline.py"
