@@ -300,7 +300,7 @@ class TestFontDNAManifestAndLazyDownload(unittest.TestCase):
 class TestPackagingAndDocsSync(unittest.TestCase):
     def test_agents_md_seven_laws_and_no_hardcoded_cut_test_roi(self):
         agents_txt = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("7 bất biến", agents_txt)
+        self.assertIn("7 core invariants", agents_txt)
         for p in [
             ROOT / "SKILL.md",
             ROOT / "README.md",

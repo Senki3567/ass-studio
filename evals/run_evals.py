@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Executable deterministic Golden Eval suite for ASS Studio.
 
-Covers 9 core regression & multi-model reliability contracts:
+Covers 11 core regression & multi-model reliability contracts:
   1. field_edit_effect_only
   2. layoutres_3d_trap
   3. schema_self_heal
@@ -11,6 +11,8 @@ Covers 9 core regression & multi-model reliability contracts:
   7. agent_first_primitives
   8. multi_surface_agent_loop (flat perspective board, dark curved spline_fbf + all-unique-sheet, passing occluder)
   9. hybrid_85_15_delta_loop (keyframe-select + universal suspect_frames + delta --override-frames byte-identity)
+  10. localization_kfx_organize_stdlib
+  11. font_profiles_and_colab_hygiene
 """
 from __future__ import annotations
 
@@ -800,6 +802,7 @@ def run_eval_suite(case_filter: list[str] | None = None) -> dict[str, Any]:
         "passed": passed,
         "failed": failed,
         "unknown": unknown,
+        "coverage": round(executed / total, 4) if total else 0.0,
         "pass_rate": round(passed / executed, 4) if executed else 0.0,
         "cases": results,
     }
@@ -810,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite", choices=("deterministic",), default="deterministic")
     parser.add_argument("--case", action="append", default=[], help="Optional specific case name (repeatable)")
     parser.add_argument("--output", help="Optional JSON report path")
+    parser.add_argument("--strict", action="store_true", help="Return non-zero when any case is UNKNOWN or FAIL")
     agent_io.add_compact_arg(parser)
     args = parser.parse_args(argv)
 
@@ -819,7 +823,8 @@ def main(argv: list[str] | None = None) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     agent_io.emit_json(rep, compact=args.compact, report_path=out_p, max_items=20)
-    return 0 if rep["failed"] == 0 else 2
+    ok = rep["failed"] == 0 and (not args.strict or rep["unknown"] == 0)
+    return 0 if ok else 2
 
 
 if __name__ == "__main__":

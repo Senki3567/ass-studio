@@ -30,7 +30,7 @@ Independent editorial and dialogue auditing role (`verifier != author`) for dial
 ```json
 {
   "role": "dialogue-auditor",
-  "verdict": "PASS | WARN | FAIL | UNKNOWN",
+  "verdict": "PASS | PASS_WITH_UNKNOWN | WARN | FAIL | UNKNOWN",
   "lines_audited": 0,
   "issues": [
     {"line": 0, "kind": "judgement", "basis": "requirement | guidance", "category": "meaning|register|linebreak|cps|typo", "issue": "...", "suggestion": "..."}

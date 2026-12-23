@@ -26,7 +26,7 @@ Independent visual critique role (`verifier != author`). Evaluate **from actual 
 ```json
 {
   "role": "perceptual-critic",
-  "verdict": "PASS | WARN | FAIL | UNKNOWN",
+  "verdict": "PASS | PASS_WITH_UNKNOWN | WARN | FAIL | UNKNOWN",
   "viewed_images": ["<path>"],
   "findings": [
     {"frame": 0, "kind": "judgement", "basis": "guidance", "issue": "...", "fix_hint": "..."}

@@ -36,7 +36,7 @@ Return a single compact JSON block followed by one `Decide-line`:
 ```json
 {
   "role": "ass-verifier",
-  "verdict": "PASS | PASS_WITH_UNKNOWN | WARN | FAIL",
+  "verdict": "PASS | PASS_WITH_UNKNOWN | WARN | FAIL | UNKNOWN",
   "candidate_sha256": "<sha256>",
   "checks": {"lint_tags": "...", "timing_qc": "...", "font_audit": "...", "layout_overflow": "...", "compare_baseline": "..."},
   "blockers": [{"kind": "format", "basis": "requirement", "line": 0, "issue": "..."}],
