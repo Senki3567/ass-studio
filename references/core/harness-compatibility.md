@@ -86,7 +86,7 @@ For complex motion, checkpoint per [perspective-motion.md](../typeset-motion/per
 - **Multi-Harness Sync (`scripts/sync_skill.sh`)**: supports 5 targets (`claude`, `codex`, `opencode`, `antigravity-ide`, `antigravity-cli`):
   - Default lean sync excludes `tests/`, `references/archive/`, `references/evals/`, `evals/`, `dist/`, `.git/`, `__pycache__/`, `.venv/`.
   - Add `--with-agents` to install read-only subagents into `~/.claude/agents/` and `~/.config/opencode/agents/`.
-  - Add `--full` to include `tests/`, `archive/`, `evals/`; add `--dry-run` to preview targets and preflight gates (`SKILL.md <= 10 KB` + `py_compile`) before writing; add `--gemini-zip` to build `dist/ass-studio.zip` with a strict `<= 100` file guard.
+  - Add `--full` to include `tests/`, `archive/`, `evals/`; add `--dry-run` to preview targets and preflight gates (`SKILL.md <= 16 KB` + `py_compile`) before writing; add `--gemini-zip` to build `dist/ass-studio.zip` with a strict `<= 100` file guard.
 
 ## Optional MCP Wrapper (6 Mega-Tools via `uv`)
 

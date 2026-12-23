@@ -61,7 +61,7 @@ class TestRepoHygieneAndDocs(unittest.TestCase):
         skill_bytes = (ROOT / "SKILL.md").stat().st_size
         agents_bytes = (ROOT / "AGENTS.md").stat().st_size
         self.assertGreaterEqual(skill_bytes, 4000, "SKILL.md unexpectedly truncated")
-        self.assertLessEqual(skill_bytes, 10240, f"SKILL.md exceeds 10 KB budget: {skill_bytes}B")
+        self.assertLessEqual(skill_bytes, 16384, f"SKILL.md exceeds 16 KB budget: {skill_bytes}B")
         self.assertGreaterEqual(agents_bytes, 300, "AGENTS.md unexpectedly empty")
         self.assertLessEqual(agents_bytes, 2048, f"AGENTS.md exceeds 2 KB budget: {agents_bytes}B")
 

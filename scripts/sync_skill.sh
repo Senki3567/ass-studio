@@ -124,12 +124,12 @@ if [[ ! -f "$SKILL_MD" ]]; then
   exit 2
 fi
 SKILL_BYTES="$(wc -c < "$SKILL_MD" | tr -d '[:space:]')"
-if (( SKILL_BYTES > 10240 )); then
-  echo "ERROR: SKILL.md exceeded 10240-byte budget (current: ${SKILL_BYTES} bytes)" >&2
+if (( SKILL_BYTES > 16384 )); then
+  echo "ERROR: SKILL.md exceeded 16384-byte budget (current: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
 PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py "$SRC/agents/antigravity/hooks/ass_guard.py"
-echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=10240B), core+Track1-3+MCP+Colab scripts compiled"
+echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=16384B), core+Track1-3+MCP+Colab scripts compiled"
 
 if [[ -n "$GEMINI_ZIP" ]]; then
   PYTHONDONTWRITEBYTECODE=1 python3 - "$SRC" "$GEMINI_ZIP" "$DRY_RUN" <<'PY'
@@ -207,7 +207,9 @@ resolve_target_paths() {
       echo "${HOME}/.claude/skills/ass-studio"
       ;;
     codex)
-      echo "${HOME}/.agents/skills/ass-studio"
+      if [[ -z "$AGY_PLUGIN_DST" || ! -d "${HOME}/.codex" ]]; then
+        echo "${HOME}/.agents/skills/ass-studio"
+      fi
       if [[ -d "${HOME}/.codex" ]]; then
         echo "${HOME}/.codex/skills/ass-studio"
       fi

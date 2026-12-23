@@ -102,6 +102,14 @@ class TestAssStudioMCP(unittest.TestCase):
         self.assertEqual(ar_schema["schema"], "ass-studio.cli-schema.v1")
         self.assertEqual(ar_schema["command"], "surface_warp.py auto-ribbon")
 
+        cb_schema = json.loads(ass_studio_mcp.dispatch_ass_motion("craft_bridge", subcmd="svg-to-ass", extra_args=["--schema"]))
+        self.assertEqual(cb_schema["schema"], "ass-studio.cli-schema.v1")
+        self.assertEqual(cb_schema["command"], "craft_bridge.py svg-to-ass")
+
+        cb_err = json.loads(ass_studio_mcp.dispatch_ass_motion("craft_bridge", subcmd="bogus"))
+        self.assertFalse(cb_err["ok"])
+        self.assertEqual(cb_err["error"]["code"], "missing_arg")
+
         wrap_err = json.loads(ass_studio_mcp.dispatch_ass_edit("organize_wrap"))
         self.assertFalse(wrap_err["ok"])
         self.assertEqual(wrap_err["error"]["code"], "missing_arg")

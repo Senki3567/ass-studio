@@ -48,68 +48,62 @@ flowchart TD
 
 ---
 
-## 3. Step-by-Step Execution
+## 3. Step-by-Step Execution (MCP-First, CLI Fallback)
 
-### Step 1: Decomposer & Precision Masking (VectorCraft)
-1. Extract a representative frame showing the occluder over the sign via `video_frames.py`.
-2. Open VectorCraft (or drive via MCP tools):
-   - Place the frame as background reference.
-   - Trace the occluder silhouette with `vectorcraft.draw_path`.
-   - Inspect live canvas via `vectorcraft.render_preview` or `vectorcraft.ui_screenshot`.
-3. Export mask to ASS:
+> **MCP-First Rule**: Whenever the `vectorcraft` and `effectcraft` MCP servers are connected in the active session, drive them **directly via MCP tools** (structured JSON, undoable history, `command_batch`, live `render_preview` / `render_frame`). Fall back to `/snap/bin/vectorcraft.cli` or `/snap/bin/effectcraft.cli` only on harnesses without MCP.
+
+### Step 1: Decomposer & Vector Authoring / Precision Masking (`vectorcraft` MCP)
+1. Extract a representative frame showing the sign or foreground occluder via `video_frames.py`.
+2. Drive **VectorCraft via MCP**:
+   - Discover commands via `vectorcraft.command_list` and inspect state via `vectorcraft.doc_inspect`.
+   - Open/place the reference frame (`vectorcraft.open_file`), then build logos, emblems, ribbons, or occluder silhouettes with `vectorcraft.draw_path`, `vectorcraft.draw_shape`, `vectorcraft.add_text`, `vectorcraft.set_paint`, `vectorcraft.apply_effect`, `vectorcraft.transform`, and boolean `vectorcraft.pathfinder` (chain steps with `vectorcraft.command_batch`).
+   - Inspect live canvas via `vectorcraft.render_preview` (or `vectorcraft.ui_screenshot` in GUI bridge mode).
+   - Export SVG into the Snap-writable directory via `vectorcraft.export` → `~/snap/vectorcraft/current/ass_studio_work/mask.svg`.
+3. Convert SVG to ASS (`\p1` drawing or `\clip`/`\iclip`) via `craft_bridge.py` (or `ass_motion` action `craft_bridge`, `subcmd: "svg-to-ass"`):
    ```bash
-   python3 scripts/craft_bridge.py svg-to-ass ~/snap/vectorcraft/current/ass_studio_work/mask.svg --format clip
+   python3 scripts/craft_bridge.py svg-to-ass ~/snap/vectorcraft/current/ass_studio_work/mask.svg --format clip --compact
    ```
    Output tag:
    `{\clip(m 450 320 b 480 310 520 340 540 380 l 450 380 c)}`
 
-### Step 2: Motion Modeling & Keyframe Sampling (EffectCraft)
-1. Build the motion comp in EffectCraft (no commercial After Effects required):
-   - Execute ExtendScript directly:
-     ```bash
-     /snap/bin/effectcraft.cli script --eval '
-     var comp = app.project.activeItem;
-     var layer = comp.layer("SignText");
-     // Apply spring overshoot expression
-     layer.property("Position").expression = "var freq=3; var decay=5; var n=0; if (numKeys>0){...};";
-     '
-     ```
-2. Sample exact position/rotation at video PTS frames:
+### Step 2: Motion Modeling & Keyframe Sampling (`effectcraft` MCP)
+1. Build the motion comp in **EffectCraft via MCP** (no commercial After Effects required):
+   - Discover commands via `effectcraft.command_list`; create comp & layers via `effectcraft.command_run` / `effectcraft.command_batch` (`comp.new`, `layer.newText`, `layer.newSolid`).
+   - Animate transforms & effects with `effectcraft.set_property`, `effectcraft.add_keyframe`, `effectcraft.add_effect`; inspect exact property paths (`transform/position`, `effects/#1/...`) via `effectcraft.get_comp`, `effectcraft.get_layer`, `effectcraft.get_property`.
+   - For AE expressions (spring overshoot, wiggle, inertia, parent-child rigs), execute ExtendScript directly via `effectcraft.run_script` (CLI fallback: `/snap/bin/effectcraft.cli script --eval '...'`).
+   - Check available fonts via `effectcraft.list_fonts`, preview via `effectcraft.render_preview`, and save the project via `effectcraft.save_project` to `~/snap/effectcraft/current/ass_studio_work/sign.ecproj`.
+2. Sample exact position/scale/rotation/opacity at video PTS frames via `craft_bridge.py` (or `ass_motion` action `craft_bridge`, `subcmd: "extract-keyframes"`):
    ```bash
    python3 scripts/craft_bridge.py extract-keyframes \
        --project ~/snap/effectcraft/current/ass_studio_work/sign.ecproj \
        --layer "SignText" \
        --start-s 1.250 --end-s 3.500 --fps 23.976 \
-       --output ~/snap/effectcraft/current/ass_studio_work/track_data.json
+       --output ~/snap/effectcraft/current/ass_studio_work/track_data.json --compact
    ```
 
-### Step 3: Smart Compilation to ASS (`craft_bridge.py`)
+### Step 3: Smart Compilation to ASS (`craft_bridge.py` / `ass_motion`)
 1. **Smooth Trajectories (Piecewise Polynomial)**:
    Compile into chained `\t(t1, t2, \pos(x,y)\frz...)` to avoid hundreds of redundant events and preserve `libass` bitmap cache:
    ```bash
    python3 scripts/craft_bridge.py keyframes-to-ass \
        ~/snap/effectcraft/current/ass_studio_work/track_data.json \
-       --mode t --style Sign_Kanji --text "日本語看板"
+       --mode t --style Sign_Kanji --text "日本語看板" --compact
    ```
 2. **High-Frequency Camera Shake / 3D Homography**:
    Compile to cadence-locked Frame-by-Frame (FBF) with absolute PTS locking so tags never restart:
    ```bash
    python3 scripts/craft_bridge.py keyframes-to-ass \
        ~/snap/effectcraft/current/ass_studio_work/track_data.json \
-       --mode fbf --fps 23.976 --style Sign_Kanji --text "日本語看板"
+       --mode fbf --fps 23.976 --style Sign_Kanji --text "日本語看板" --compact
    ```
 
 ### Step 4: Dual-Diff Verification Loop (Perceptual Critic)
 Never wait for a full episode encode to discover drift. Run 2-tier verification immediately:
 1. **Tier 1 (Motion Model Accuracy)**:
-   Render frame at $t = 2.0\text{s}$ in EffectCraft:
-   ```bash
-   /snap/bin/effectcraft.cli render-frame --time 2.0 --out ~/snap/effectcraft/current/ass_studio_work/ec_ref.png
-   ```
-   Compare `ec_ref.png` against the raw frame with `visual_evidence.py compare`. If difference $> 5\%$, refine tracking/expressions in EffectCraft.
+   Render reference frame at $t = 2.0\text{s}$ directly via **`effectcraft.render_frame`** MCP tool (CLI fallback: `/snap/bin/effectcraft.cli render-frame --time 2.0 --out ~/snap/effectcraft/current/ass_studio_work/ec_ref.png`).
+   Compare `ec_ref.png` against the raw frame with `visual_evidence.py compare` (or `ass_visual` action `compare`). If difference $> 5\%$, refine tracking/expressions in EffectCraft.
 2. **Tier 2 (ASS Compilation Fidelity)**:
-   Render the corresponding ASS frame via `libass_render.py` $\to$ `ass_cand.png`.
-   Compare `ass_cand.png` against `ec_ref.png`. This isolates 100% of tag syntax errors or `libass` interpolation discrepancies.
+   Run `craft_bridge.py render-compare cand.ass --time-s 2.0 --ec-png ~/snap/effectcraft/current/ass_studio_work/ec_ref.png --roi x,y,w,h --output diff_out/ --compact` (or `ass_motion` action `craft_bridge`, `subcmd: "render-compare"`). This renders `cand.ass` via `libass_render.py` and diffs it against `ec_ref.png`, isolating 100% of tag syntax errors or `libass` interpolation discrepancies.
 
 ---
 

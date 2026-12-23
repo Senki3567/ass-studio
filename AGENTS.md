@@ -4,7 +4,7 @@ Pure-Python skill repository for ASS/SSA subtitle editing, typesetting, karaoke,
 
 ## Quick Start
 
-1. Read [SKILL.md](SKILL.md) (< 10 KB) to load the 7 core invariants and route to the exact 1–2 files needed in `references/`.
+1. Read [SKILL.md](SKILL.md) (`<= 16 KB`) for core invariants, MCP triggers, and exact `references/` routes.
 2. Open [references/core/cli-reference.md](references/core/cli-reference.md) only when you need detailed CLI flags.
 3. Prefer `scripts/studio_pipeline.py` with `--compact` (or `ASS_STUDIO_COMPACT=1`) to minimize stdout tokens:
    - `python3 scripts/studio_pipeline.py qc <file.ass> --out-dir <dir> --compact`
@@ -27,5 +27,5 @@ Pure-Python skill repository for ASS/SSA subtitle editing, typesetting, karaoke,
 
 - Env (on failure): `python3 scripts/studio_check.py --probe --compact`
 - Tests: `python3 -m unittest tests/test_skill_hygiene.py -q` (full in `.venv`) · `python3 evals/run_evals.py --compact`
-- Preflight: `bash scripts/sync_skill.sh --dry-run` (`SKILL.md <= 10 KB`, `AGENTS.md <= 2 KB`)
+- Preflight: `bash scripts/sync_skill.sh --dry-run` (`SKILL.md <= 16 KB`, `AGENTS.md <= 2 KB`)
 - Handoff: keep scratch in `work/` (gitignored); leave working tree clean.

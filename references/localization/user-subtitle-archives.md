@@ -13,7 +13,9 @@ This handbook records the local, cloud, and external subtitle archives belonging
     - `Fonts/` subfolder: all `.ttf` / `.otf` fonts used by that title's subtitles.
     - `media_info.json`: detailed statistics on episode count, subtitle tracks, and extracted fonts.
     - `.zip`: full album backup archive (`<GoogleDrive_Album_ID>.zip`).
-- **HTTP API lookup & download (Python / curl)**:
+- **MCP-first lookup (`huggingface` MCP)**:
+  - When `huggingface` MCP is connected in the session, prefer `hf_fs` / `hub_repo_details` on `datasets/CuongBa956/Subtitles` over manual `curl`/HTTP scripts.
+- **HTTP API fallback (Python / curl)**:
   - **Browse directory tree**:
     `https://huggingface.co/api/datasets/CuongBa956/Subtitles/tree/main/<URL_ENCODED_PATH>`
   - **Download raw file directly**:
@@ -38,12 +40,13 @@ Root path: `/media/cuongba956/External/Subtitles/`
 
 ## 3. International Lookup Platforms
 
-- **SeaDex (`releases.moe`)**:
-  - Community index ranking the best anime raw/mux releases.
-  - PocketBase API: `https://releases.moe/api/collections/entries/records?filter=(alID='<AniList_ID>')`
+- **AniList (`anilist` MCP) & SeaDex (`releases.moe`)**:
+  - Use **`anilist` MCP** (`search_anime`, `get_anime`, `get_character`, `get_staff`, `get_studio`) to resolve exact `alID`, character names/genders/relationships (for Vietnamese pronouns/honorifics & `series_bible.json`), and OP/ED credits.
+  - Community index ranking the best anime raw/mux releases via PocketBase API: `https://releases.moe/api/collections/entries/records?filter=(alID='<AniList_ID>')`
 - **Typesetting Subs (`subs.typesetting.cc`)**:
   - Curated archive of high-craft typeset subtitles and complete font packs.
-  - Authenticate via `ASS_STUDIO_SUBS_PASSWORD` or `scripts/typesetting_subs.py login --password <PASS>` (stored in a `600`-permission local config; never commit passwords to the repo).
+  - **MCP-first**: When **`typesetting-subs` MCP** is connected, use `search_anime`, `get_anime_episodes`, `get_episode_subtitles`, and `download_subtitle_file` directly.
+  - **CLI fallback**: Authenticate via `ASS_STUDIO_SUBS_PASSWORD` or `scripts/typesetting_subs.py login --password <PASS>` (stored in a `600`-permission local config; never commit passwords to the repo).
   - Font download endpoint by face ID: `https://subs.typesetting.cc/api/fonts/zip?faces=<FaceID_1>,<FaceID_2>`
 - **Nyaa (`nyaa.si`)**:
   - Public anime BD/WEB raw torrent index.

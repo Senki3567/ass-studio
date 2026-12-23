@@ -1,6 +1,6 @@
 # Offloading Heavy Neural Tasks to Google Colab (`colab_bridge.py`)
 
-Local machines without an NVIDIA GPU run `libass`, `ffmpeg`, `ass_tools.py`, and `studio_pipeline.py` locally. Route all heavy neural workloads through `scripts/colab_bridge.py` via `google-colab-cli` (`colab`).
+Local machines without an NVIDIA GPU run `libass`, `ffmpeg`, `ass_tools.py`, and `studio_pipeline.py` locally. Route all heavy neural workloads through `scripts/colab_bridge.py` (or the `ass_colab` MCP tool) via `google-colab-cli` (`colab`). When an interactive Colab browser/runtime connection is needed and the **`colab-mcp`** server is connected, use `open_colab_browser_connection` to attach cleanly.
 
 ## 1. Quota-Saving Policy (Mandatory Under GPU Rate Limits)
 
