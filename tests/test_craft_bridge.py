@@ -188,6 +188,156 @@ class TestCraftBridge(unittest.TestCase):
             self.assertEqual(p_luma.returncode, 0, p_luma.stderr)
             self.assertTrue(p_luma.stdout.strip().startswith('m '))
 
+    def test_extract_masks_bezier_and_dedupe(self):
+        with tempfile.TemporaryDirectory() as td:
+            masks_json = Path(td) / 'masks.json'
+            out_ass = Path(td) / 'occ.ass'
+            shape_a = {
+                "vertices": [[100.0, 100.0], [200.0, 100.0], [200.0, 200.0]],
+                "inTangents": [[0.0, 0.0], [-20.0, 0.0], [0.0, 0.0]],
+                "outTangents": [[20.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+                "closed": True,
+            }
+            shape_a_jitter = {
+                "vertices": [[100.2, 100.1], [200.1, 100.0], [200.0, 200.2]],
+                "inTangents": [[0.0, 0.0], [-20.0, 0.0], [0.0, 0.0]],
+                "outTangents": [[20.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+                "closed": True,
+            }
+            shape_b = {
+                "vertices": [[140.0, 100.0], [240.0, 100.0], [240.0, 200.0]],
+                "inTangents": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+                "outTangents": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+                "closed": True,
+            }
+            samples = [
+                {"time": 0.0, "masks": [shape_a]},
+                {"time": 0.04, "masks": [shape_a_jitter]},
+                {"time": 0.08, "masks": [shape_b]},
+            ]
+            masks_json.write_text(json.dumps(samples), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'extract-masks',
+                 '--masks-json', str(masks_json), '--dedupe-tol', '0.5',
+                 '--format', 'iclip', '--out', str(out_ass), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            meta = json.loads(proc.stdout)
+            self.assertEqual(meta['raw_frames'], 3)
+            self.assertEqual(meta['deduped_spans'], 2)
+            ass_txt = out_ass.read_text(encoding='utf-8')
+            self.assertIn(r'\iclip(m 100 100 b 120 100 180 100 200 100', ass_txt)
+
+    def test_extract_cornerpin_to_ass3d(self):
+        with tempfile.TemporaryDirectory() as td:
+            pins_json = Path(td) / 'pins.json'
+            out_ass = Path(td) / 'track3d.ass'
+            samples = [
+                {"time": 0.0, "tl": [100, 100], "tr": [300, 100], "br": [320, 220], "bl": [90, 210]},
+                {"time": 0.04, "tl": [104, 102], "tr": [304, 102], "br": [324, 222], "bl": [94, 212]},
+            ]
+            pins_json.write_text(json.dumps(samples), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'extract-cornerpin',
+                 '--pins-json', str(pins_json), '--ref-size', '200', '100',
+                 '--text', 'SIGN', '--out', str(out_ass), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            meta = json.loads(proc.stdout)
+            self.assertEqual(meta['frame_count'], 2)
+            ass_txt = out_ass.read_text(encoding='utf-8')
+            self.assertIn(r'\org(', ass_txt)
+            self.assertIn(r'\frx', ass_txt)
+            self.assertIn('SIGN', ass_txt)
+
+    def test_extract_audio_kfx_beat_peaks_and_fbf(self):
+        with tempfile.TemporaryDirectory() as td:
+            aud_json = Path(td) / 'audio.json'
+            out_t = Path(td) / 'beat_t.ass'
+            out_fbf = Path(td) / 'beat_fbf.ass'
+            samples = [
+                {"time": 0.0, "value": 1.0},
+                {"time": 0.2, "value": 2.0},
+                {"time": 0.5, "value": 10.0},
+                {"time": 0.7, "value": 2.0},
+                {"time": 1.0, "value": 9.5},
+                {"time": 1.2, "value": 1.0},
+            ]
+            aud_json.write_text(json.dumps(samples), encoding='utf-8')
+            p_t = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'extract-audio-kfx',
+                 '--audio-json', str(aud_json), '--mode', 't', '--target', 'both',
+                 '--threshold', '0.7', '--out', str(out_t), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_t.returncode, 0, p_t.stderr)
+            meta_t = json.loads(p_t.stdout)
+            self.assertEqual(meta_t['peak_count'], 2)
+            self.assertIn(r'\t(', out_t.read_text(encoding='utf-8'))
+
+            p_fbf = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'extract-audio-kfx',
+                 '--audio-json', str(aud_json), '--mode', 'fbf', '--target', 'scale',
+                 '--out', str(out_fbf), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fbf.returncode, 0, p_fbf.stderr)
+            meta_fbf = json.loads(p_fbf.stdout)
+            self.assertEqual(meta_fbf['event_count'], 6)
+
+    def test_svg_to_ass_stdin_batch_and_raster_budget(self):
+        svg_xml = '<svg xmlns="http://www.w3.org/2000/svg"><rect x="10" y="10" width="50" height="40" fill="#ff0000"/></svg>'
+        p_stdin = subprocess.run(
+            [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', '-', '--mode', 'layered'],
+            input=svg_xml, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_stdin.returncode, 0, p_stdin.stderr)
+        self.assertIn('Dialogue:', p_stdin.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / 'svgs'
+            out_dir = Path(td) / 'ass_out'
+            in_dir.mkdir()
+            (in_dir / 'ep01.svg').write_text(svg_xml, encoding='utf-8')
+            (in_dir / 'ep02.svg').write_text(svg_xml, encoding='utf-8')
+            p_batch = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass',
+                 '--batch-dir', str(in_dir), '--mode', 'layered', '--out', str(out_dir), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_batch.returncode, 0, p_batch.stderr)
+            meta = json.loads(p_batch.stdout)
+            self.assertEqual(meta['file_count'], 2)
+            self.assertTrue((out_dir / 'ep01.ass').is_file())
+            self.assertTrue((out_dir / 'ep02.ass').is_file())
+
+    def test_font_assist_recipes_and_mcp_dispatch(self):
+        p_rec = subprocess.run(
+            [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'recipe', 'list', '--compact'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_rec.returncode, 0, p_rec.stderr)
+        rec_data = json.loads(p_rec.stdout)
+        self.assertGreaterEqual(len(rec_data['recipes']), 8)
+
+        import ass_studio_mcp
+        mcp_out = json.loads(ass_studio_mcp.dispatch_ass_motion(action='craft_recipe', subcmd='occlusion_roto'))
+        self.assertEqual(mcp_out['status'], 'OK')
+        self.assertEqual(mcp_out['task'], 'occlusion_roto')
+
+        font_cand = Path('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
+        if font_cand.exists():
+            p_fa = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'font-assist', str(font_cand), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fa.returncode, 0, p_fa.stderr)
+            fa_data = json.loads(p_fa.stdout)
+            self.assertEqual(fa_data['vi_required'], 134)
+            self.assertIn('vectorcraft_tier2_workflow', fa_data)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -122,13 +122,22 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
 | App | High-Leverage Pattern | Why It Beats Manual ASS | Bridge Command |
 |---|---|---|---|
 | **VectorCraft** | **Text-on-Path** (curved banners, arched logos, circular seals) → `expandAppearance` | Exact kerning & tangent rotation along arbitrary Béziers (impossible with `\frz` per-char guesswork) | `craft_bridge.py svg-to-ass arc.svg --format drawing` |
-| **VectorCraft** | **Live Blends / Multi-Stop Gradients** → stepped vector strips | Smooth custom gradient fills without hand-computing 20 `\clip` strips | `craft_bridge.py svg-to-ass blend.svg --mode layered --coalesce local` |
-| **VectorCraft** | **`threeD.extrude` (shaded) + `expandAppearance`** | True 3D depth with Vietnamese diacritics intact (never use `threeD.inflate` for metallic chrome; use `sdf_matcap.py`) | `craft_bridge.py svg-to-ass ext3d.svg --mode layered --emit-silhouette` |
-| **VectorCraft** | **Pathfinder Unite** on stacked strokes/glyphs | Produces a single-winding union silhouette for `Ink Clip` & soft contact shadows | `craft_bridge.py svg-to-ass union.svg --format clip` |
-| **PhotoCraft** | **Foreground Alpha Occluder Mask** (hair/hand/prop) | Faster & tighter than clicking 60+ polygon vertices by hand | `craft_bridge.py mask-to-ass occluder.png --format iclip` |
-| **PhotoCraft** | **MatCap Sphere & Cleanplate Prep** | Extracts real scene specular palette directly from the sign plate | `sdf_matcap.py render --matcap file:matcap.png` |
-| **EffectCraft** | **Parent-Child Null Rig** | Move text + border + drop-shadow + highlight layers together from 1 tracked Null; sample each child at PTS | `craft_bridge.py extract-keyframes --layer <Child>` |
-| **EffectCraft** | **ExtendScript Physics** (`overshoot`, `bounce`, `wiggle`) | Authentic anime title/sign bounce without hand-keying 40 `\t` segments | `craft_bridge.py keyframes-to-ass --mode t --strict-linear` |
+| **VectorCraft** | **Precision Logo Trace** (`imageTrace.make` `overlapping` → `recolor.reduce` → `select.object.hairlineSlivers` → `document.compare` → `clipboard.exportSvg`) | Clean seam-free vectors verified by RMSE before ASS export, no Colab GPU needed | `craft_bridge.py svg-to-ass - --mode layered --emit-silhouette` |
+| **VectorCraft** | **Font Tier-2 Vietnamese Patching** (`importFontOutlines` → `fontCoverage` → `suggestKerning` → `exportFont`) | Visual diacritic craft + optical kerning instead of blind FontForge composition | `craft_bridge.py font-assist MyFont.ttf` → `font_vi_qa.py` |
+| **VectorCraft** | **Batch Episodic Signs** (`action.batch` via `datasets`) | 100% consistent title cards / recurring signs across 12–24 episodes | `craft_bridge.py svg-to-ass --batch-dir svgs/ --mode layered --out ass_dir/` |
+| **VectorCraft** | **`threeD.extrude` (shaded) + `recolor.pickTheme`** | True 3D depth with scene-matched palette & Vietnamese diacritics intact (use `sdf_matcap.py` for metallic chrome) | `craft_bridge.py svg-to-ass ext3d.svg --mode layered --emit-silhouette` |
+| **PhotoCraft** | **Foreground Alpha Occluder Mask** & **`edit.fill` (`contentAware`) Cleanplate** | Tight hair/hand cutouts + textured cleanplates for Rec.709 floor sampling | `craft_bridge.py mask-to-ass occluder.png --format iclip` |
+| **EffectCraft** | **Local SAM 2.1 Roto + `layer.autoTrace`** (`roto.model.select` → `roto.stroke` → `roto.propagate` → `layer.autoTrace`) | 100% local animated Bézier occlusion masks (no Colab SAM 2.1 roundtrip) | `craft_bridge.py extract-masks --project comp.ecproj --format iclip --dedupe-tol 0.5` |
+| **EffectCraft** | **Planar Perspective Track** (`track.motion` `perspective` / `ec.distort.ccpowerpin`) | 4-corner perspective lock converted directly to native ASS 3D perspective tags | `craft_bridge.py extract-cornerpin --project comp.ecproj --ref-size 300 120` |
+| **EffectCraft** | **Beat-Reactive Karaoke / KFX** (`keys.audioToKeyframes`) | Automatic beat-synced `\fscx`/`\fscy`/`\blur` pulses from OP/ED audio | `craft_bridge.py extract-audio-kfx --project comp.ecproj --target both --mode t` |
+| **EffectCraft** | **Broadcast Scopes & Parent-Child Null Rigs** (`scopes.analyze` `rec709`, `edit.pasteSvg`, `file.import`) | Exact Rec.709 black/white floor verification + multi-layer sign rigging | `craft_bridge.py extract-keyframes --layer <Child>` |
+
+> **Zero-Token-Bloat Recipe Lookup**: Never dump 260 KB of `command_list` into agent context. Call `python3 scripts/craft_bridge.py recipe list --compact` (or MCP `ass_motion(action="craft_recipe", subcmd="<task>")`) for exact verified MCP command sequences (`occlusion_roto`, `perspective_track`, `logo_trace`, `sign_3d_tracked`, `cleanplate_scopes`, `font_vi_tier2`, `audio_kfx`, `batch_episodic_signs`).
+
+### Cross-App Production Playbooks
+1. **3D/Logo Sign Tracked (`VectorCraft → EffectCraft → ASS`)**: `recolor.pickTheme` + `threeD.extrude` / `imageTrace.make` in VectorCraft → `edit.pasteSvg` into EffectCraft + `track.motion` → `craft_bridge.py svg-to-ass` + `extract-keyframes`.
+2. **Cleanplate + Rec.709 Floor Match (`PhotoCraft → EffectCraft → ASS`)**: `edit.fill` (`contentAware`) in PhotoCraft → `file.import` into EffectCraft + `scopes.analyze` (`waveformLuma`, `rec709`) → `sdf_matcap.py floor-clamp` + `visual_evidence.py mpv-probe`.
+3. **Font Tier-2 Pipeline (`craft_bridge font-assist → VectorCraft → font_vi_qa → font_pack`)**: Audit missing 134 Vietnamese diacritics → refine & kern in VectorCraft → verify in `libass` via `font_vi_qa.py`.
 
 ---
 

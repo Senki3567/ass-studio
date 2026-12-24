@@ -1221,6 +1221,13 @@ def convert_svg_to_layered_ass(
             f"Dialogue: {layer},{start},{end},{style},facet_{idx:03d},0,0,0,,{tags}{drawing}"
         )
 
+    total_bbox_area = sum(_bbox_area(g["union_bbox"]) for g in groups)
+    raster_budget_status = "WARN" if (len(dialogue_lines) > 40 or total_bbox_area > (1920 * 1080 * 4)) else "OK"
+    if raster_budget_status == "WARN":
+        warnings.append(
+            f"libass raster budget warning: {len(dialogue_lines)} events, total bbox area {int(round(total_bbox_area))} px^2"
+        )
+
     silhouette = ""
     if emit_silhouette:
         silhouette = extract_union_silhouette_drawing(shapes)
@@ -1230,6 +1237,8 @@ def convert_svg_to_layered_ass(
         "event_count": len(dialogue_lines),
         "coalesce": coalesce,
         "seam_bord": seam_bord,
+        "total_bbox_area_px2": round(total_bbox_area, 1),
+        "raster_budget_status": raster_budget_status,
         "lines": dialogue_lines,
         "silhouette": silhouette,
         "warnings": warnings,
@@ -1260,14 +1269,112 @@ def _format_ass_document(dialogue_lines: list[str], style: str, play_res: str = 
 
 
 def svg_to_ass_subcommand(args):
-    """Process SVG or VectorCraft exported vector file into ASS drawing, clip, or layered 3D events."""
+    """Process SVG, stdin ('-'), or batch directory from VectorCraft into ASS drawing, clip, or layered 3D events."""
+    batch_dir = getattr(args, "batch_dir", None)
+    if batch_dir:
+        in_dir = Path(batch_dir)
+        if not in_dir.is_dir():
+            print(f"Error: --batch-dir not found: {in_dir}", file=sys.stderr)
+            return 1
+        out_dir = Path(args.out) if getattr(args, "out", None) else in_dir / "ass_out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        svg_files = sorted(in_dir.glob("*.svg"))
+        if not svg_files:
+            print(f"Error: No .svg files found in {in_dir}", file=sys.stderr)
+            return 1
+        bf = _parse_rgb_triplet(getattr(args, "black_floor", None))
+        wf = _parse_rgb_triplet(getattr(args, "white_floor", None))
+        items = []
+        max_events = 0
+        warn_count = 0
+        for sf in svg_files:
+            out_ass = out_dir / f"{sf.stem}.ass"
+            if out_ass.exists() and not getattr(args, "force", False):
+                print(f"Error: Output file already exists (pass --force to overwrite): {out_ass}", file=sys.stderr)
+                return 1
+            if getattr(args, "mode", "single") == "layered":
+                res = convert_svg_to_layered_ass(
+                    str(sf),
+                    scale_x=args.scale_x,
+                    scale_y=args.scale_y,
+                    offset_x=args.offset_x,
+                    offset_y=args.offset_y,
+                    decimals=args.decimals,
+                    normalize_svg=getattr(args, "normalize_svg", False),
+                    coalesce=getattr(args, "coalesce", "local"),
+                    delta_e=getattr(args, "delta_e", 0.02),
+                    max_gap=getattr(args, "max_gap", 80.0),
+                    max_waste_ratio=getattr(args, "max_waste", 2.5),
+                    seam_bord=getattr(args, "seam_bord", 0.35),
+                    black_floor=bf,
+                    white_floor=wf,
+                    emit_silhouette=bool(getattr(args, "emit_silhouette", False)),
+                    style=args.style,
+                    layer=getattr(args, "layer", 0),
+                    start=args.start,
+                    end=args.end,
+                )
+                doc_text = _format_ass_document(
+                    res["lines"],
+                    style=args.style,
+                    play_res=getattr(args, "play_res", "1920x1080"),
+                    silhouette=res["silhouette"],
+                )
+                out_ass.write_text(doc_text, encoding="utf-8")
+                max_events = max(max_events, res["event_count"])
+                if res.get("raster_budget_status") == "WARN":
+                    warn_count += 1
+                items.append({
+                    "svg": sf.name,
+                    "ass": str(out_ass),
+                    "event_count": res["event_count"],
+                    "raster_budget_status": res.get("raster_budget_status", "OK"),
+                })
+            else:
+                res = convert_svg_to_ass(
+                    str(sf),
+                    scale_x=args.scale_x,
+                    scale_y=args.scale_y,
+                    offset_x=args.offset_x,
+                    offset_y=args.offset_y,
+                    decimals=args.decimals,
+                    parser_mode=getattr(args, "parser", "auto"),
+                    normalize_svg=getattr(args, "normalize_svg", False),
+                )
+                pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
+                line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{res['drawing']}{{\\p0}}"
+                out_ass.write_text(
+                    _format_ass_document([line], style=args.style, play_res=getattr(args, "play_res", "1920x1080")),
+                    encoding="utf-8",
+                )
+                max_events = max(max_events, 1)
+                items.append({"svg": sf.name, "ass": str(out_ass), "event_count": 1})
+        aio = _load_agent_io()
+        aio.emit_json({
+            "status": "OK",
+            "batch_dir": str(in_dir),
+            "out_dir": str(out_dir),
+            "file_count": len(items),
+            "max_event_count": max_events,
+            "raster_budget_warnings": warn_count,
+            "items": items,
+        }, compact=bool(getattr(args, "compact", False)))
+        return 0
+
+    svg_input = args.svg_file
+    if svg_input == "-":
+        svg_input = sys.stdin.read()
+        if not svg_input.strip():
+            print("Error: stdin is empty for svg-to-ass -", file=sys.stderr)
+            return 1
+
     mode = getattr(args, "mode", "single")
     if mode == "layered":
         try:
             bf = _parse_rgb_triplet(getattr(args, "black_floor", None))
             wf = _parse_rgb_triplet(getattr(args, "white_floor", None))
             res = convert_svg_to_layered_ass(
-                args.svg_file,
+                svg_input,
                 scale_x=args.scale_x,
                 scale_y=args.scale_y,
                 offset_x=args.offset_x,
@@ -1316,6 +1423,8 @@ def svg_to_ass_subcommand(args):
                 "event_count": res["event_count"],
                 "coalesce": res["coalesce"],
                 "seam_bord": res["seam_bord"],
+                "total_bbox_area_px2": res["total_bbox_area_px2"],
+                "raster_budget_status": res["raster_budget_status"],
                 "has_silhouette": bool(res["silhouette"]),
             }, compact=bool(getattr(args, "compact", False)))
         else:
@@ -1326,7 +1435,7 @@ def svg_to_ass_subcommand(args):
 
     try:
         res = convert_svg_to_ass(
-            args.svg_file,
+            svg_input,
             scale_x=args.scale_x,
             scale_y=args.scale_y,
             offset_x=args.offset_x,
@@ -1356,11 +1465,15 @@ def svg_to_ass_subcommand(args):
     return 0
 
 
+def _find_effectcraft_bin():
+    return _find_binary("effectcraft-cli", "/usr/bin/effectcraft-cli", "/snap/bin/effectcraft.cli", "effectcraft.cli")
+
+
 def extract_keyframes_subcommand(args):
     """Extract layer properties from EffectCraft via ExtendScript CLI."""
-    ec_bin = shutil.which("/snap/bin/effectcraft.cli") or shutil.which("effectcraft.cli")
+    ec_bin = _find_effectcraft_bin()
     if not ec_bin:
-        print("Error: effectcraft.cli not found.", file=sys.stderr)
+        print("Error: effectcraft-cli not found.", file=sys.stderr)
         return 1
 
     script_code = f"""
@@ -1597,12 +1710,12 @@ def render_compare_subcommand(args):
             print(f"Error: EffectCraft reference PNG not found: {ec_png}", file=sys.stderr)
             return 1
     else:
-        ec_bin = shutil.which("/snap/bin/effectcraft.cli") or shutil.which("effectcraft.cli")
+        ec_bin = _find_effectcraft_bin()
         if not ec_bin:
-            print("Error: effectcraft.cli not found and --ec-png was not supplied.", file=sys.stderr)
+            print("Error: effectcraft-cli not found and --ec-png was not supplied.", file=sys.stderr)
             return 1
-        snap_work = get_snap_workdir("effectcraft")
-        ec_png = snap_work / f"ec_ref_{time_ms}ms.png"
+        ref_dir = get_snap_workdir("effectcraft") if "/snap/" in ec_bin else out_dir
+        ec_png = ref_dir / f"ec_ref_{time_ms}ms.png"
         cmd = [ec_bin]
         if args.project:
             cmd.extend(["--project", str(Path(args.project).resolve())])
@@ -1668,6 +1781,737 @@ def render_compare_subcommand(args):
     return 0
 
 
+def _fmt_coord(v: float, decimals: int = 1) -> str:
+    if abs(v - round(v)) < 1e-6:
+        return str(int(round(v)))
+    return f"{v:.{decimals}f}".rstrip("0").rstrip(".")
+
+
+def ae_mask_shape_to_ass(
+    shape: dict,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    decimals: int = 1,
+) -> str:
+    """Convert an EffectCraft/AE Mask Path shape ({vertices, inTangents, outTangents, closed}) to ASS Bezier drawing."""
+    verts = shape.get("vertices") or []
+    if len(verts) < 2:
+        return ""
+    in_t = shape.get("inTangents") or [[0.0, 0.0]] * len(verts)
+    out_t = shape.get("outTangents") or [[0.0, 0.0]] * len(verts)
+    closed = bool(shape.get("closed", True))
+
+    def _pt(xy):
+        return (float(xy[0]) * scale_x + offset_x, float(xy[1]) * scale_y + offset_y)
+
+    def _tan(xy):
+        return (float(xy[0]) * scale_x, float(xy[1]) * scale_y)
+
+    p0 = _pt(verts[0])
+    tokens = ["m", _fmt_coord(p0[0], decimals), _fmt_coord(p0[1], decimals)]
+    n = len(verts)
+    seg_count = n if closed else n - 1
+    last_cmd = "m"
+    for i in range(seg_count):
+        j = (i + 1) % n
+        pa = _pt(verts[i])
+        pb = _pt(verts[j])
+        oa = _tan(out_t[i]) if i < len(out_t) else (0.0, 0.0)
+        ib = _tan(in_t[j]) if j < len(in_t) else (0.0, 0.0)
+        if abs(oa[0]) < 1e-4 and abs(oa[1]) < 1e-4 and abs(ib[0]) < 1e-4 and abs(ib[1]) < 1e-4:
+            if last_cmd != "l":
+                tokens.append("l")
+                last_cmd = "l"
+            tokens.extend([_fmt_coord(pb[0], decimals), _fmt_coord(pb[1], decimals)])
+        else:
+            c1 = (pa[0] + oa[0], pa[1] + oa[1])
+            c2 = (pb[0] + ib[0], pb[1] + ib[1])
+            if last_cmd != "b":
+                tokens.append("b")
+                last_cmd = "b"
+            tokens.extend([
+                _fmt_coord(c1[0], decimals), _fmt_coord(c1[1], decimals),
+                _fmt_coord(c2[0], decimals), _fmt_coord(c2[1], decimals),
+                _fmt_coord(pb[0], decimals), _fmt_coord(pb[1], decimals),
+            ])
+    if closed:
+        tokens.append("c")
+    return " ".join(tokens)
+
+
+def _masks_max_drift(shapes_a: list[dict], shapes_b: list[dict]) -> float:
+    if len(shapes_a) != len(shapes_b):
+        return float("inf")
+    max_d = 0.0
+    for sa, sb in zip(shapes_a, shapes_b):
+        va = sa.get("vertices") or []
+        vb = sb.get("vertices") or []
+        if len(va) != len(vb):
+            return float("inf")
+        for pa, pb in zip(va, vb):
+            d = math.hypot(float(pa[0]) - float(pb[0]), float(pa[1]) - float(pb[1]))
+            if d > max_d:
+                max_d = d
+    return max_d
+
+
+def _run_effectcraft_json_script(project: str | None, script_code: str, demo: bool = False):
+    ec_bin = _find_effectcraft_bin()
+    if not ec_bin:
+        raise FileNotFoundError("effectcraft-cli not found.")
+    cmd = [ec_bin]
+    if demo:
+        cmd.append("--demo")
+    elif project:
+        cmd.extend(["--project", str(Path(project).resolve())])
+    cmd.extend(["script", "--eval", script_code])
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    json_line = None
+    for ln in reversed(lines):
+        if ln.startswith("[") or ln.startswith("{"):
+            json_line = ln
+            break
+    if not json_line:
+        raise RuntimeError(f"EffectCraft script produced no JSON. stderr={proc.stderr.strip()} stdout={proc.stdout.strip()}")
+    data = json.loads(json_line)
+    if isinstance(data, dict) and "error" in data:
+        raise RuntimeError(f"EffectCraft error: {data['error']}")
+    return data
+
+
+def extract_masks_subcommand(args):
+    """Extract animated Bezier Mask Path keyframes (e.g. Roto Brush + layer.autoTrace) into deduped ASS \\iclip/\\clip lines."""
+    if args.masks_json:
+        src = Path(args.masks_json)
+        if not src.is_file():
+            print(f"Error: masks JSON not found: {src}", file=sys.stderr)
+            return 1
+        samples = json.loads(src.read_text(encoding="utf-8"))
+    else:
+        if not args.project and not getattr(args, "demo", False):
+            print("Error: supply either --masks-json or --project for extract-masks.", file=sys.stderr)
+            return 1
+        script_code = f"""
+        var comp = app.project.activeItem;
+        if (!comp && app.project.items.length > 0) {{
+            for (var i = 1; i <= app.project.items.length; i++) {{
+                if (app.project.items[i] instanceof CompItem) {{ comp = app.project.items[i]; break; }}
+            }}
+        }}
+        if (!comp) {{ writeLn(JSON.stringify({{"error": "No composition found"}})); }}
+        else {{
+            var layer = comp.layer({json.dumps(args.layer)}) || comp.layer(1);
+            var masks = layer ? layer.property("Masks") : null;
+            if (!masks || masks.numProperties < 1) {{
+                writeLn(JSON.stringify({{"error": "No Masks found on layer"}}));
+            }} else {{
+                var start = {args.start_s}, end = {args.end_s}, dt = 1.0 / {args.fps};
+                var out = [];
+                for (var t = start; t <= end + 0.0001; t += dt) {{
+                    var shapes = [];
+                    for (var m = 1; m <= masks.numProperties; m++) {{
+                        var mp = masks.property(m).property("Mask Path");
+                        if (mp) {{
+                            var s = mp.valueAtTime(t, false);
+                            shapes.push({{"vertices": s.vertices, "inTangents": s.inTangents, "outTangents": s.outTangents, "closed": s.closed}});
+                        }}
+                    }}
+                    out.push({{"time": parseFloat(t.toFixed(4)), "masks": shapes}});
+                }}
+                writeLn(JSON.stringify(out));
+            }}
+        }}
+        """
+        try:
+            samples = _run_effectcraft_json_script(args.project, script_code, demo=bool(getattr(args, "demo", False)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    if not isinstance(samples, list) or not samples:
+        print("Error: mask samples list is empty.", file=sys.stderr)
+        return 1
+
+    frame_dt = 1.0 / max(1e-3, float(args.fps))
+    spans = []
+    for idx, rec in enumerate(samples):
+        t_start = float(rec.get("time", idx * frame_dt))
+        t_end = float(samples[idx + 1].get("time", t_start + frame_dt)) if idx + 1 < len(samples) else t_start + frame_dt
+        masks = rec.get("masks") if "masks" in rec else ([rec["shape"]] if "shape" in rec else [])
+        if spans and _masks_max_drift(spans[-1]["masks"], masks) <= float(args.dedupe_tol):
+            spans[-1]["t_end"] = t_end
+        else:
+            spans.append({"t_start": t_start, "t_end": t_end, "masks": masks})
+
+    lines = []
+    for sp in spans:
+        drawings = [
+            ae_mask_shape_to_ass(
+                m,
+                scale_x=args.scale_x,
+                scale_y=args.scale_y,
+                offset_x=args.offset_x,
+                offset_y=args.offset_y,
+                decimals=args.decimals,
+            )
+            for m in sp["masks"]
+        ]
+        body = " ".join(d for d in drawings if d)
+        if not body:
+            continue
+        if args.format == "iclip":
+            tag = f"\\iclip({body})"
+        elif args.format == "clip":
+            tag = f"\\clip({body})"
+        else:
+            tag = body
+        if args.format in ("iclip", "clip"):
+            lines.append(
+                f"Dialogue: {args.layer_idx},{_sec_to_ass(sp['t_start'])},{_sec_to_ass(sp['t_end'])},{args.style},,0,0,0,,{{{tag}}}{args.text}"
+            )
+        else:
+            lines.append(
+                f"Dialogue: {args.layer_idx},{_sec_to_ass(sp['t_start'])},{_sec_to_ass(sp['t_end'])},{args.style},,0,0,0,,{{\\an7\\pos(0,0)\\p1}}{body}{{\\p0}}"
+            )
+
+    if args.out:
+        out_p = Path(args.out)
+        if out_p.exists() and not getattr(args, "force", False):
+            print(f"Error: Output file already exists (pass --force to overwrite): {out_p}", file=sys.stderr)
+            return 1
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(_format_ass_document(lines, style=args.style, play_res=args.play_res), encoding="utf-8")
+        aio = _load_agent_io()
+        aio.emit_json({
+            "status": "OK",
+            "output": str(out_p),
+            "raw_frames": len(samples),
+            "deduped_spans": len(lines),
+            "dedupe_tol_px": float(args.dedupe_tol),
+            "format": args.format,
+        }, compact=bool(getattr(args, "compact", False)))
+    else:
+        print("\n".join(lines))
+    return 0
+
+
+def extract_cornerpin_subcommand(args):
+    """Convert EffectCraft 4-corner perspective pin samples (CC Power Pin / Corner Pin) into ASS 3D perspective tags."""
+    if args.pins_json:
+        src = Path(args.pins_json)
+        if not src.is_file():
+            print(f"Error: pins JSON not found: {src}", file=sys.stderr)
+            return 1
+        samples = json.loads(src.read_text(encoding="utf-8"))
+    else:
+        if not args.project and not getattr(args, "demo", False):
+            print("Error: supply either --pins-json or --project for extract-cornerpin.", file=sys.stderr)
+            return 1
+        script_code = f"""
+        var comp = app.project.activeItem;
+        if (!comp && app.project.items.length > 0) {{
+            for (var i = 1; i <= app.project.items.length; i++) {{
+                if (app.project.items[i] instanceof CompItem) {{ comp = app.project.items[i]; break; }}
+            }}
+        }}
+        if (!comp) {{ writeLn(JSON.stringify({{"error": "No composition found"}})); }}
+        else {{
+            var layer = comp.layer({json.dumps(args.layer)}) || comp.layer(1);
+            var fx = layer ? layer.property("Effects") : null;
+            var pin = fx ? (fx.property("CC Power Pin") || fx.property("Corner Pin") || fx.property(1)) : null;
+            if (!pin) {{ writeLn(JSON.stringify({{"error": "No Corner Pin / CC Power Pin effect found"}})); }}
+            else {{
+                var start = {args.start_s}, end = {args.end_s}, dt = 1.0 / {args.fps};
+                var out = [];
+                for (var t = start; t <= end + 0.0001; t += dt) {{
+                    var tl = (pin.property("Top Left") || pin.property("Upper Left")).valueAtTime(t, false);
+                    var tr = (pin.property("Top Right") || pin.property("Upper Right")).valueAtTime(t, false);
+                    var br = (pin.property("Bottom Right") || pin.property("Lower Right")).valueAtTime(t, false);
+                    var bl = (pin.property("Bottom Left") || pin.property("Lower Left")).valueAtTime(t, false);
+                    out.push({{"time": parseFloat(t.toFixed(4)), "tl": [tl[0], tl[1]], "tr": [tr[0], tr[1]], "br": [br[0], br[1]], "bl": [bl[0], bl[1]]}});
+                }}
+                writeLn(JSON.stringify(out));
+            }}
+        }}
+        """
+        try:
+            samples = _run_effectcraft_json_script(args.project, script_code, demo=bool(getattr(args, "demo", False)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    if not isinstance(samples, list) or not samples:
+        print("Error: corner-pin samples list is empty.", file=sys.stderr)
+        return 1
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import motion_studio
+    except ImportError:
+        motion_studio = None
+
+    def _solve_quad_pure_python(quad_pts, rw, rh, cam_d):
+        tl, tr, br, bl = quad_pts
+        ox = (tl[0] + tr[0] + br[0] + bl[0]) * 0.25
+        oy = (tl[1] + tr[1] + br[1] + bl[1]) * 0.25
+        top_vec = (tr[0] - tl[0], tr[1] - tl[1])
+        bot_vec = (br[0] - bl[0], br[1] - bl[1])
+        left_vec = (bl[0] - tl[0], bl[1] - tl[1])
+        right_vec = (br[0] - tr[0], br[1] - tr[1])
+        avg_w = 0.5 * (math.hypot(*top_vec) + math.hypot(*bot_vec))
+        avg_h = 0.5 * (math.hypot(*left_vec) + math.hypot(*right_vec))
+        frz = -math.degrees(math.atan2(0.5 * (top_vec[1] + bot_vec[1]), 0.5 * (top_vec[0] + bot_vec[0])))
+        lh, rh_len = max(1e-6, math.hypot(*left_vec)), max(1e-6, math.hypot(*right_vec))
+        tw, bw = max(1e-6, math.hypot(*top_vec)), max(1e-6, math.hypot(*bot_vec))
+        fry = math.degrees(math.atan2((rh_len - lh) * cam_d / max(1.0, avg_w), cam_d))
+        frx = math.degrees(math.atan2((bw - tw) * cam_d / max(1.0, avg_h), cam_d))
+        sx = (avg_w / max(1e-6, rw)) * 100.0
+        sy = (avg_h / max(1e-6, rh)) * 100.0
+        dot = top_vec[0] * left_vec[0] + top_vec[1] * left_vec[1]
+        cross = top_vec[0] * left_vec[1] - top_vec[1] * left_vec[0]
+        fax = (dot / cross) if abs(cross) > 1e-6 else 0.0
+        tag_str = (
+            f"\\an7\\pos({tl[0]:.2f},{tl[1]:.2f})\\org({ox:.2f},{oy:.2f})"
+            f"\\fscx{sx:.2f}\\fscy{sy:.2f}\\fax{fax:.4f}"
+            f"\\frx{frx:.2f}\\fry{fry:.2f}\\frz{frz:.2f}"
+        )
+        return {"ass_tag_block": "{" + tag_str + "}", "z_plane_residual": 0.0}
+
+    frame_dt = 1.0 / max(1e-3, float(args.fps))
+    ref_w, ref_h = float(args.ref_size[0]), float(args.ref_size[1])
+    lines = []
+    max_residual = 0.0
+    solver_backend = "motion_studio"
+    for idx, rec in enumerate(samples):
+        t_start = float(rec.get("time", idx * frame_dt))
+        t_end = float(samples[idx + 1].get("time", t_start + frame_dt)) if idx + 1 < len(samples) else t_start + frame_dt
+        if "quad" in rec and len(rec["quad"]) == 8:
+            q_flat = [float(v) for v in rec["quad"]]
+            quad = [q_flat[0:2], q_flat[2:4], q_flat[4:6], q_flat[6:8]]
+        else:
+            quad = [
+                [float(rec["tl"][0]), float(rec["tl"][1])],
+                [float(rec["tr"][0]), float(rec["tr"][1])],
+                [float(rec["br"][0]), float(rec["br"][1])],
+                [float(rec["bl"][0]), float(rec["bl"][1])],
+            ]
+        try:
+            if motion_studio is None:
+                raise ImportError("motion_studio unavailable")
+            solved = motion_studio.solve_ass_perspective_quad(
+                quad,
+                ref_w=ref_w,
+                ref_h=ref_h,
+                camera_dist=float(args.camera_dist),
+                org_mode=args.org_mode,
+            )
+        except (ValueError, ImportError):
+            solver_backend = "pure_python_fallback"
+            solved = _solve_quad_pure_python(quad, ref_w, ref_h, float(args.camera_dist))
+        max_residual = max(max_residual, float(solved.get("z_plane_residual", 0.0)))
+        lines.append(
+            f"Dialogue: {args.layer_idx},{_sec_to_ass(t_start)},{_sec_to_ass(t_end)},{args.style},,0,0,0,,{solved['ass_tag_block']}{args.text}"
+        )
+
+    if args.out:
+        out_p = Path(args.out)
+        if out_p.exists() and not getattr(args, "force", False):
+            print(f"Error: Output file already exists (pass --force to overwrite): {out_p}", file=sys.stderr)
+            return 1
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(_format_ass_document(lines, style=args.style, play_res=args.play_res), encoding="utf-8")
+        aio = _load_agent_io()
+        aio.emit_json({
+            "status": "OK",
+            "output": str(out_p),
+            "frame_count": len(lines),
+            "max_z_plane_residual": round(max_residual, 6),
+            "org_mode": args.org_mode,
+            "solver_backend": solver_backend,
+        }, compact=bool(getattr(args, "compact", False)))
+    else:
+        print("\n".join(lines))
+    return 0
+
+
+def extract_audio_kfx_subcommand(args):
+    """Compile EffectCraft keys.audioToKeyframes amplitude data into beat-reactive ASS KFX tags."""
+    if args.audio_json:
+        src = Path(args.audio_json)
+        if not src.is_file():
+            print(f"Error: audio JSON not found: {src}", file=sys.stderr)
+            return 1
+        samples = json.loads(src.read_text(encoding="utf-8"))
+    else:
+        if not args.project and not getattr(args, "demo", False):
+            print("Error: supply either --audio-json or --project for extract-audio-kfx.", file=sys.stderr)
+            return 1
+        script_code = f"""
+        var comp = app.project.activeItem;
+        if (!comp && app.project.items.length > 0) {{
+            for (var i = 1; i <= app.project.items.length; i++) {{
+                if (app.project.items[i] instanceof CompItem) {{ comp = app.project.items[i]; break; }}
+            }}
+        }}
+        if (!comp) {{ writeLn(JSON.stringify({{"error": "No composition found"}})); }}
+        else {{
+            var layer = comp.layer({json.dumps(args.layer)}) || comp.layer("Audio Amplitude");
+            var fx = layer ? layer.property("Effects") : null;
+            var both = fx ? (fx.property("Both Channels") || fx.property(1)) : null;
+            var slider = both ? both.property("Slider") : null;
+            if (!slider) {{ writeLn(JSON.stringify({{"error": "Audio Amplitude Both Channels slider not found"}})); }}
+            else {{
+                var start = {args.start_s}, end = {args.end_s}, dt = 1.0 / {args.fps};
+                var out = [];
+                for (var t = start; t <= end + 0.0001; t += dt) {{
+                    out.push({{"time": parseFloat(t.toFixed(4)), "value": parseFloat(slider.valueAtTime(t, false).toFixed(4))}});
+                }}
+                writeLn(JSON.stringify(out));
+            }}
+        }}
+        """
+        try:
+            samples = _run_effectcraft_json_script(args.project, script_code, demo=bool(getattr(args, "demo", False)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    if not isinstance(samples, list) or len(samples) < 2:
+        print("Error: audio samples must contain at least 2 points.", file=sys.stderr)
+        return 1
+
+    times = [float(s.get("time", 0.0)) for s in samples]
+    vals = [float(s.get("value", s.get("both", 0.0))) for s in samples]
+    v_lo = min(vals) if args.floor is None else float(args.floor)
+    v_hi = max(vals) if args.ceil is None else float(args.ceil)
+    span = max(1e-9, v_hi - v_lo)
+    norm = [max(0.0, min(1.0, (v - v_lo) / span)) for v in vals]
+
+    def _tag_for_level(lvl: float) -> str:
+        parts = []
+        if args.target in ("scale", "both"):
+            sc = args.base_scale + lvl * (args.peak_scale - args.base_scale)
+            parts.append(f"\\fscx{sc:.1f}\\fscy{sc:.1f}")
+        if args.target in ("blur", "both"):
+            bl = args.base_blur + lvl * (args.peak_blur - args.base_blur)
+            parts.append(f"\\blur{bl:.2f}")
+        if args.target == "alpha":
+            al = int(round((1.0 - lvl) * 160))
+            parts.append(f"\\alpha&H{al:02X}&")
+        return "".join(parts)
+
+    peaks_ms = []
+    if args.mode == "fbf":
+        frame_dt = 1.0 / max(1e-3, float(args.fps))
+        lines = []
+        for i in range(len(samples)):
+            t1 = times[i]
+            t2 = times[i + 1] if i + 1 < len(samples) else t1 + frame_dt
+            lines.append(
+                f"Dialogue: {args.layer_idx},{_sec_to_ass(t1)},{_sec_to_ass(t2)},{args.style},,0,0,0,,{{{_tag_for_level(norm[i])}}}{args.text}"
+            )
+    else:
+        t0 = times[0]
+        t_end = times[-1]
+        min_gap = int(args.min_gap_ms)
+        last_peak = -10**9
+        for i in range(len(norm)):
+            is_local_max = (i == 0 or norm[i] >= norm[i - 1]) and (i == len(norm) - 1 or norm[i] >= norm[i + 1])
+            if is_local_max and norm[i] >= float(args.threshold):
+                rel_ms = int(round((times[i] - t0) * 1000))
+                if rel_ms - last_peak >= min_gap:
+                    peaks_ms.append(rel_ms)
+                    last_peak = rel_ms
+        base_tag = _tag_for_level(0.0)
+        peak_tag = _tag_for_level(1.0)
+        t_segs = []
+        for pm in peaks_ms:
+            a0 = max(0, pm - int(args.attack_ms))
+            d1 = pm + int(args.decay_ms)
+            t_segs.append(f"\\t({a0},{pm},{peak_tag})\\t({pm},{d1},{base_tag})")
+        lines = [
+            f"Dialogue: {args.layer_idx},{_sec_to_ass(t0)},{_sec_to_ass(t_end)},{args.style},,0,0,0,,{{{base_tag}{''.join(t_segs)}}}{args.text}"
+        ]
+
+    if args.out:
+        out_p = Path(args.out)
+        if out_p.exists() and not getattr(args, "force", False):
+            print(f"Error: Output file already exists (pass --force to overwrite): {out_p}", file=sys.stderr)
+            return 1
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(_format_ass_document(lines, style=args.style, play_res=args.play_res), encoding="utf-8")
+        aio = _load_agent_io()
+        aio.emit_json({
+            "status": "OK",
+            "output": str(out_p),
+            "mode": args.mode,
+            "target": args.target,
+            "sample_count": len(samples),
+            "peak_count": len(peaks_ms),
+            "peaks_ms": peaks_ms,
+            "event_count": len(lines),
+        }, compact=bool(getattr(args, "compact", False)))
+    else:
+        print("\n".join(lines))
+    return 0
+
+
+VI_REQUIRED_CHARS = (
+    "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ"
+    "ÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴĐ"
+)
+
+
+def _read_ttf_cmap_codepoints(font_p: Path) -> set[int]:
+    """Read Unicode codepoints from a TTF/OTF font using fontTools if available, else pure-Python cmap parser."""
+    try:
+        from fontTools.ttLib import TTFont
+        tt = TTFont(str(font_p), fontNumber=0)
+        try:
+            return set((tt.getBestCmap() or {}).keys())
+        finally:
+            tt.close()
+    except ImportError:
+        pass
+    import struct
+    data = font_p.read_bytes()
+    if len(data) < 12:
+        return set()
+    sfnt_off = 0
+    if data[:4] == b"ttcf":
+        sfnt_off = struct.unpack_from(">I", data, 12)[0]
+    num_tables = struct.unpack_from(">H", data, sfnt_off + 4)[0]
+    cmap_off = None
+    for i in range(num_tables):
+        rec_off = sfnt_off + 12 + i * 16
+        if data[rec_off : rec_off + 4] == b"cmap":
+            cmap_off = struct.unpack_from(">I", data, rec_off + 8)[0]
+            break
+    if cmap_off is None:
+        return set()
+    num_sub = struct.unpack_from(">H", data, cmap_off + 2)[0]
+    cps: set[int] = set()
+    for i in range(num_sub):
+        sub_rec = cmap_off + 4 + i * 8
+        plat, enc, rel_off = struct.unpack_from(">HHI", data, sub_rec)
+        if plat not in (0, 3):
+            continue
+        st = cmap_off + rel_off
+        fmt = struct.unpack_from(">H", data, st)[0]
+        if fmt == 4:
+            seg_count = struct.unpack_from(">H", data, st + 6)[0] // 2
+            end_off = st + 14
+            start_off = end_off + seg_count * 2 + 2
+            delta_off = start_off + seg_count * 2
+            range_off = delta_off + seg_count * 2
+            for s in range(seg_count):
+                end_c = struct.unpack_from(">H", data, end_off + s * 2)[0]
+                start_c = struct.unpack_from(">H", data, start_off + s * 2)[0]
+                if start_c == 0xFFFF:
+                    continue
+                delta = struct.unpack_from(">h", data, delta_off + s * 2)[0]
+                ro = struct.unpack_from(">H", data, range_off + s * 2)[0]
+                for cp in range(start_c, end_c + 1):
+                    if ro == 0:
+                        gid = (cp + delta) & 0xFFFF
+                    else:
+                        g_pos = range_off + s * 2 + ro + (cp - start_c) * 2
+                        gid = struct.unpack_from(">H", data, g_pos)[0] if g_pos + 2 <= len(data) else 0
+                    if gid != 0:
+                        cps.add(cp)
+        elif fmt == 12:
+            n_groups = struct.unpack_from(">I", data, st + 12)[0]
+            for g in range(n_groups):
+                sc, ec, sg = struct.unpack_from(">III", data, st + 16 + g * 12)
+                if sg != 0:
+                    for cp in range(sc, min(ec + 1, 0x110000)):
+                        cps.add(cp)
+    return cps
+
+
+def font_assist_subcommand(args):
+    """Audit Vietnamese glyph coverage of a TTF/OTF font and emit a VectorCraft Font Tier-2 MCP recipe."""
+    font_p = Path(args.font).resolve()
+    if not font_p.is_file():
+        print(f"Error: font file not found: {font_p}", file=sys.stderr)
+        return 1
+    cmap = _read_ttf_cmap_codepoints(font_p)
+
+    present = [ch for ch in VI_REQUIRED_CHARS if ord(ch) in cmap]
+    missing = [ch for ch in VI_REQUIRED_CHARS if ord(ch) not in cmap]
+    out_font = str(Path(args.out_font).resolve()) if args.out_font else str(font_p.with_name(f"{font_p.stem}_VI.ttf"))
+    coverage_pct = round(100.0 * len(present) / len(VI_REQUIRED_CHARS), 2)
+
+    payload = {
+        "status": "COMPLETE" if not missing else "NEEDS_VI_PATCH",
+        "font": str(font_p),
+        "vi_required": len(VI_REQUIRED_CHARS),
+        "vi_present": len(present),
+        "vi_missing_count": len(missing),
+        "coverage_pct": coverage_pct,
+        "missing_chars": "".join(missing),
+        "vectorcraft_tier2_workflow": [
+            {
+                "step": 1,
+                "mcp_tool": "vectorcraft.command_run",
+                "command": "document.importFontOutlines",
+                "args": {"path": str(font_p), "limit": 256},
+                "note": "Import base Latin glyphs + metrics/bearings into VectorCraft font artboards.",
+            },
+            {
+                "step": 2,
+                "mcp_tool": "vectorcraft.command_run",
+                "command": "document.fontCoverage",
+                "args": {},
+                "note": "Confirm active glyph set and add missing Vietnamese precomposed diacritic artboards.",
+            },
+            {
+                "step": 3,
+                "mcp_tool": "vectorcraft.command_run",
+                "command": "document.suggestKerning",
+                "args": {},
+                "note": "Auto-generate optical kerning pairs (refine with document.groupKerning if needed).",
+            },
+            {
+                "step": 4,
+                "mcp_tool": "vectorcraft.command_run",
+                "command": "document.exportFont",
+                "args": {"path": out_font, "format": "ttf"},
+                "note": "Export patched Vietnamese font.",
+            },
+            {
+                "step": 5,
+                "cli_verify": f"python3 scripts/font_vi_qa.py --font {out_font} --compact",
+                "note": "Verify all 134 Vietnamese diacritics render cleanly in libass before muxing.",
+            },
+        ],
+    }
+    aio = _load_agent_io()
+    aio.emit_json(payload, compact=bool(getattr(args, "compact", False)))
+    return 0
+
+
+CRAFT_RECIPES = {
+    "occlusion_roto": {
+        "title": "Local Foreground Occlusion Mask (EffectCraft SAM 2.1 Roto -> ASS \\iclip)",
+        "apps": ["effectcraft"],
+        "mcp_steps": [
+            {"tool": "effectcraft.command_run", "command": "roto.model.select", "args": {"model": "sam2.1-hiera-small"}},
+            {"tool": "effectcraft.command_run", "command": "roto.stroke", "args": {"layer": "<video_layer>", "mode": "foreground", "points": [[640, 360]]}},
+            {"tool": "effectcraft.command_run", "command": "roto.propagate", "args": {"direction": "both"}},
+            {"tool": "effectcraft.command_run", "command": "layer.autoTrace", "args": {"timeSpan": "workArea", "channel": "alpha", "tolerance": 1.5, "minimumArea": 16}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py extract-masks --project <comp.ecproj> --layer <video_layer> --start-s 0 --end-s 3 --fps 23.976 --format iclip --dedupe-tol 0.5 --out occ.ass --compact",
+        "qa_gate": "python3 scripts/libass_render.py occ.ass --times 0.5,1.5,2.5 --out-dir qa_occ/ --compact",
+    },
+    "perspective_track": {
+        "title": "Planar Perspective Sign Track (EffectCraft Corner/Power Pin -> ASS 3D Tags)",
+        "apps": ["effectcraft"],
+        "mcp_steps": [
+            {"tool": "effectcraft.command_run", "command": "track.motion", "args": {"type": "perspective", "layer": "<video_layer>"}},
+            {"tool": "effectcraft.command_run", "command": "track.analyze", "args": {"direction": "forward"}},
+            {"tool": "effectcraft.command_run", "command": "track.apply", "args": {"target": "<sign_layer>", "effect": "ec.distort.ccpowerpin"}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py extract-cornerpin --project <comp.ecproj> --layer <sign_layer> --ref-size 300 120 --text 'BIỂN HIỆU' --out tracked_3d.ass --compact",
+        "qa_gate": "python3 scripts/craft_bridge.py render-compare tracked_3d.ass --time-s 1.0 --project <comp.ecproj> --roi x,y,w,h --output diff_3d/ --compact",
+    },
+    "logo_trace": {
+        "title": "Precision Logo / Emblem Vector Trace (VectorCraft -> RMSE Diff -> Layered ASS)",
+        "apps": ["vectorcraft"],
+        "mcp_steps": [
+            {"tool": "vectorcraft.open_file", "args": {"path": "<crop.png>"}},
+            {"tool": "vectorcraft.command_run", "command": "imageTrace.make", "args": {"method": "overlapping", "palette": "Limited", "colors": 12, "ignoreWhite": True}},
+            {"tool": "vectorcraft.command_run", "command": "recolor.reduce", "args": {"colors": 12}},
+            {"tool": "vectorcraft.command_run", "command": "select.object.hairlineSlivers", "args": {"delete": True}},
+            {"tool": "vectorcraft.command_run", "command": "document.compare", "args": {"referencePath": "<crop.png>"}},
+            {"tool": "vectorcraft.command_run", "command": "clipboard.exportSvg", "args": {}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py svg-to-ass - --mode layered --coalesce local --seam-bord 0.35 --emit-silhouette --out logo.ass --compact",
+        "qa_gate": "python3 scripts/libass_render.py logo.ass --times 1.0 --size 1920x1080 --out-dir qa_logo/ --compact",
+    },
+    "sign_3d_tracked": {
+        "title": "Cross-App 3D Sign with Scene Palette & Tracking (VectorCraft -> EffectCraft -> ASS)",
+        "apps": ["vectorcraft", "effectcraft"],
+        "mcp_steps": [
+            {"tool": "vectorcraft.command_run", "command": "recolor.pickTheme", "args": {"source": "<frame.png>"}},
+            {"tool": "vectorcraft.command_run", "command": "threeD.extrude", "args": {"render": {"mode": "shaded"}, "expandVisibleOnly": True}},
+            {"tool": "vectorcraft.command_run", "command": "effect.expandAppearance", "args": {}},
+            {"tool": "effectcraft.command_run", "command": "edit.pasteSvg", "args": {"svg": "<exported_svg>"}},
+            {"tool": "effectcraft.command_run", "command": "track.motion", "args": {"type": "transform"}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py svg-to-ass sign3d.svg --mode layered --black-floor R,G,B --white-floor R,G,B --emit-silhouette --out sign3d.ass --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py compare raw_frame.png burned_frame.png --roi x,y,w,h --output qa_3d/ --compact",
+    },
+    "cleanplate_scopes": {
+        "title": "Cleanplate + Broadcast Rec.709 Floor Calibration (PhotoCraft -> EffectCraft Scopes -> ASS)",
+        "apps": ["photocraft", "effectcraft"],
+        "mcp_steps": [
+            {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
+            {"tool": "photocraft.command_run", "command": "edit.fill", "args": {"contents": "contentAware"}},
+            {"tool": "photocraft.doc_export", "args": {"path": "<cleanplate.png>"}},
+            {"tool": "effectcraft.command_run", "command": "file.import", "args": {"path": "<cleanplate.png>"}},
+            {"tool": "effectcraft.command_run", "command": "scopes.analyze", "args": {"scope": "waveformLuma", "standard": "rec709"}},
+        ],
+        "bridge_cmd": "python3 scripts/sdf_matcap.py floor-clamp sign.ass --black-floor R,G,B --white-floor R,G,B --out sign_matched.ass --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py mpv-probe sign_matched.ass --video <video.mkv> --times 1.0 --roi x,y,w,h --compact",
+    },
+    "font_vi_tier2": {
+        "title": "Tier-2 Vietnamese Font Localization (font-assist -> VectorCraft Font Engine -> font_vi_qa)",
+        "apps": ["vectorcraft"],
+        "mcp_steps": [
+            {"tool": "vectorcraft.command_run", "command": "document.importFontOutlines", "args": {"path": "<source.ttf>", "limit": 256}},
+            {"tool": "vectorcraft.command_run", "command": "document.fontCoverage", "args": {}},
+            {"tool": "vectorcraft.command_run", "command": "document.suggestKerning", "args": {}},
+            {"tool": "vectorcraft.command_run", "command": "document.exportFont", "args": {"path": "<source_VI.ttf>", "format": "ttf"}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py font-assist <source.ttf> --out-font <source_VI.ttf> --compact",
+        "qa_gate": "python3 scripts/font_vi_qa.py --font <source_VI.ttf> --compact",
+    },
+    "audio_kfx": {
+        "title": "Beat-Reactive Karaoke / KFX Pulse (EffectCraft Audio-to-Keyframes -> ASS \\t / FBF)",
+        "apps": ["effectcraft"],
+        "mcp_steps": [
+            {"tool": "effectcraft.command_run", "command": "file.import", "args": {"path": "<op_audio.wav>"}},
+            {"tool": "effectcraft.command_run", "command": "keys.audioToKeyframes", "args": {}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py extract-audio-kfx --project <comp.ecproj> --target both --mode t --threshold 0.65 --text 'Lyric' --out kfx_beat.ass --compact",
+        "qa_gate": "python3 scripts/kfx_inspect.py kfx_beat.ass --compact",
+    },
+    "batch_episodic_signs": {
+        "title": "Batch Episodic Title Cards & Recurring Signs (VectorCraft Datasets -> Batch ASS)",
+        "apps": ["vectorcraft"],
+        "mcp_steps": [
+            {"tool": "vectorcraft.command_run", "command": "action.batch", "args": {"source": "datasets", "exportDir": "<svgs_dir>"}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py svg-to-ass --batch-dir <svgs_dir> --mode layered --out <ass_dir> --compact",
+        "qa_gate": "python3 scripts/studio_pipeline.py series-qc <ass_dir>/*.ass --compact",
+    },
+}
+
+
+def recipe_subcommand(args):
+    """Emit structured ArtCraft MCP workflow recipes without loading full app command catalogs."""
+    aio = _load_agent_io()
+    task = getattr(args, "task", "list")
+    if task == "list":
+        summary = [
+            {"task": k, "title": v["title"], "apps": v["apps"]}
+            for k, v in CRAFT_RECIPES.items()
+        ]
+        aio.emit_json({"status": "OK", "recipes": summary}, compact=bool(getattr(args, "compact", False)))
+        return 0
+    if task not in CRAFT_RECIPES:
+        print(f"Error: unknown recipe {task!r}; valid tasks: {', '.join(CRAFT_RECIPES.keys())}", file=sys.stderr)
+        return 1
+    aio.emit_json({"status": "OK", "task": task, **CRAFT_RECIPES[task]}, compact=bool(getattr(args, "compact", False)))
+    return 0
+
+
 def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -1713,8 +2557,9 @@ def main(argv=None):
     subparsers.add_parser("check", help="Verify tool binaries and sandbox paths")
 
     # svg-to-ass
-    p_svg = subparsers.add_parser("svg-to-ass", help="Convert SVG path to ASS drawing, clip, or layered 3D events")
-    p_svg.add_argument("svg_file", help="Path to SVG file or raw path string")
+    p_svg = subparsers.add_parser("svg-to-ass", help="Convert SVG file, stdin ('-'), or --batch-dir into ASS drawing, clip, or layered 3D events")
+    p_svg.add_argument("svg_file", nargs="?", default="", help="Path to SVG file, raw path string, or '-' for stdin (omit with --batch-dir)")
+    p_svg.add_argument("--batch-dir", help="Compile all *.svg files in directory (e.g. VectorCraft action.batch) into --out directory")
     p_svg.add_argument("--mode", choices=["single", "layered"], default="single", help="single monochrome drawing or layered multi-color 3D events")
     p_svg.add_argument("--coalesce", choices=["local", "global", "consecutive", "none"], default="local", help="OKLab coalescing mode for --mode layered (default: local)")
     p_svg.add_argument("--delta-e", type=float, default=0.02, help="OKLab Delta-E merge threshold for --mode layered (default: 0.02)")
@@ -1724,8 +2569,8 @@ def main(argv=None):
     p_svg.add_argument("--black-floor", help="Clamp darks to plate black floor R,G,B or #RRGGBB")
     p_svg.add_argument("--white-floor", help="Clamp highlights to plate white floor R,G,B or #RRGGBB")
     p_svg.add_argument("--emit-silhouette", action="store_true", help="Emit clean single-winding union silhouette Comment for Ink Clip/Contact Shadow")
-    p_svg.add_argument("--out", help="Write full .ass document to file (used with --mode layered)")
-    p_svg.add_argument("--force", action="store_true", help="Overwrite existing --out file")
+    p_svg.add_argument("--out", help="Write full .ass document to file (or output directory with --batch-dir)")
+    p_svg.add_argument("--force", action="store_true", help="Overwrite existing --out file(s)")
     p_svg.add_argument("--play-res", default="1920x1080", help="PlayRes WIDTHxHEIGHT when writing --out (default: 1920x1080)")
     p_svg.add_argument("--layer", type=int, default=0, help="ASS Layer for layered events (default: 0)")
     p_svg.add_argument("--scale-x", type=float, default=1.0)
@@ -1770,6 +2615,85 @@ def main(argv=None):
     p_ext.add_argument("--fps", type=float, default=23.976, help="Sampling FPS")
     p_ext.add_argument("--output", required=True, help="Output JSON path")
 
+    # extract-masks (Phase 1: EffectCraft Roto/AutoTrace Bezier Mask -> ASS \iclip/\clip)
+    p_em = subparsers.add_parser("extract-masks", help="Convert EffectCraft Bezier Mask Path keyframes (Roto/AutoTrace) into deduped ASS \\iclip/\\clip lines")
+    p_em.add_argument("--masks-json", help="Pre-extracted mask keyframes JSON file")
+    p_em.add_argument("--project", help="EffectCraft .ecproj file (live ExtendScript extraction)")
+    p_em.add_argument("--demo", action="store_true", help="Use built-in EffectCraft demo project")
+    p_em.add_argument("--layer", default="1", help="Layer name or 1-based index")
+    p_em.add_argument("--start-s", type=float, default=0.0)
+    p_em.add_argument("--end-s", type=float, default=2.0)
+    p_em.add_argument("--fps", type=float, default=23.976)
+    p_em.add_argument("--dedupe-tol", type=float, default=0.5, help="Merge consecutive frames when max vertex drift <= px (default: 0.5)")
+    p_em.add_argument("--scale-x", type=float, default=1.0)
+    p_em.add_argument("--scale-y", type=float, default=1.0)
+    p_em.add_argument("--offset-x", type=float, default=0.0)
+    p_em.add_argument("--offset-y", type=float, default=0.0)
+    p_em.add_argument("--decimals", type=int, default=1)
+    p_em.add_argument("--format", choices=["iclip", "clip", "drawing"], default="iclip")
+    p_em.add_argument("--style", default="Sign_Occluded")
+    p_em.add_argument("--text", default="TYPESET_SIGN")
+    p_em.add_argument("--layer-idx", type=int, default=0)
+    p_em.add_argument("--play-res", default="1920x1080")
+    p_em.add_argument("--out", help="Output .ass file path")
+    p_em.add_argument("--force", action="store_true")
+
+    # extract-cornerpin (Phase 1: EffectCraft CC Power Pin / Corner Pin -> ASS 3D perspective)
+    p_cp = subparsers.add_parser("extract-cornerpin", help="Convert EffectCraft 4-corner perspective pin samples into ASS 3D perspective tags")
+    p_cp.add_argument("--pins-json", help="Pre-extracted 4-corner pin JSON file")
+    p_cp.add_argument("--project", help="EffectCraft .ecproj file (live ExtendScript extraction)")
+    p_cp.add_argument("--demo", action="store_true")
+    p_cp.add_argument("--layer", default="1")
+    p_cp.add_argument("--start-s", type=float, default=0.0)
+    p_cp.add_argument("--end-s", type=float, default=2.0)
+    p_cp.add_argument("--fps", type=float, default=23.976)
+    p_cp.add_argument("--ref-size", nargs=2, type=float, default=[200.0, 100.0], metavar=("W", "H"))
+    p_cp.add_argument("--camera-dist", type=float, default=312.5)
+    p_cp.add_argument("--org-mode", choices=["center", "zero_fax", "custom"], default="zero_fax")
+    p_cp.add_argument("--style", default="Sign_3D_Track")
+    p_cp.add_argument("--text", default="TYPESET_SIGN")
+    p_cp.add_argument("--layer-idx", type=int, default=0)
+    p_cp.add_argument("--play-res", default="1920x1080")
+    p_cp.add_argument("--out", help="Output .ass file path")
+    p_cp.add_argument("--force", action="store_true")
+
+    # extract-audio-kfx (Phase 1: EffectCraft keys.audioToKeyframes -> ASS beat-reactive KFX)
+    p_ak = subparsers.add_parser("extract-audio-kfx", help="Compile EffectCraft audio-to-keyframes amplitude into beat-reactive ASS KFX")
+    p_ak.add_argument("--audio-json", help="Pre-extracted audio amplitude JSON file")
+    p_ak.add_argument("--project", help="EffectCraft .ecproj file (live ExtendScript extraction)")
+    p_ak.add_argument("--demo", action="store_true")
+    p_ak.add_argument("--layer", default="Audio Amplitude")
+    p_ak.add_argument("--start-s", type=float, default=0.0)
+    p_ak.add_argument("--end-s", type=float, default=5.0)
+    p_ak.add_argument("--fps", type=float, default=23.976)
+    p_ak.add_argument("--mode", choices=["t", "fbf"], default="t")
+    p_ak.add_argument("--target", choices=["scale", "blur", "alpha", "both"], default="both")
+    p_ak.add_argument("--threshold", type=float, default=0.65, help="Normalized peak threshold 0..1 for --mode t (default: 0.65)")
+    p_ak.add_argument("--min-gap-ms", type=int, default=180, help="Minimum ms between detected beat peaks (default: 180)")
+    p_ak.add_argument("--attack-ms", type=int, default=40)
+    p_ak.add_argument("--decay-ms", type=int, default=140)
+    p_ak.add_argument("--base-scale", type=float, default=100.0)
+    p_ak.add_argument("--peak-scale", type=float, default=114.0)
+    p_ak.add_argument("--base-blur", type=float, default=0.6)
+    p_ak.add_argument("--peak-blur", type=float, default=2.8)
+    p_ak.add_argument("--floor", type=float, default=None)
+    p_ak.add_argument("--ceil", type=float, default=None)
+    p_ak.add_argument("--style", default="Karaoke_Beat")
+    p_ak.add_argument("--text", default="LYRIC")
+    p_ak.add_argument("--layer-idx", type=int, default=0)
+    p_ak.add_argument("--play-res", default="1920x1080")
+    p_ak.add_argument("--out", help="Output .ass file path")
+    p_ak.add_argument("--force", action="store_true")
+
+    # font-assist (Phase 2: VectorCraft Font Tier-2 Vietnamese localization bridge)
+    p_fa = subparsers.add_parser("font-assist", help="Audit Vietnamese diacritic coverage and emit VectorCraft Font Tier-2 MCP recipe")
+    p_fa.add_argument("font", help="Path to source TTF/OTF font file")
+    p_fa.add_argument("--out-font", help="Target output path for Vietnamese-patched font")
+
+    # recipe (Phase 3/4: Low-token ArtCraft MCP workflow recipes)
+    p_rec = subparsers.add_parser("recipe", help="Emit exact ArtCraft MCP command sequences & ASS bridge handoffs")
+    p_rec.add_argument("task", nargs="?", default="list", choices=["list", *CRAFT_RECIPES.keys()], help="Recipe name or 'list'")
+
     # keyframes-to-ass
     p_kf = subparsers.add_parser("keyframes-to-ass", help="Convert keyframe stream to ASS tags")
     p_kf.add_argument("json_file", help="Keyframes JSON file")
@@ -1802,6 +2726,11 @@ def main(argv=None):
             "svg-to-ass": "python3 scripts/craft_bridge.py svg-to-ass sign3d.svg --mode layered --emit-silhouette --out sign3d.ass --compact",
             "mask-to-ass": "python3 scripts/craft_bridge.py mask-to-ass occluder.png --format iclip --compact",
             "extract-keyframes": "python3 scripts/craft_bridge.py extract-keyframes --project sign.ecproj --output track.json --compact",
+            "extract-masks": "python3 scripts/craft_bridge.py extract-masks --masks-json masks.json --format iclip --out occ.ass --compact",
+            "extract-cornerpin": "python3 scripts/craft_bridge.py extract-cornerpin --pins-json pins.json --ref-size 300 120 --out track3d.ass --compact",
+            "extract-audio-kfx": "python3 scripts/craft_bridge.py extract-audio-kfx --audio-json audio.json --mode t --target both --out beat.ass --compact",
+            "font-assist": "python3 scripts/craft_bridge.py font-assist MyFont.ttf --compact",
+            "recipe": "python3 scripts/craft_bridge.py recipe list --compact",
             "keyframes-to-ass": "python3 scripts/craft_bridge.py keyframes-to-ass track.json --mode fbf --compact",
             "render-compare": "python3 scripts/craft_bridge.py render-compare cand.ass --time-s 1.0 --ec-png ref.png --roi 100,80,400,200 --output diff_out --compact",
         },
@@ -1815,6 +2744,11 @@ def main(argv=None):
         "svg-to-ass": svg_to_ass_subcommand,
         "mask-to-ass": mask_to_ass_subcommand,
         "extract-keyframes": extract_keyframes_subcommand,
+        "extract-masks": extract_masks_subcommand,
+        "extract-cornerpin": extract_cornerpin_subcommand,
+        "extract-audio-kfx": extract_audio_kfx_subcommand,
+        "font-assist": font_assist_subcommand,
+        "recipe": recipe_subcommand,
         "keyframes-to-ass": keyframes_to_ass_subcommand,
         "render-compare": render_compare_subcommand,
     }

@@ -157,8 +157,14 @@ python3 scripts/shape_ops.py flip-mask --drawing "m 20 20 l 80 20 80 80 20 80" -
 python3 scripts/shape_ops.py feathered-wipe --angle 0 --pos 500 --width 120 --bands 8
 python3 scripts/shape_ops.py boolean --op difference --backend auto --a "m 0 0 l 100 0 100 100 0 100" --b "m 20 20 l 80 20 80 80 20 80" --fallback-raster
 python3 scripts/craft_bridge.py check
+python3 scripts/craft_bridge.py recipe list --compact
 python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --parser auto --normalize-svg --format clip
+python3 scripts/craft_bridge.py svg-to-ass --batch-dir /path/to/svgs --mode layered --out /path/to/ass_dir --compact
 python3 scripts/craft_bridge.py mask-to-ass /path/to/occluder.png --format iclip --compact
+python3 scripts/craft_bridge.py extract-masks --masks-json /path/to/masks.json --format iclip --dedupe-tol 0.5 --out /path/to/occ.ass --compact
+python3 scripts/craft_bridge.py extract-cornerpin --pins-json /path/to/pins.json --ref-size 300 120 --out /path/to/track3d.ass --compact
+python3 scripts/craft_bridge.py extract-audio-kfx --audio-json /path/to/audio.json --mode t --target both --out /path/to/beat.ass --compact
+python3 scripts/craft_bridge.py font-assist /path/to/MyFont.ttf --compact
 python3 scripts/craft_bridge.py extract-keyframes --project /path/to/sign.ecproj --layer "SignText" --start-s 0.0 --end-s 2.0 --fps 23.976 --output /path/to/track_data.json
 python3 scripts/craft_bridge.py keyframes-to-ass /path/to/track_data.json --mode fbf --fps 23.976 --style Sign_Motion --text "TYPESET_SIGN"
 python3 scripts/craft_bridge.py render-compare /path/to/candidate.ass --time-s 1.0 --ec-png /path/to/ec_ref.png --output /path/to/diff_out

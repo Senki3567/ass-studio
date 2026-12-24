@@ -64,8 +64,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {
-        "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, object_clip, craft_bridge (VectorCraft SVG->ASS, PhotoCraft mask->ASS, EffectCraft keyframes/render-compare), and sdf_matcap (SDF bevel + MatCap materials & scene floor clamp).",
-        "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "sdf_matcap"],
+        "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, object_clip, craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare), craft_recipe (ArtCraft MCP playbooks), and sdf_matcap (SDF bevel + MatCap materials & scene floor clamp).",
+        "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {
         "description": "FontDB inspect/search/match-font/match-image and M7.1 Vietnamese font patch/verify/tweak.",
@@ -899,16 +899,27 @@ def dispatch_ass_motion(
         if extra_args:
             argv.extend(extra_args)
         return _run_cli("object_clip.py", argv, compact=compact)
+    if action == "craft_recipe":
+        argv = ["recipe", subcmd or "list"]
+        if extra_args:
+            argv.extend(extra_args)
+        return _run_cli("craft_bridge.py", argv, compact=compact)
     if action == "craft_bridge":
-        allowed_sub = ("check", "svg-to-ass", "mask-to-ass", "extract-keyframes", "keyframes-to-ass", "render-compare")
+        allowed_sub = (
+            "check", "svg-to-ass", "mask-to-ass", "extract-keyframes",
+            "extract-masks", "extract-cornerpin", "extract-audio-kfx",
+            "font-assist", "recipe", "keyframes-to-ass", "render-compare",
+        )
         if not subcmd or subcmd not in allowed_sub:
             return _err_json("missing_arg", f"subcmd ({', '.join(allowed_sub)}) is required for craft_bridge", field_path="$.subcmd")
         argv = [subcmd]
         if output_path and subcmd in ("extract-keyframes", "render-compare"):
             argv.extend(["--output", output_path])
-        elif output_path and subcmd in ("svg-to-ass", "mask-to-ass"):
+        elif output_path and subcmd in ("svg-to-ass", "mask-to-ass", "extract-masks", "extract-cornerpin", "extract-audio-kfx"):
             argv.extend(["--out", output_path])
-        if force and subcmd in ("svg-to-ass", "mask-to-ass"):
+        elif output_path and subcmd == "font-assist":
+            argv.extend(["--out-font", output_path])
+        if force and subcmd in ("svg-to-ass", "mask-to-ass", "extract-masks", "extract-cornerpin", "extract-audio-kfx"):
             argv.append("--force")
         if extra_args:
             argv.extend(extra_args)
