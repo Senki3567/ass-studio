@@ -18,10 +18,19 @@ scipy>=1.10
 # shapely>=2.0
 # mcp>=1.0
 
-# Required system packages (install via OS package manager, e.g. apt):
+# Tier 1 — Required system packages (install via OS package manager, e.g. apt):
 # - libass9 (libass.so.9 for exact pixel rendering, layout scan & font QA)
 # - ffmpeg, ffprobe (frame/audio extraction & verification)
+# - mpv (true-color mpv-probe & visual QA burn-in)
 # - python3-fontforge (FontForge Python bindings for M7.1 boolean weld_union/hollow/exclude)
+#
+# Tier 2 — ArtCraft Production Suite (strongly recommended for 3D signs, logo tracing, local SAM 2.1 Roto, corner-pin tracking, cleanplates & Font Tier-2):
+# - artcraft-launcher + craft-ai-mcp (--stdio gateway & shared craft-font)
+# - vectorcraft-cli (VectorCraft MCP: tracing, 3D extrude, batch signs, Font Tier-2)
+# - effectcraft-cli (EffectCraft MCP: local Roto/AutoTrace, perspective tracking, audio-to-keyframes, Rec.709 scopes)
+# - photocraft-cli (PhotoCraft MCP: pass --automation-read-root <dir> --automation-write-root <dir> without --headless)
+# (When Tier 2 is absent, ASS Studio degrades cleanly to pure-Python CLIs / optional Colab GPU workers.)
+#
 # Optional system tools:
 # - blender (camera/plane tracking import)
 # - aegisub-cli (Lua automation / KFX templater execution)

@@ -17,15 +17,24 @@ Cross-harness skill (**Claude Code**, **Codex**, **OpenCode v2**, **Antigravity 
 
 ---
 
-## 2. Installation & Environment Check
+## 2. Installation & 2-Tier Requirements
 
-- **Python 3.10+**: see [`requirements.txt`](requirements.txt). Core scripts (`ass_core.py`, `ass_tools.py`, `studio_pipeline.py`, `depctrl_craft.py`, `kfx_inspect.py`, `studio_check.py`, `alignment/sub_align.py`) run on stdlib only; advanced libraries (`uharfbuzz`, `vtracer`, `svgelements`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`, `onnxruntime`) are optional lazy-imports with fallbacks.
-- **Recommended system packages**: `libass9`, `ffmpeg`, `ffprobe`, `mpv`, `python3-fontforge` (optional: `blender`, `aegisub-cli`, `alass`).
+### Tier 1 — Core Runtime (Required for All ASS Workflows)
+- **Python 3.10+**: see [`requirements.txt`](requirements.txt). Core scripts (`ass_core.py`, `ass_tools.py`, `studio_pipeline.py`, `depctrl_craft.py`, `kfx_inspect.py`, `studio_check.py`, `alignment/sub_align.py`, `craft_bridge.py`) run on stdlib or pure-Python fallbacks; advanced libraries (`uharfbuzz`, `vtracer`, `svgelements`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`, `onnxruntime`) are optional lazy-imports.
+- **System packages**: `libass9` (`libass.so.9`), `ffmpeg`, `ffprobe`, `mpv` (for `mpv-probe` & burn-in QA), `python3-fontforge` (for M7.1 boolean ops). Optional: `blender`, `aegisub-cli`, `alass`.
+
+### Tier 2 — ArtCraft Production Suite (Recommended / Essential for Advanced Typesetting, 3D, Local Roto & Font Tier-2)
+- **ArtCraft Launcher** (`artcraft-launcher`, unified MCP gateway `craft-ai-mcp --stdio`, shared `craft-font`)
+- **VectorCraft** (`vectorcraft-cli`) — complex `\p1` logos, `imageTrace.make`, `threeD.extrude`, Text-on-Path, `action.batch`, and Font Tier-2 Vietnamese authoring
+- **EffectCraft** (`effectcraft-cli`) — local SAM 2.1 Roto + `layer.autoTrace`, planar corner-pin tracking, `keys.audioToKeyframes`, Rec.709 `scopes.analyze`, and 700ms GPU Dual-Diff
+- **PhotoCraft** (`photocraft-cli`) — foreground alpha `\iclip` masks, `contentAware` cleanplates, and MatCap sampling (configure MCP with `--automation-read-root <projects_dir> --automation-write-root <projects_dir>` **without `--headless`** so both headless I/O and live GUI attachment work)
+- *Graceful fallback*: If Tier 2 is not installed, `ass-studio` remains fully functional via pure-Python CLIs (`shape_ops.py`, `motion_track.py`, `sdf_matcap.py`) and optional Colab GPU offload (`colab_bridge.py`).
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python3 scripts/studio_check.py --probe --compact
+python3 scripts/craft_bridge.py check --compact
 ```
 
 ### Initialize Font Intelligence DB (one-time setup on a new machine)

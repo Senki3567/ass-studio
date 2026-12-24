@@ -135,7 +135,24 @@ def inspect_environment(probe=False):
     onnx_model_ok = bool(fontdna_info['available'])
 
     commands = {name: {'path': shutil.which(name)} for name in
-                ['ffmpeg', 'ffprobe', 'blender', 'aegisub-cli', 'alass', 'alass-cli', 'claude', 'opencode', 'agy']}
+                ['ffmpeg', 'ffprobe', 'mpv', 'blender', 'aegisub-cli', 'alass', 'alass-cli', 'claude', 'opencode', 'agy']}
+    def _which_any(*cands):
+        for c in cands:
+            p = shutil.which(c)
+            if p:
+                return p
+            cp = Path(c).expanduser()
+            if cp.is_file() and os.access(cp, os.X_OK):
+                return str(cp)
+        return None
+    artcraft_suite = {
+        'vectorcraft': _which_any('vectorcraft-cli', '/usr/bin/vectorcraft-cli', '/snap/bin/vectorcraft.cli', 'vectorcraft.cli'),
+        'effectcraft': _which_any('effectcraft-cli', '/usr/bin/effectcraft-cli', '/snap/bin/effectcraft.cli', 'effectcraft.cli'),
+        'photocraft': _which_any('photocraft-cli', '/usr/bin/photocraft-cli', '/snap/bin/photocraft.cli', 'photocraft.cli'),
+        'craft_ai_mcp': _which_any('craft-ai-mcp', '/usr/bin/craft-ai-mcp', '/usr/local/bin/craft-ai-mcp'),
+        'artcraft_launcher': _which_any('artcraft-launcher', '/usr/bin/artcraft-launcher', 'craft-launcher'),
+    }
+    artcraft_ready = all(artcraft_suite[k] for k in ('vectorcraft', 'effectcraft', 'photocraft'))
     if probe:
         # Probe only documented version switches, never initialize a harness/session.
         for name, switch in [('ffmpeg', '-version'), ('ffprobe', '-version'), ('blender', '--version')]:
@@ -172,6 +189,7 @@ def inspect_environment(probe=False):
         'python': {'executable': sys.executable, 'version': platform.python_version()},
         'platform': platform.system(),
         'commands': commands,
+        'artcraft_suite': artcraft_suite,
         'modules': modules,
         'optional_modules': optional_modules,
         'fontforge': ff_info,
@@ -183,6 +201,8 @@ def inspect_environment(probe=False):
         'capabilities': {
             'field_edits': True,
             'frame_extraction': all(commands[n]['path'] for n in ['ffmpeg', 'ffprobe']),
+            'mpv_true_color_probe': bool(commands['mpv']['path']),
+            'artcraft_production_suite_ready': artcraft_ready,
             'evidence_images': modules['PIL']['available'],
             'landmark_fitting': modules['numpy']['available'],
             'motion_reverse_and_compile': bool(modules['PIL']['available'] and modules['numpy']['available']),
