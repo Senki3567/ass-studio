@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-r"""Deep Production Bridge between VectorCraft / EffectCraft and ASS Studio.
+r"""Deep Production Bridge between ArtCraft Suite (VectorCraft / EffectCraft / PhotoCraft / craft-ai-mcp) and ASS Studio.
 
 Provides subcommands:
-  check              - Verify tool binaries, Snap confinement, and bridge status.
-  svg-to-ass         - Parse SVG paths (supporting M, L, H, V, C, S, Q, T, Z) with
-                       automatic quadratic-to-cubic degree elevation, coordinate scaling,
-                       and formatting into ASS \p1 drawing or \clip(m...) tags.
+  check              - Verify VectorCraft, EffectCraft, PhotoCraft, and craft-ai-mcp gateway binaries & Snap sandboxes.
+  svg-to-ass         - Parse SVG paths/polygons/rects into single ASS \p1/\clip or layered multi-color 3D events
+                       with OKLab spatial coalescing, AA seam guard, and scene black/white floor clamping.
+  mask-to-ass        - Trace a PhotoCraft alpha/luma PNG mask into clean nonzero-winding ASS \iclip/\clip/\p1 contours.
   extract-keyframes  - Run ExtendScript in EffectCraft to sample high-precision layer
                        transformations (Position, Scale, Rotation, Opacity) at video PTS intervals.
   keyframes-to-ass   - Convert sampled keyframe stream into valid ASS tags (\move + multi-segment \t
@@ -33,39 +33,54 @@ def get_snap_workdir(app_name):
     return snap_dir
 
 
+def _find_binary(*candidates):
+    for cand in candidates:
+        if not cand:
+            continue
+        found = shutil.which(cand)
+        if found:
+            return found
+        p = Path(cand).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
 def check_subcommand(args):
-    """Verify tool binaries, Snap sandbox access, and CLI capabilities."""
+    """Verify ArtCraft app binaries (VectorCraft, EffectCraft, PhotoCraft), craft-ai-mcp gateway, and Snap sandboxes."""
     results = {}
-    for name, bin_name, snap_app in [
-        ("VectorCraft", "vectorcraft.cli", "vectorcraft"),
-        ("EffectCraft", "effectcraft.cli", "effectcraft")
+    for name, bin_candidates, snap_app in [
+        ("VectorCraft", ("vectorcraft-cli", "/usr/bin/vectorcraft-cli", "/snap/bin/vectorcraft.cli", "vectorcraft.cli"), "vectorcraft"),
+        ("EffectCraft", ("effectcraft-cli", "/usr/bin/effectcraft-cli", "/snap/bin/effectcraft.cli", "effectcraft.cli"), "effectcraft"),
+        ("PhotoCraft", ("photocraft-cli", "/usr/bin/photocraft-cli", "/snap/bin/photocraft.cli", "photocraft.cli"), "photocraft"),
     ]:
-        full_path = shutil.which(f"/snap/bin/{bin_name}") or shutil.which(bin_name)
+        full_path = _find_binary(*bin_candidates)
         if not full_path:
             results[name] = {"status": "MISSING", "path": None}
             continue
 
-        workdir = get_snap_workdir(snap_app)
-        can_write = os.access(workdir, os.W_OK)
-
+        is_snap = "/snap/" in full_path
         info = {
             "status": "OK",
             "path": full_path,
-            "snap_workdir": str(workdir),
-            "sandbox_writable": can_write
+            "install_type": "snap" if is_snap else "native",
         }
+        if is_snap:
+            workdir = get_snap_workdir(snap_app)
+            info["snap_workdir"] = str(workdir)
+            info["sandbox_writable"] = os.access(workdir, os.W_OK)
 
         try:
             if name == "EffectCraft":
                 out = subprocess.check_output(
                     [full_path, "script", "--eval", "1+1"],
-                    stderr=subprocess.PIPE, text=True, timeout=5
+                    stderr=subprocess.PIPE, text=True, timeout=5,
                 )
                 info["extendscript_engine"] = "OK" if "2" in out else "UNEXPECTED"
             else:
                 subprocess.check_output(
                     [full_path, "commands"],
-                    stderr=subprocess.PIPE, text=True, timeout=5
+                    stderr=subprocess.PIPE, text=True, timeout=5,
                 )
                 info["commands_catalog"] = "OK"
         except Exception as e:
@@ -73,6 +88,15 @@ def check_subcommand(args):
             info["error"] = str(e)
 
         results[name] = info
+
+    gw_path = _find_binary("craft-ai-mcp", "/usr/bin/craft-ai-mcp", "/usr/local/bin/craft-ai-mcp", "~/.local/bin/craft-ai-mcp")
+    launcher_path = _find_binary("artcraft-launcher", "/usr/bin/artcraft-launcher", "craft-launcher", "/snap/bin/artcraft-launcher")
+    results["ArtCraftGateway"] = {
+        "status": "OK" if gw_path else "MISSING",
+        "craft_ai_mcp": gw_path,
+        "craft_ai_mcp_args": ["--stdio"] if gw_path else [],
+        "artcraft_launcher": launcher_path,
+    }
 
     print(json.dumps(results, indent=2))
     return 0
@@ -855,7 +879,31 @@ def _rdp_simplify(pts: list[tuple[float, float]], eps: float) -> list[tuple[floa
     return [p0, p1]
 
 
-def _trace_mask_contours(mask_bytes: bytes, w: int, h: int, ox: int, oy: int, eps: float = 1.2) -> str:
+def _poly_area_abs(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        acc += x0 * y1 - x1 * y0
+    return abs(acc) * 0.5
+
+
+def _trace_mask_contours(
+    mask_bytes: bytes,
+    w: int,
+    h: int,
+    ox: float,
+    oy: float,
+    eps: float = 1.2,
+    min_area: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    decimals: int = 1,
+    return_loops: bool = False,
+):
     """Trace consistent-winding outer + hole boundary loops from a 1-byte binary mask."""
     edges: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for y in range(h):
@@ -887,7 +935,6 @@ def _trace_mask_contours(mask_bytes: bytes, w: int, h: int, ox: int, oy: int, ep
                 del edges[cur]
             cur = nxt_p
         if len(pts) >= 4:
-            # Compress collinear grid steps before RDP
             comp = [pts[0]]
             for i in range(1, len(pts)):
                 prev = comp[-1]
@@ -897,14 +944,144 @@ def _trace_mask_contours(mask_bytes: bytes, w: int, h: int, ox: int, oy: int, ep
                     comp.append(curr)
             if len(comp) >= 3:
                 simp = _rdp_simplify(comp + [comp[0]], eps)[:-1]
-                if len(simp) >= 3:
+                if len(simp) >= 3 and (min_area <= 0.0 or _poly_area_abs(simp) >= min_area):
                     loops.append(simp)
+
+    def _fmt(v: float) -> str:
+        if abs(v - round(v)) < 1e-6:
+            return str(int(round(v)))
+        return f"{v:.{decimals}f}".rstrip("0").rstrip(".")
 
     parts = []
     for lp in loops:
-        coords = " ".join(f"{x + ox:g} {y + oy:g}" for x, y in lp[1:])
-        parts.append(f"m {lp[0][0] + ox:g} {lp[0][1] + oy:g} l {coords} c")
-    return " ".join(parts)
+        coords = " ".join(f"{_fmt(x * scale_x + ox)} {_fmt(y * scale_y + oy)}" for x, y in lp[1:])
+        parts.append(f"m {_fmt(lp[0][0] * scale_x + ox)} {_fmt(lp[0][1] * scale_y + oy)} l {coords} c")
+    drawing = " ".join(parts)
+    return (drawing, len(loops)) if return_loops else drawing
+
+
+def convert_mask_to_ass(
+    mask_path: str,
+    channel: str = "auto",
+    threshold: int = 128,
+    invert: bool = False,
+    simplify_eps: float = 1.2,
+    min_area: float = 12.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    decimals: int = 1,
+) -> dict:
+    """Convert a PhotoCraft alpha/luma PNG mask into a clean nonzero-winding ASS contour string."""
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ImportError("Pillow is required for mask-to-ass") from exc
+
+    p = Path(mask_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Mask image not found: {p}")
+
+    img = Image.open(p)
+    w, h = img.size
+    bands = img.getbands()
+    use_alpha = False
+    if channel == "alpha":
+        if "A" not in bands:
+            raise ValueError(f"Image {p} has no alpha channel (bands={bands}); use --channel luma")
+        use_alpha = True
+    elif channel == "auto":
+        if "A" in bands:
+            a_band = img.getchannel("A")
+            lo, _hi = a_band.getextrema()
+            use_alpha = lo < 255
+
+    raw_band = img.getchannel("A") if use_alpha else img.convert("L")
+    raw_bytes = raw_band.tobytes()
+    thr = max(0, min(255, int(threshold)))
+    if invert:
+        bin_bytes = bytes(1 if b < thr else 0 for b in raw_bytes)
+    else:
+        bin_bytes = bytes(1 if b >= thr else 0 for b in raw_bytes)
+
+    drawing, loop_count = _trace_mask_contours(
+        bin_bytes,
+        w,
+        h,
+        offset_x,
+        offset_y,
+        eps=simplify_eps,
+        min_area=min_area,
+        scale_x=scale_x,
+        scale_y=scale_y,
+        decimals=decimals,
+        return_loops=True,
+    )
+    return {
+        "drawing": drawing,
+        "loop_count": loop_count,
+        "width": w,
+        "height": h,
+        "channel_used": "alpha" if use_alpha else "luma",
+        "threshold": thr,
+        "invert": bool(invert),
+    }
+
+
+def mask_to_ass_subcommand(args):
+    r"""Trace a raster alpha/luma mask PNG (e.g. PhotoCraft foreground occluder) into ASS \iclip/\clip/\p1."""
+    try:
+        res = convert_mask_to_ass(
+            args.mask_file,
+            channel=args.channel,
+            threshold=args.threshold,
+            invert=bool(args.invert),
+            simplify_eps=args.simplify_eps,
+            min_area=args.min_area,
+            scale_x=args.scale_x,
+            scale_y=args.scale_y,
+            offset_x=args.offset_x,
+            offset_y=args.offset_y,
+            decimals=args.decimals,
+        )
+    except (ValueError, ImportError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    body = res["drawing"]
+    if not body:
+        print("Error: No mask contours survived threshold/min-area filtering.", file=sys.stderr)
+        return 1
+
+    if args.format == "clip":
+        formatted = f"\\clip({body})"
+    elif args.format == "iclip":
+        formatted = f"\\iclip({body})"
+    elif args.format == "dialogue":
+        formatted = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{\\an7\\pos(0,0)\\p1}}{body}{{\\p0}}"
+    else:
+        formatted = body
+
+    if args.out:
+        out_p = Path(args.out)
+        if out_p.exists() and not getattr(args, "force", False):
+            print(f"Error: Output file already exists (pass --force to overwrite): {out_p}", file=sys.stderr)
+            return 1
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(formatted + "\n", encoding="utf-8")
+        aio = _load_agent_io()
+        aio.emit_json({
+            "status": "OK",
+            "output": str(out_p),
+            "format": args.format,
+            "loop_count": res["loop_count"],
+            "channel_used": res["channel_used"],
+            "size": [res["width"], res["height"]],
+        }, compact=bool(getattr(args, "compact", False)))
+    else:
+        print(formatted)
+    return 0
 
 
 def _sample_ass_polygons(drawing: str, curve_steps: int = 8) -> list[list[tuple[float, float]]]:
@@ -1563,6 +1740,26 @@ def main(argv=None):
     p_svg.add_argument("--start", default="0:00:00.00")
     p_svg.add_argument("--end", default="0:00:05.00")
 
+    # mask-to-ass
+    p_msk = subparsers.add_parser("mask-to-ass", help="Trace a PhotoCraft alpha/luma PNG mask into nonzero-winding ASS \\iclip/\\clip/\\p1 contours")
+    p_msk.add_argument("mask_file", help="Path to PNG/WebP mask image")
+    p_msk.add_argument("--channel", choices=["auto", "alpha", "luma"], default="auto", help="Mask channel (default: auto uses alpha if transparent else luma)")
+    p_msk.add_argument("--threshold", type=int, default=128, help="Binary threshold 0..255 (default: 128)")
+    p_msk.add_argument("--invert", action="store_true", help="Invert mask polarity before contour tracing")
+    p_msk.add_argument("--simplify-eps", type=float, default=1.2, help="RDP simplification tolerance in px (default: 1.2)")
+    p_msk.add_argument("--min-area", type=float, default=12.0, help="Drop noise contours smaller than this px^2 area (default: 12.0)")
+    p_msk.add_argument("--scale-x", type=float, default=1.0)
+    p_msk.add_argument("--scale-y", type=float, default=1.0)
+    p_msk.add_argument("--offset-x", type=float, default=0.0)
+    p_msk.add_argument("--offset-y", type=float, default=0.0)
+    p_msk.add_argument("--decimals", type=int, default=1)
+    p_msk.add_argument("--format", choices=["raw", "drawing", "clip", "iclip", "dialogue"], default="iclip", help="Output ASS format (default: iclip)")
+    p_msk.add_argument("--style", default="Sign_Mask")
+    p_msk.add_argument("--start", default="0:00:00.00")
+    p_msk.add_argument("--end", default="0:00:05.00")
+    p_msk.add_argument("--out", help="Optional output file path")
+    p_msk.add_argument("--force", action="store_true", help="Overwrite existing --out file")
+
     # extract-keyframes
     p_ext = subparsers.add_parser("extract-keyframes", help="Extract layer keyframes from EffectCraft")
     p_ext.add_argument("--demo", action="store_true", help="Use built-in demo project")
@@ -1602,7 +1799,8 @@ def main(argv=None):
         examples={
             None: "python3 scripts/craft_bridge.py check --compact",
             "check": "python3 scripts/craft_bridge.py check --compact",
-            "svg-to-ass": "python3 scripts/craft_bridge.py svg-to-ass mask.svg --format clip --compact",
+            "svg-to-ass": "python3 scripts/craft_bridge.py svg-to-ass sign3d.svg --mode layered --emit-silhouette --out sign3d.ass --compact",
+            "mask-to-ass": "python3 scripts/craft_bridge.py mask-to-ass occluder.png --format iclip --compact",
             "extract-keyframes": "python3 scripts/craft_bridge.py extract-keyframes --project sign.ecproj --output track.json --compact",
             "keyframes-to-ass": "python3 scripts/craft_bridge.py keyframes-to-ass track.json --mode fbf --compact",
             "render-compare": "python3 scripts/craft_bridge.py render-compare cand.ass --time-s 1.0 --ec-png ref.png --roi 100,80,400,200 --output diff_out --compact",
@@ -1615,6 +1813,7 @@ def main(argv=None):
     dispatch = {
         "check": check_subcommand,
         "svg-to-ass": svg_to_ass_subcommand,
+        "mask-to-ass": mask_to_ass_subcommand,
         "extract-keyframes": extract_keyframes_subcommand,
         "keyframes-to-ass": keyframes_to_ass_subcommand,
         "render-compare": render_compare_subcommand,

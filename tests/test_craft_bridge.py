@@ -121,6 +121,73 @@ class TestCraftBridge(unittest.TestCase):
             meta_fc = json.loads(proc_fc.stdout)
             self.assertGreater(meta_fc['changed_tags'], 0)
 
+    def test_check_reports_photocraft_and_gateway(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'check', '--compact'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        for key in ('VectorCraft', 'EffectCraft', 'PhotoCraft', 'ArtCraftGateway'):
+            self.assertIn(key, data)
+
+    def test_mask_to_ass_alpha_and_luma_and_force_guard(self):
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as td:
+            alpha_png = Path(td) / 'occ_alpha.png'
+            luma_png = Path(td) / 'occ_luma.png'
+            out_txt = Path(td) / 'occ.iclip.txt'
+
+            # RGBA mask with 40x30 opaque rect + 2x2 noise speck (dropped by min-area=12)
+            im = Image.new('RGBA', (100, 80), (0, 0, 0, 0))
+            d = ImageDraw.Draw(im)
+            d.rectangle([20, 15, 59, 44], fill=(255, 255, 255, 255))
+            d.rectangle([2, 2, 3, 3], fill=(255, 255, 255, 255))
+            im.save(alpha_png)
+
+            p1 = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'mask-to-ass', str(alpha_png),
+                 '--min-area', '12', '--offset-x', '100', '--offset-y', '50', '--out', str(out_txt), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            meta = json.loads(p1.stdout)
+            self.assertEqual(meta['status'], 'OK')
+            self.assertEqual(meta['channel_used'], 'alpha')
+            self.assertEqual(meta['loop_count'], 1)
+            txt = out_txt.read_text(encoding='utf-8').strip()
+            self.assertTrue(txt.startswith(r'\iclip(m '))
+            self.assertIn('120 65', txt)
+
+            # Overwrite guard without --force must fail
+            p_no_force = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'mask-to-ass', str(alpha_png),
+                 '--out', str(out_txt)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_no_force.returncode, 0)
+
+            # Overwrite with --force succeeds
+            p_force = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'mask-to-ass', str(alpha_png),
+                 '--format', 'clip', '--out', str(out_txt), '--force', '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_force.returncode, 0, p_force.stderr)
+            self.assertTrue(out_txt.read_text(encoding='utf-8').strip().startswith(r'\clip(m '))
+
+            # Grayscale luma mask with --invert
+            im_l = Image.new('L', (60, 60), 255)
+            ImageDraw.Draw(im_l).rectangle([10, 10, 39, 39], fill=0)
+            im_l.save(luma_png)
+            p_luma = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'mask-to-ass', str(luma_png),
+                 '--channel', 'luma', '--invert', '--format', 'raw'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_luma.returncode, 0, p_luma.stderr)
+            self.assertTrue(p_luma.stdout.strip().startswith('m '))
+
 
 if __name__ == '__main__':
     unittest.main()
