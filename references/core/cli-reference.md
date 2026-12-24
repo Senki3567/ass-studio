@@ -4,7 +4,7 @@
 
 > **Token-saving rule**: To inspect flags for any script, run `python3 scripts/<tool>.py [<subcmd>] --schema --compact` (returns JSON Schema `ass-studio.cli-schema.v1` + minimal example in ~150 tokens instead of loading 5,000+ tokens).
 
-| Common Task | Minimal Copy-Paste Command (28/28 entry points support `--schema`, `--compact`, `--force`) |
+| Common Task | Minimal Copy-Paste Command (29/29 entry points support `--schema`, `--compact`, `--force`) |
 |---|---|
 | **Single / Multi-Episode QC** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
 | **1-Command Delivery Gate** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --output-profile candidate-file --strict --compact` (or `--output-profile paste-snippet --paste-out paste.txt`) |
@@ -20,6 +20,7 @@
 | **Video-Driven Auto-Blur Match** | `python3 scripts/blur_match.py --frames-dir frames/ --point x,y --mode continuous --compact` |
 | **Local Audio Timing & SubWave JSON** | `python3 scripts/audio_timing.py waveform ep.mkv --output ep.waveform.json --compact` → `audio_timing.py retime ep.ass --waveform ep.waveform.json --output cand.ass --compact` |
 | **MKV Mux Preflight & Texture Fill** | `python3 scripts/font_pack.py mux-preflight ep.ass --font-dir Fonts/ --compact` · `python3 scripts/shape_ops.py texture-fill --base "..." --texture "..." --compact` |
+| **3D Layered SVG & SDF+MatCap Chrome** | `python3 scripts/craft_bridge.py svg-to-ass sign.svg --mode layered --emit-silhouette --out sign.ass --compact` · `python3 scripts/sdf_matcap.py render --text "2026" --font Bold.ttf --matcap chrome --out chrome.ass --compact` |
 
 > **Coordinate & Time Conventions**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, consistent `0-based` frame indices / PTS (`frame_0001.png..N` automatically rebases to `0..N-1` when `frames.json` is absent).
 
@@ -31,7 +32,7 @@
 |---|---|---|
 | **Layer D — Orchestrators & Bridges** | 1-shot high-level gates (prefer first) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
 | **Layer A — Visual & Measurement Primitives** | Fast *view, coordinate/color probe, blur match, 2× burn-in / all-unique-sheet* inspection | `video_frames.py`, `visual_evidence.py`, `blur_match.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
-| **Layer B — ASS & Geometry Core Primitives** | Hash-locked `.ass` structure ops & pure vector math | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py` |
+| **Layer B — ASS & Geometry Core Primitives** | Hash-locked `.ass` structure ops & pure vector math | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py`, `sdf_matcap.py` |
 | **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `audio_timing.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
 
 <details>

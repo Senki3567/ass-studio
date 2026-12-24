@@ -65,6 +65,7 @@ flowchart TD
    ```
    Output tag:
    `{\clip(m 450 320 b 480 310 520 340 540 380 l 450 380 c)}`
+   *(For multi-color 3D extruded SVGs from `threeD.extrude` + `expandAppearance`, use `--mode layered --emit-silhouette` and follow [3d-materials-lighting.md](3d-materials-lighting.md); never use `threeD.inflate` for metallic ASS.)*
 
 ### Step 2: Motion Modeling & Keyframe Sampling (`effectcraft` MCP)
 1. Build the motion comp in **EffectCraft via MCP** (no commercial After Effects required):

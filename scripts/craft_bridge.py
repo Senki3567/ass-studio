@@ -340,26 +340,66 @@ def parse_svg_path_advanced(d_str, scale_x=1.0, scale_y=1.0, offset_x=0.0, offse
     return " ".join(ass_tokens)
 
 
+def _parse_translate(transform_str: str) -> tuple[float, float]:
+    tx_val, ty_val = 0.0, 0.0
+    if not transform_str:
+        return tx_val, ty_val
+    for t_m in re.finditer(
+        r"translate\(\s*([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)(?:[\s,]+([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?))?\s*\)",
+        transform_str,
+        re.IGNORECASE,
+    ):
+        tx_val += float(t_m.group(1))
+        if t_m.group(2) is not None:
+            ty_val += float(t_m.group(2))
+    return tx_val, ty_val
+
+
+def _polygon_points_to_path_d(points_str: str) -> str:
+    nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", points_str or "")]
+    if len(nums) < 6:
+        return ""
+    coords = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+    parts = [f"M {coords[0][0]:g} {coords[0][1]:g}"]
+    for x, y in coords[1:]:
+        parts.append(f"L {x:g} {y:g}")
+    parts.append("Z")
+    return " ".join(parts)
+
+
+def _rect_attrs_to_path_d(x: float, y: float, w: float, h: float) -> str:
+    if w <= 0 or h <= 0:
+        return ""
+    return f"M {x:g} {y:g} L {x + w:g} {y:g} L {x + w:g} {y + h:g} L {x:g} {y + h:g} Z"
+
+
 def _extract_svg_paths_with_translate(content: str) -> list[tuple[str, float, float]]:
-    """Extract (d_attr, tx, ty) tuples from <path ...> tags, honoring transform='translate(x[, y])'."""
+    """Extract (d_attr, tx, ty) tuples from <path>, <polygon>, and <rect> tags in painter's order."""
     results = []
-    for tag_m in re.finditer(r"<path\b([^>]*)/?>", content, re.IGNORECASE):
-        attrs = tag_m.group(1)
-        d_m = re.search(r"""\bd\s*=\s*(["'])([^"']+)\1""", attrs, re.IGNORECASE)
-        if not d_m:
-            continue
+    for tag_m in re.finditer(r"<(path|polygon|rect)\b([^>]*)/?>", content, re.IGNORECASE):
+        tag_name = tag_m.group(1).lower()
+        attrs = tag_m.group(2)
         tx_val, ty_val = 0.0, 0.0
         tr_m = re.search(r"""\btransform\s*=\s*(["'])([^"']+)\1""", attrs, re.IGNORECASE)
         if tr_m:
-            for t_m in re.finditer(
-                r"translate\(\s*([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)(?:[\s,]+([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?))?\s*\)",
-                tr_m.group(2),
-                re.IGNORECASE,
-            ):
-                tx_val += float(t_m.group(1))
-                if t_m.group(2) is not None:
-                    ty_val += float(t_m.group(2))
-        results.append((d_m.group(2), tx_val, ty_val))
+            tx_val, ty_val = _parse_translate(tr_m.group(2))
+        if tag_name == "path":
+            d_m = re.search(r"""\bd\s*=\s*(["'])([^"']+)\1""", attrs, re.IGNORECASE)
+            if d_m:
+                results.append((d_m.group(2), tx_val, ty_val))
+        elif tag_name == "polygon":
+            p_m = re.search(r"""\bpoints\s*=\s*(["'])([^"']+)\1""", attrs, re.IGNORECASE)
+            if p_m:
+                d_str = _polygon_points_to_path_d(p_m.group(2))
+                if d_str:
+                    results.append((d_str, tx_val, ty_val))
+        elif tag_name == "rect":
+            def _attr_f(name, default=0.0):
+                m = re.search(rf"""\b{name}\s*=\s*(["'])([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)\1""", attrs, re.IGNORECASE)
+                return float(m.group(2)) if m else default
+            d_str = _rect_attrs_to_path_d(_attr_f("x"), _attr_f("y"), _attr_f("width"), _attr_f("height"))
+            if d_str:
+                results.append((d_str, tx_val, ty_val))
     if not results:
         for d_m in re.finditer(r"""\bd\s*=\s*(["'])([^"']+)\1""", content, re.IGNORECASE):
             results.append((d_m.group(2), 0.0, 0.0))
@@ -544,8 +584,569 @@ def convert_svg_to_ass(
     }
 
 
+def _rgb_to_oklab(r: int, g: int, b: int) -> tuple[float, float, float]:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import _common
+        return _common.rgb_to_oklab(r, g, b)
+    except Exception:
+        def _lin(u: float) -> float:
+            return u / 12.92 if u <= 0.04045 else ((u + 0.055) / 1.055) ** 2.4
+        rl, gl, bl = _lin(r / 255.0), _lin(g / 255.0), _lin(b / 255.0)
+        l = (0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl) ** (1.0 / 3.0)
+        m = (0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl) ** (1.0 / 3.0)
+        s = (0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl) ** (1.0 / 3.0)
+        return (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        )
+
+
+def _oklab_dist(c1: tuple[float, float, float], c2: tuple[float, float, float]) -> float:
+    return math.sqrt((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2)
+
+
+def _parse_svg_color(raw: str) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    s = raw.strip().lower()
+    if s in ("none", "transparent") or s.startswith("url("):
+        return None
+    if s.startswith("#"):
+        hx = s[1:]
+        if len(hx) == 3:
+            hx = "".join(c * 2 for c in hx)
+        if len(hx) == 6:
+            try:
+                return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+            except ValueError:
+                return None
+    m = re.match(r"rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", s)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    named = {"black": (0, 0, 0), "white": (255, 255, 255), "red": (255, 0, 0), "green": (0, 128, 0), "blue": (0, 0, 255)}
+    return named.get(s)
+
+
+def _parse_rgb_triplet(raw: str | None) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if s.startswith("#"):
+        return _parse_svg_color(s)
+    parts = [int(round(float(x.strip()))) for x in s.split(",") if x.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"Expected R,G,B or #RRGGBB, got {raw!r}")
+    return (max(0, min(255, parts[0])), max(0, min(255, parts[1])), max(0, min(255, parts[2])))
+
+
+def clamp_rgb_to_floor(
+    rgb: tuple[int, int, int],
+    black_floor: tuple[int, int, int] | None = None,
+    white_floor: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int]:
+    """Remap [0..255] RGB into [black_floor..white_floor] (Steve Wright compositing Step 1)."""
+    if black_floor is None and white_floor is None:
+        return rgb
+    bf = black_floor or (0, 0, 0)
+    wf = white_floor or (255, 255, 255)
+    return tuple(
+        int(round(max(0, min(255, bf[c] + (rgb[c] / 255.0) * (wf[c] - bf[c])))))
+        for c in range(3)
+    )
+
+
+def _rgb_to_ass_bgr(rgb: tuple[int, int, int]) -> str:
+    return f"&H{rgb[2]:02X}{rgb[1]:02X}{rgb[0]:02X}&"
+
+
+def _ass_drawing_bbox(drawing: str) -> tuple[float, float, float, float]:
+    nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", drawing)]
+    xs = nums[0::2]
+    ys = nums[1::2]
+    if not xs or not ys:
+        return (0.0, 0.0, 0.0, 0.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _boxes_overlap(a, b, pad: float = 1.5) -> bool:
+    return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
+
+
+def _union_bbox(a, b) -> tuple[float, float, float, float]:
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _bbox_area(bb) -> float:
+    return max(1.0, (bb[2] - bb[0]) * (bb[3] - bb[1]))
+
+
+def _bbox_gap(a, b) -> float:
+    dx = max(0.0, max(a[0] - b[2], b[0] - a[2]))
+    dy = max(0.0, max(a[1] - b[3], b[1] - a[3]))
+    return math.hypot(dx, dy)
+
+
+def _extract_layered_svg_shapes(
+    svg_content: str,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    decimals: int = 1,
+    black_floor: tuple[int, int, int] | None = None,
+    white_floor: tuple[int, int, int] | None = None,
+) -> list[dict]:
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(svg_content)
+    shapes = []
+
+    def _walk(elem, parent_fill: str, parent_op: float, ptx: float, pty: float):
+        tag = elem.tag.split("}")[-1].lower()
+        tx_l, ty_l = _parse_translate(elem.attrib.get("transform", ""))
+        tx_cur, ty_cur = ptx + tx_l, pty + ty_l
+        fill_attr = elem.attrib.get("fill", "").strip()
+        style_attr = elem.attrib.get("style", "")
+        if not fill_attr and style_attr:
+            m = re.search(r"\bfill\s*:\s*([^;]+)", style_attr, re.IGNORECASE)
+            if m:
+                fill_attr = m.group(1).strip()
+        cur_fill = fill_attr if fill_attr else parent_fill
+        op_val = parent_op
+        for op_key in ("opacity", "fill-opacity"):
+            raw_op = elem.attrib.get(op_key)
+            if raw_op is not None:
+                try:
+                    op_val *= max(0.0, min(1.0, float(raw_op)))
+                except ValueError:
+                    pass
+
+        d_str = ""
+        if tag == "path":
+            d_str = elem.attrib.get("d", "")
+        elif tag == "polygon":
+            d_str = _polygon_points_to_path_d(elem.attrib.get("points", ""))
+        elif tag == "rect":
+            try:
+                d_str = _rect_attrs_to_path_d(
+                    float(elem.attrib.get("x", 0.0)),
+                    float(elem.attrib.get("y", 0.0)),
+                    float(elem.attrib.get("width", 0.0)),
+                    float(elem.attrib.get("height", 0.0)),
+                )
+            except ValueError:
+                d_str = ""
+
+        if d_str:
+            rgb = _parse_svg_color(cur_fill)
+            if rgb is not None and op_val > 1e-3:
+                rgb = clamp_rgb_to_floor(rgb, black_floor=black_floor, white_floor=white_floor)
+                ass_d = parse_svg_path_advanced(
+                    d_str,
+                    scale_x=scale_x,
+                    scale_y=scale_y,
+                    offset_x=offset_x + tx_cur * scale_x,
+                    offset_y=offset_y + ty_cur * scale_y,
+                    decimals=decimals,
+                ).strip()
+                if ass_d:
+                    bb = _ass_drawing_bbox(ass_d)
+                    shapes.append({
+                        "drawing": ass_d,
+                        "rgb": rgb,
+                        "alpha": int(round((1.0 - op_val) * 255)),
+                        "lab": _rgb_to_oklab(*rgb),
+                        "bbox": bb,
+                        "area": _bbox_area(bb),
+                    })
+
+        for child in elem:
+            _walk(child, cur_fill, op_val, tx_cur, ty_cur)
+
+    _walk(root, "", 1.0, 0.0, 0.0)
+    return shapes
+
+
+def coalesce_layered_shapes(
+    shapes: list[dict],
+    mode: str = "local",
+    delta_e: float = 0.02,
+    max_gap: float = 80.0,
+    max_waste_ratio: float = 2.5,
+) -> list[dict]:
+    """Painter's-order-safe OKLab coalescing with optional spatial-locality bitmap guard."""
+    if mode == "none":
+        return [
+            {"drawings": [s["drawing"]], "rgb": s["rgb"], "alpha": s["alpha"], "lab": s["lab"],
+             "weight": s["area"], "bboxes": [s["bbox"]], "union_bbox": s["bbox"], "sum_area": s["area"]}
+            for s in shapes
+        ]
+
+    groups = []
+    for sh in shapes:
+        target_idx = None
+        if mode == "consecutive":
+            if groups and groups[-1]["alpha"] == sh["alpha"] and _oklab_dist(groups[-1]["lab"], sh["lab"]) <= delta_e:
+                target_idx = len(groups) - 1
+        else:
+            for idx in range(len(groups) - 1, -1, -1):
+                g = groups[idx]
+                if g["alpha"] == sh["alpha"] and _oklab_dist(g["lab"], sh["lab"]) <= delta_e:
+                    if mode == "local":
+                        u_bb = _union_bbox(g["union_bbox"], sh["bbox"])
+                        u_area = _bbox_area(u_bb)
+                        sum_area = g["sum_area"] + sh["area"]
+                        gap = _bbox_gap(g["union_bbox"], sh["bbox"])
+                        if gap <= max_gap and (u_area / sum_area) <= max_waste_ratio:
+                            target_idx = idx
+                            break
+                    else:
+                        target_idx = idx
+                        break
+                if any(_boxes_overlap(bb, sh["bbox"], pad=1.5) for bb in g["bboxes"]):
+                    break
+
+        if target_idx is not None:
+            g = groups[target_idx]
+            g["drawings"].append(sh["drawing"])
+            g["bboxes"].append(sh["bbox"])
+            g["union_bbox"] = _union_bbox(g["union_bbox"], sh["bbox"])
+            g["sum_area"] += sh["area"]
+            w_old, w_new = g["weight"], sh["area"]
+            tot = w_old + w_new
+            g["rgb"] = tuple(int(round((g["rgb"][k] * w_old + sh["rgb"][k] * w_new) / tot)) for k in range(3))
+            g["lab"] = _rgb_to_oklab(*g["rgb"])
+            g["weight"] = tot
+        else:
+            groups.append({
+                "drawings": [sh["drawing"]],
+                "rgb": sh["rgb"],
+                "alpha": sh["alpha"],
+                "lab": sh["lab"],
+                "weight": sh["area"],
+                "bboxes": [sh["bbox"]],
+                "union_bbox": sh["bbox"],
+                "sum_area": sh["area"],
+            })
+    return groups
+
+
+def _rdp_simplify(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) <= 3:
+        return pts
+    p0, p1 = pts[0], pts[-1]
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    denom = math.hypot(dx, dy)
+    best_d, best_i = -1.0, 0
+    for i in range(1, len(pts) - 1):
+        if denom < 1e-9:
+            d = math.hypot(pts[i][0] - p0[0], pts[i][1] - p0[1])
+        else:
+            d = abs(dy * pts[i][0] - dx * pts[i][1] + p1[0] * p0[1] - p1[1] * p0[0]) / denom
+        if d > best_d:
+            best_d, best_i = d, i
+    if best_d > eps:
+        left = _rdp_simplify(pts[: best_i + 1], eps)
+        right = _rdp_simplify(pts[best_i:], eps)
+        return left[:-1] + right
+    return [p0, p1]
+
+
+def _trace_mask_contours(mask_bytes: bytes, w: int, h: int, ox: int, oy: int, eps: float = 1.2) -> str:
+    """Trace consistent-winding outer + hole boundary loops from a 1-byte binary mask."""
+    edges: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for y in range(h):
+        row_off = y * w
+        for x in range(w):
+            if not mask_bytes[row_off + x]:
+                continue
+            if y == 0 or not mask_bytes[(y - 1) * w + x]:
+                edges.setdefault((x, y), []).append((x + 1, y))
+            if x == w - 1 or not mask_bytes[row_off + x + 1]:
+                edges.setdefault((x + 1, y), []).append((x + 1, y + 1))
+            if y == h - 1 or not mask_bytes[(y + 1) * w + x]:
+                edges.setdefault((x + 1, y + 1), []).append((x, y + 1))
+            if x == 0 or not mask_bytes[row_off + x - 1]:
+                edges.setdefault((x, y + 1), []).append((x, y))
+
+    loops = []
+    while edges:
+        start = next(iter(edges))
+        nxt = edges[start].pop()
+        if not edges[start]:
+            del edges[start]
+        pts = [start]
+        cur = nxt
+        while cur != start and cur in edges:
+            pts.append(cur)
+            nxt_p = edges[cur].pop()
+            if not edges[cur]:
+                del edges[cur]
+            cur = nxt_p
+        if len(pts) >= 4:
+            # Compress collinear grid steps before RDP
+            comp = [pts[0]]
+            for i in range(1, len(pts)):
+                prev = comp[-1]
+                curr = pts[i]
+                after = pts[(i + 1) % len(pts)]
+                if (curr[0] - prev[0]) * (after[1] - curr[1]) != (curr[1] - prev[1]) * (after[0] - curr[0]):
+                    comp.append(curr)
+            if len(comp) >= 3:
+                simp = _rdp_simplify(comp + [comp[0]], eps)[:-1]
+                if len(simp) >= 3:
+                    loops.append(simp)
+
+    parts = []
+    for lp in loops:
+        coords = " ".join(f"{x + ox:g} {y + oy:g}" for x, y in lp[1:])
+        parts.append(f"m {lp[0][0] + ox:g} {lp[0][1] + oy:g} l {coords} c")
+    return " ".join(parts)
+
+
+def _sample_ass_polygons(drawing: str, curve_steps: int = 8) -> list[list[tuple[float, float]]]:
+    tokens = drawing.split()
+    polys = []
+    cur: list[tuple[float, float]] = []
+    i = 0
+    cmd = "m"
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("m", "l", "b", "c"):
+            cmd = t
+            i += 1
+            if cmd == "c" and len(cur) >= 3:
+                polys.append(cur)
+                cur = []
+            continue
+        if cmd == "m" and i + 1 < len(tokens):
+            if len(cur) >= 3:
+                polys.append(cur)
+            cur = [(float(tokens[i]), float(tokens[i + 1]))]
+            cmd = "l"
+            i += 2
+        elif cmd == "l" and i + 1 < len(tokens):
+            cur.append((float(tokens[i]), float(tokens[i + 1])))
+            i += 2
+        elif cmd == "b" and i + 5 < len(tokens) and cur:
+            p0 = cur[-1]
+            p1 = (float(tokens[i]), float(tokens[i + 1]))
+            p2 = (float(tokens[i + 2]), float(tokens[i + 3]))
+            p3 = (float(tokens[i + 4]), float(tokens[i + 5]))
+            for s in range(1, curve_steps + 1):
+                u = s / curve_steps
+                iu = 1.0 - u
+                x = iu**3 * p0[0] + 3 * iu**2 * u * p1[0] + 3 * iu * u**2 * p2[0] + u**3 * p3[0]
+                y = iu**3 * p0[1] + 3 * iu**2 * u * p1[1] + 3 * iu * u**2 * p2[1] + u**3 * p3[1]
+                cur.append((x, y))
+            i += 6
+        else:
+            i += 1
+    if len(cur) >= 3:
+        polys.append(cur)
+    return polys
+
+
+def extract_union_silhouette_drawing(shapes: list[dict], simplify_eps: float = 1.2) -> str:
+    """Build a clean, single-winding union outer silhouette (for Ink Clip / Contact Shadow)."""
+    if not shapes:
+        return ""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError as exc:
+        raise ImportError("Pillow is required for --emit-silhouette union contour tracing") from exc
+
+    x0 = int(math.floor(min(sh["bbox"][0] for sh in shapes))) - 2
+    y0 = int(math.floor(min(sh["bbox"][1] for sh in shapes))) - 2
+    x1 = int(math.ceil(max(sh["bbox"][2] for sh in shapes))) + 3
+    y1 = int(math.ceil(max(sh["bbox"][3] for sh in shapes))) + 3
+    w, h = max(4, x1 - x0), max(4, y1 - y0)
+    img = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(img)
+    for sh in shapes:
+        for poly in _sample_ass_polygons(sh["drawing"]):
+            shifted = [(px - x0, py - y0) for px, py in poly]
+            draw.polygon(shifted, fill=255)
+    return _trace_mask_contours(img.tobytes(), w, h, x0, y0, eps=simplify_eps)
+
+
+def convert_svg_to_layered_ass(
+    svg_source: str,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    decimals: int = 1,
+    normalize_svg: bool = False,
+    coalesce: str = "local",
+    delta_e: float = 0.02,
+    max_gap: float = 80.0,
+    max_waste_ratio: float = 2.5,
+    seam_bord: float = 0.35,
+    black_floor: tuple[int, int, int] | None = None,
+    white_floor: tuple[int, int, int] | None = None,
+    emit_silhouette: bool = False,
+    style: str = "Sign_3D",
+    layer: int = 0,
+    start: str = "0:00:00.00",
+    end: str = "0:00:05.00",
+) -> dict:
+    """Compile a multi-color 3D/shaded SVG into painter's-order layered ASS Dialogue events."""
+    svg_path = Path(svg_source)
+    if svg_path.exists() and svg_path.is_file():
+        content = svg_path.read_text(encoding="utf-8")
+    else:
+        content = str(svg_source)
+
+    warnings = []
+    if normalize_svg and "<svg" in content.lower():
+        content, warn = normalize_svg_with_picosvg(content)
+        if warn:
+            warnings.append(warn)
+
+    shapes = _extract_layered_svg_shapes(
+        content,
+        scale_x=scale_x,
+        scale_y=scale_y,
+        offset_x=offset_x,
+        offset_y=offset_y,
+        decimals=decimals,
+        black_floor=black_floor,
+        white_floor=white_floor,
+    )
+    if not shapes:
+        raise ValueError("No filled <path>/<polygon>/<rect> shapes found in SVG for layered mode.")
+
+    groups = coalesce_layered_shapes(
+        shapes,
+        mode=coalesce,
+        delta_e=delta_e,
+        max_gap=max_gap,
+        max_waste_ratio=max_waste_ratio,
+    )
+
+    dialogue_lines = []
+    for idx, g in enumerate(groups):
+        bgr = _rgb_to_ass_bgr(g["rgb"])
+        alpha_tag = f"\\1a&H{g['alpha']:02X}&" if g["alpha"] > 0 else ""
+        if seam_bord > 0:
+            bord_tag = f"\\3c{bgr}\\bord{seam_bord:.2f}"
+            if g["alpha"] > 0:
+                bord_tag += f"\\3a&H{g['alpha']:02X}&"
+        else:
+            bord_tag = "\\bord0"
+        tags = f"{{\\an7\\pos(0,0)\\1c{bgr}{alpha_tag}{bord_tag}\\shad0\\p1}}"
+        drawing = " ".join(g["drawings"])
+        dialogue_lines.append(
+            f"Dialogue: {layer},{start},{end},{style},facet_{idx:03d},0,0,0,,{tags}{drawing}"
+        )
+
+    silhouette = ""
+    if emit_silhouette:
+        silhouette = extract_union_silhouette_drawing(shapes)
+
+    return {
+        "raw_shape_count": len(shapes),
+        "event_count": len(dialogue_lines),
+        "coalesce": coalesce,
+        "seam_bord": seam_bord,
+        "lines": dialogue_lines,
+        "silhouette": silhouette,
+        "warnings": warnings,
+    }
+
+
+def _format_ass_document(dialogue_lines: list[str], style: str, play_res: str = "1920x1080", silhouette: str = "") -> str:
+    parts = play_res.lower().split("x")
+    rx, ry = (int(parts[0]), int(parts[1])) if len(parts) == 2 else (1920, 1080)
+    header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {rx}",
+        f"PlayResY: {ry}",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: {style},Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    if silhouette:
+        header.append(f"Comment: 0,0:00:00.00,0:00:00.00,{style},union_silhouette,0,0,0,,\\clip({silhouette})")
+    return "\n".join(header + dialogue_lines) + "\n"
+
+
 def svg_to_ass_subcommand(args):
-    """Process SVG or VectorCraft exported vector file into ASS drawing or clip."""
+    """Process SVG or VectorCraft exported vector file into ASS drawing, clip, or layered 3D events."""
+    mode = getattr(args, "mode", "single")
+    if mode == "layered":
+        try:
+            bf = _parse_rgb_triplet(getattr(args, "black_floor", None))
+            wf = _parse_rgb_triplet(getattr(args, "white_floor", None))
+            res = convert_svg_to_layered_ass(
+                args.svg_file,
+                scale_x=args.scale_x,
+                scale_y=args.scale_y,
+                offset_x=args.offset_x,
+                offset_y=args.offset_y,
+                decimals=args.decimals,
+                normalize_svg=getattr(args, "normalize_svg", False),
+                coalesce=getattr(args, "coalesce", "local"),
+                delta_e=getattr(args, "delta_e", 0.02),
+                max_gap=getattr(args, "max_gap", 80.0),
+                max_waste_ratio=getattr(args, "max_waste", 2.5),
+                seam_bord=getattr(args, "seam_bord", 0.35),
+                black_floor=bf,
+                white_floor=wf,
+                emit_silhouette=bool(getattr(args, "emit_silhouette", False)),
+                style=args.style,
+                layer=getattr(args, "layer", 0),
+                start=args.start,
+                end=args.end,
+            )
+        except (ValueError, ImportError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        for w in res["warnings"]:
+            print(f"Warning: {w}", file=sys.stderr)
+
+        out_file = getattr(args, "out", None)
+        if out_file:
+            out_p = Path(out_file)
+            if out_p.exists() and not getattr(args, "force", False):
+                print(f"Error: Output file already exists (pass --force to overwrite): {out_p}", file=sys.stderr)
+                return 1
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            doc_text = _format_ass_document(
+                res["lines"],
+                style=args.style,
+                play_res=getattr(args, "play_res", "1920x1080"),
+                silhouette=res["silhouette"],
+            )
+            out_p.write_text(doc_text, encoding="utf-8")
+            aio = _load_agent_io()
+            aio.emit_json({
+                "status": "OK",
+                "output": str(out_p),
+                "raw_shape_count": res["raw_shape_count"],
+                "event_count": res["event_count"],
+                "coalesce": res["coalesce"],
+                "seam_bord": res["seam_bord"],
+                "has_silhouette": bool(res["silhouette"]),
+            }, compact=bool(getattr(args, "compact", False)))
+        else:
+            if res["silhouette"]:
+                print(f"Comment: 0,0:00:00.00,0:00:00.00,{args.style},union_silhouette,0,0,0,,\\clip({res['silhouette']})")
+            print("\n".join(res["lines"]))
+        return 0
+
     try:
         res = convert_svg_to_ass(
             args.svg_file,
@@ -935,8 +1536,21 @@ def main(argv=None):
     subparsers.add_parser("check", help="Verify tool binaries and sandbox paths")
 
     # svg-to-ass
-    p_svg = subparsers.add_parser("svg-to-ass", help="Convert SVG path to ASS drawing or clip")
+    p_svg = subparsers.add_parser("svg-to-ass", help="Convert SVG path to ASS drawing, clip, or layered 3D events")
     p_svg.add_argument("svg_file", help="Path to SVG file or raw path string")
+    p_svg.add_argument("--mode", choices=["single", "layered"], default="single", help="single monochrome drawing or layered multi-color 3D events")
+    p_svg.add_argument("--coalesce", choices=["local", "global", "consecutive", "none"], default="local", help="OKLab coalescing mode for --mode layered (default: local)")
+    p_svg.add_argument("--delta-e", type=float, default=0.02, help="OKLab Delta-E merge threshold for --mode layered (default: 0.02)")
+    p_svg.add_argument("--max-gap", type=float, default=80.0, help="Max pixel gap between merged facets in local mode (default: 80)")
+    p_svg.add_argument("--max-waste", type=float, default=2.5, help="Max union-bbox/sum-area ratio in local mode (default: 2.5)")
+    p_svg.add_argument("--seam-bord", type=float, default=0.35, help="AA seam guard stroke width (0 disables; default: 0.35)")
+    p_svg.add_argument("--black-floor", help="Clamp darks to plate black floor R,G,B or #RRGGBB")
+    p_svg.add_argument("--white-floor", help="Clamp highlights to plate white floor R,G,B or #RRGGBB")
+    p_svg.add_argument("--emit-silhouette", action="store_true", help="Emit clean single-winding union silhouette Comment for Ink Clip/Contact Shadow")
+    p_svg.add_argument("--out", help="Write full .ass document to file (used with --mode layered)")
+    p_svg.add_argument("--force", action="store_true", help="Overwrite existing --out file")
+    p_svg.add_argument("--play-res", default="1920x1080", help="PlayRes WIDTHxHEIGHT when writing --out (default: 1920x1080)")
+    p_svg.add_argument("--layer", type=int, default=0, help="ASS Layer for layered events (default: 0)")
     p_svg.add_argument("--scale-x", type=float, default=1.0)
     p_svg.add_argument("--scale-y", type=float, default=1.0)
     p_svg.add_argument("--offset-x", type=float, default=0.0)

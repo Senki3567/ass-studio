@@ -51,6 +51,76 @@ class TestCraftBridge(unittest.TestCase):
             self.assertNotIn(r'\t(0,500,\pos', out)
             self.assertIn(r'\t(0,500,\frz15.00\fscx120.0\fscy120.0\alpha&H80&)', out)
 
+    def test_svg_to_ass_layered_polygon_coalesce_and_silhouette(self):
+        svg_xml = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<polygon points="10,10 60,10 60,60 10,60" fill="#e63946"/>'
+            '<path d="M 60 10 L 110 10 L 110 60 L 60 60 Z" fill="#e53a47"/>'
+            '<polygon points="300,10 350,10 350,60 300,60" fill="#e63946"/>'
+            '</svg>'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            svg_p = Path(td) / 'sample3d.svg'
+            out_local = Path(td) / 'local.ass'
+            out_global = Path(td) / 'global.ass'
+            svg_p.write_text(svg_xml, encoding='utf-8')
+
+            # Local spatial coalescing merges the 2 adjacent facets (10..110) but keeps distant (300..350) separate
+            p_loc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', str(svg_p),
+                 '--mode', 'layered', '--coalesce', 'local', '--delta-e', '0.02', '--max-gap', '80',
+                 '--seam-bord', '0.35', '--black-floor', '24,28,44', '--white-floor', '242,224,198',
+                 '--emit-silhouette', '--out', str(out_local), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_loc.returncode, 0, p_loc.stderr)
+            meta_loc = json.loads(p_loc.stdout)
+            self.assertEqual(meta_loc['raw_shape_count'], 3)
+            self.assertEqual(meta_loc['event_count'], 2)
+            self.assertTrue(meta_loc['has_silhouette'])
+            txt_loc = out_local.read_text(encoding='utf-8')
+            self.assertIn(r'\bord0.35', txt_loc)
+            self.assertIn('union_silhouette', txt_loc)
+
+            # Global coalescing merges all 3 same-color facets into 1 event
+            p_glob = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', str(svg_p),
+                 '--mode', 'layered', '--coalesce', 'global', '--out', str(out_global), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_glob.returncode, 0, p_glob.stderr)
+            meta_glob = json.loads(p_glob.stdout)
+            self.assertEqual(meta_glob['event_count'], 1)
+
+    def test_sdf_matcap_render_and_floor_clamp(self):
+        font_cand = Path('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
+        if not font_cand.exists():
+            self.skipTest('DejaVuSans-Bold.ttf not available')
+        with tempfile.TemporaryDirectory() as td:
+            out_ass = Path(td) / 'chrome.ass'
+            clamped_ass = Path(td) / 'chrome_clamped.ass'
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'sdf_matcap.py'), 'render',
+                 '--text', '2026', '--font', str(font_cand), '--font-size', '90',
+                 '--matcap', 'chrome', '--layers', '6', '--out', str(out_ass), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            meta = json.loads(proc.stdout)
+            self.assertEqual(meta['status'], 'OK')
+            self.assertGreaterEqual(meta['event_count'], 4)
+            self.assertTrue(meta['has_silhouette'])
+
+            proc_fc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'sdf_matcap.py'), 'floor-clamp',
+                 str(out_ass), '--black-floor', '24,28,44', '--white-floor', '242,224,198',
+                 '--out', str(clamped_ass), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_fc.returncode, 0, proc_fc.stderr)
+            meta_fc = json.loads(proc_fc.stdout)
+            self.assertGreater(meta_fc['changed_tags'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()
