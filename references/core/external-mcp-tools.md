@@ -1,11 +1,11 @@
 # External MCP & Tool Ecosystem Playbook
 
-ASS Studio's zero-dependency Python CLIs remain the universal portable baseline across all harnesses. However, when the active session exposes **specialized MCP servers** (`craft-ai-mcp`, `vectorcraft`, `effectcraft`, `photocraft`, `typesetting-subs`, `anilist`, `huggingface`, `memory`, `colab-mcp`, and the bundled `ass-studio` MCP), **use them first** whenever they produce cleaner geometry, stronger masking/motion/verification, or faster verified context than manual scripting.
+ASS Studio's zero-dependency Python CLIs remain the universal portable baseline across all harnesses. However, whenever the active session exposes **specialized MCP servers** (`craft-ai-mcp`, `vectorcraft`, `effectcraft`, `photocraft`, `typesetting-subs`, `anilist`, `huggingface`, `memory`, `colab-mcp`, and the bundled `ass-studio` MCP), **actively prioritize and maximize them across every applicable stage**—never default to manual ASS drawing, rough OpenCV/Python approximations, or hand-guessed keyframes/masks/glyphs when an integrated ArtCraft or domain MCP can do the job cleanly.
 
-> **Resolution Hierarchy (Always Graceful)**:
-> 1. **Session MCP Tool** (preferred when connected: structured I/O, live canvas/comp state, undo/redo, zero flag guessing; prefer **`craft-ai-mcp`** unified gateway when 3+ ArtCraft apps are installed)
-> 2. **ASS Studio CLI / Bridge** (`craft_bridge.py`, `sdf_matcap.py`, `typesetting_subs.py`, `colab_bridge.py`, `studio_pipeline.py`)
-> 3. **Pure-Python / Manual Fallback** (when running on a minimal harness without external MCPs)
+> **Resolution Hierarchy (ArtCraft-First When Present, Always Graceful)**:
+> 1. **Session MCP Tool (Default Primary Engine when connected)**: Structured I/O, live canvas/comp state, undo/redo, zero flag guessing. Prefer **`craft-ai-mcp`** unified gateway when 3+ ArtCraft apps are installed, and pull exact sequences via `craft_bridge.py recipe <task>` before running commands.
+> 2. **ASS Studio CLI / Native ArtCraft Bridge**: `craft_bridge.py` (with native `/usr/bin/*-cli`), `sdf_matcap.py`, `typesetting_subs.py`, `colab_bridge.py`, `studio_pipeline.py`.
+> 3. **Pure-Python / Manual Fallback**: Use **only** for trivial flat 2D signs (`<15` vertices) or on minimal/headless harnesses where ArtCraft and external MCPs are genuinely absent.
 
 ---
 
@@ -29,7 +29,7 @@ ASS Studio's zero-dependency Python CLIs remain the universal portable baseline 
 
 ## 2. Anti-Patterns to Avoid
 
-1. **Hand-coding 30+ Bézier coordinates in `\p1` or `\clip`** when `vectorcraft`, `photocraft`, or `effectcraft` (`roto.*` + `layer.autoTrace`) MCP is connected.
+1. **Defaulting to manual/Python fallback when ArtCraft is already installed/connected**: Never hand-code 30+ Bézier coordinates, approximate hair/hand occluders with rough OpenCV polygons, eyeball 4-corner perspective, or skip Tier-2 font glyph cleanup when `vectorcraft`, `photocraft`, or `effectcraft` MCP/CLI is available in the session.
 2. **Dumping raw 260 KB `command_list` schemas** every turn — call `craft_bridge.py recipe <task> --compact` (or `ass_motion(action="craft_recipe")`) first for verified minimal command sequences.
 3. **Guessing multi-segment `\t` easing or spring/overshoot curves by hand** when `effectcraft` MCP is connected. Prototype in EffectCraft (`add_keyframe` / `run_script`), preview with `render_frame`, sample at exact video PTS, and compile via `craft_bridge.py keyframes-to-ass`.
 4. **Guessing character genders, honorifics, or official Romanization/Vietnamese naming** during JP/EN–VI localization when `anilist` MCP is connected. Query `get_anime` / `get_character` first and lock into `series_bible.json` (and `memory` MCP if used).

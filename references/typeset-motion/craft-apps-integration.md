@@ -52,9 +52,14 @@ flowchart TD
 
 ---
 
-## 3. Step-by-Step Execution (MCP-First, Gateway-Aware, CLI Fallback)
+## 3. Step-by-Step Execution (ArtCraft-First Mandate, MCP-First, CLI Fallback)
 
-> **MCP-First Rule**: Whenever `craft-ai-mcp` (unified gateway) or standalone `vectorcraft`, `effectcraft`, and `photocraft` MCP servers are connected in the active session, drive them **directly via MCP tools** (structured JSON, undoable history, `command_batch`, live preview). Fall back to `/snap/bin/<app>.cli` only on harnesses without MCP.
+> **ArtCraft-First Execution Mandate (Maximize When Present)**:
+> Whenever `vectorcraft`, `effectcraft`, `photocraft`, or `craft-ai-mcp` are available in the active session (connected MCP tools or `craft_bridge.py check` reporting native/snap binaries), **treat ArtCraft Suite as the primary production engine and maximize its use across every eligible stage**:
+> - **Route through ArtCraft first** for: vector logos/emblems/curved/3D signs & episodic batch SVGs (`vectorcraft`), Tier-2 Vietnamese font glyph completion (`vectorcraft` + `font-assist`), `contentAware` cleanplates / alpha `\iclip` masks / MatCap spheres (`photocraft`), Roto/AutoTrace animated masks (`effectcraft` → `extract-masks`), 4-corner planar perspective tracking (`effectcraft` → `extract-cornerpin`), beat-reactive audio KFX (`effectcraft` → `extract-audio-kfx`), AE expressions / Null rigs (`effectcraft` → `extract-keyframes`), Rec.709 color scopes, and Dual-Diff Critic (`render-compare`).
+> - **Pull playbooks immediately**: Run `craft_bridge.py recipe <task> --compact` (or `ass_motion(action="craft_recipe")`) before authoring to get exact verified MCP command sequences instead of guessing flags or abandoning MCP.
+> - **When NOT to use ArtCraft**: Keep trivial flat 2D signs (`<15` vertices, basic `\pos`/`\an` text) in direct ASS, and fall back to pure-Python/OpenCV or Colab only when ArtCraft is genuinely absent from the runtime.
+> - **Transport & Paths**: Drive ArtCraft **via MCP tools first** (structured JSON, undoable history, `command_batch`, live preview), falling back to native `/usr/bin/<app>-cli` (or `/snap/bin/<app>.cli` on Snap) only on harnesses without MCP. Native `.deb` installs read/write directly in the workspace (or PhotoCraft's `--automation-read-root` / `--automation-write-root`); only Snap installs require staging under `~/snap/<app>/current/ass_studio_work/`.
 
 ### Step 0: Unified Discovery via `craft-ai-mcp` (When Gateway Is Connected)
 Instead of guessing raw command names across apps, follow the 4-step lazy discovery pattern:
@@ -66,24 +71,24 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
 ### Step 1: Decomposer & Vector Authoring (`vectorcraft` MCP)
 1. Extract a representative frame showing the sign or foreground occluder via `video_frames.py`.
 2. Drive **VectorCraft via MCP**:
-   - Discover commands via `vectorcraft.command_list` and inspect state via `vectorcraft.doc_inspect`.
+   - Pull the verified sequence via `craft_bridge.py recipe logo_trace --compact` (or `sign_3d_tracked` / `batch_episodic_signs` / `font_vi_tier2`), or inspect state via `vectorcraft.doc_inspect`.
    - Open/place the reference frame (`vectorcraft.open_file`), then build logos, emblems, ribbons, curved text, or occluder silhouettes with `vectorcraft.draw_path`, `vectorcraft.draw_shape`, `vectorcraft.add_text`, `vectorcraft.set_paint`, `vectorcraft.apply_effect`, `vectorcraft.transform`, and boolean `vectorcraft.pathfinder` (chain steps with `vectorcraft.command_batch`).
    - Inspect live canvas via `vectorcraft.render_preview` (or `vectorcraft.ui_screenshot`).
-   - Export SVG into the Snap-writable directory via `vectorcraft.export` → `~/snap/vectorcraft/current/ass_studio_work/sign.svg`.
+   - Export SVG into the workspace (`work/sign.svg`; on Snap installs use `~/snap/vectorcraft/current/ass_studio_work/sign.svg`) or copy via `clipboard.exportSvg` for stdin piping.
 3. Convert SVG to ASS (`\p1`, `\clip`/`\iclip`, or layered 3D events) via `craft_bridge.py` (or `ass_motion` action `craft_bridge`, `subcmd: "svg-to-ass"`):
    ```bash
-   python3 scripts/craft_bridge.py svg-to-ass ~/snap/vectorcraft/current/ass_studio_work/mask.svg --format clip --compact
-   python3 scripts/craft_bridge.py svg-to-ass ~/snap/vectorcraft/current/ass_studio_work/sign3d.svg --mode layered --emit-silhouette --out sign3d.ass --compact
+   python3 scripts/craft_bridge.py svg-to-ass work/mask.svg --format clip --compact
+   python3 scripts/craft_bridge.py svg-to-ass work/sign3d.svg --mode layered --emit-silhouette --out sign3d.ass --compact
    ```
 
 ### Step 2: Raster Masking, Cleanplates & MatCap Sampling (`photocraft` MCP)
 1. Open the extracted video frame in **PhotoCraft** (via `photocraft` MCP or `craft-ai-mcp`).
-2. Stage all input/output images inside `~/snap/photocraft/current/ass_studio_work/` (never `/tmp/` or `~/.gemini/`).
+2. Keep input/output images inside PhotoCraft's configured `--automation-read-root` / `--automation-write-root` (or `~/snap/photocraft/current/ass_studio_work/` on Snap builds; never `/tmp/` or `~/.gemini/`).
 3. **Foreground Occluder Alpha Mask → `\iclip(...)`**:
    - Isolate foreground hair, hands, or sleeves on a transparent layer and export PNG with alpha (`occluder.png`).
    - Trace directly into clean `nonzero`-winding ASS contours (auto-detects alpha vs. luma, filters noise specks via `--min-area`):
      ```bash
-     python3 scripts/craft_bridge.py mask-to-ass ~/snap/photocraft/current/ass_studio_work/occluder.png \
+     python3 scripts/craft_bridge.py mask-to-ass work/occluder.png \
          --format iclip --simplify-eps 1.2 --min-area 12 --compact
      ```
 4. **MatCap Sphere Extraction → `sdf_matcap.py`**:
