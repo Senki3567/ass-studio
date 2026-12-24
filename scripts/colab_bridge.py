@@ -91,6 +91,7 @@ WORKER_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "embed": {"rel_path": "colab_embed_worker.py", "default_args": [], "sibling_deps": []},
     "vector": {"rel_path": "colab_vector_worker.py", "default_args": [], "sibling_deps": ["_common.py", "craft_bridge.py", "libass_render.py"]},
+    "cleanplate": {"rel_path": "colab_workers/cleanplate_mask_worker.py", "default_args": [], "sibling_deps": ["_common.py", "agent_io.py"]},
 }
 
 BRIDGE_SCHEMAS: dict[str, dict[str, Any]] = {

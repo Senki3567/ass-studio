@@ -51,17 +51,17 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["qc", "deliver_gate", "series_qc", "lint_tags", "timing_qc", "font_audit", "style_torture", "fbf_audit", "kfx_inspect", "compare", "probe_env"],
     },
     "ass_edit": {
-        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, run EN-VI sub_align / ocr_worker, or search/download subtitle archives.",
+        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, run local audio_timing (SubWave waveform/Lazy retime/smart-split), EN-VI sub_align / ocr_worker, or search/download subtitle archives.",
         "actions": [
-            "inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf",
+            "inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "mux_preflight",
             "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds",
-            "sub_align", "ocr_worker",
+            "audio_timing", "sub_align", "ocr_worker",
             "subs_search", "subs_anime", "subs_episode", "subs_download",
         ],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, pre-typesetting sign-probe, mpv-probe true-color measurement, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, and 1-shot preview burn + 2x ROI crop.",
-        "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "preview_burn"],
+        "description": "Visual QA pipeline, pre-typesetting sign-probe, mpv-probe true-color measurement, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, video-driven blur_match, and 1-shot preview burn + 2x ROI crop.",
+        "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {
         "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, object_clip, and craft_bridge (VectorCraft SVG->ASS, EffectCraft keyframes/render-compare).",
@@ -72,8 +72,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["inspect", "search", "match_font", "match_image", "vi_patch", "verify", "tweak"],
     },
     "ass_colab": {
-        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, vector).",
-        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_curved_text", "run_param_opt", "run_embed", "run_vector"],
+        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, cleanplate, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, vector).",
+        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_cleanplate", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_curved_text", "run_param_opt", "run_embed", "run_vector"],
     },
 }
 
@@ -519,6 +519,20 @@ def dispatch_ass_edit(
             return _err_json("missing_arg", "fid is required for subs_download", field_path="$.fid")
         argv = ["download", str(fid), "--output", output_path or out_dir or "."]
         return _run_cli("typesetting_subs.py", argv, compact=compact)
+    if action == "mux_preflight":
+        if not ass_path:
+            return _err_json("missing_arg", "ass_path is required for mux_preflight", field_path="$.ass_path")
+        argv = ["mux-preflight", ass_path]
+        for fd in font_dirs or []:
+            argv.extend(["--font-dir", fd])
+        if extra_args:
+            argv.extend(extra_args)
+        return _run_cli("font_pack.py", argv, compact=compact)
+    if action == "audio_timing":
+        argv = list(extra_args or [])
+        if not argv:
+            return _err_json("missing_arg", "extra_args is required for audio_timing (e.g. ['waveform', 'ep.mkv', '--output', 'ep.waveform.json'])", field_path="$.extra_args")
+        return _run_cli("audio_timing.py", argv, compact=compact)
     if action == "sub_align":
         argv = list(extra_args or [])
         if not argv:
@@ -609,6 +623,7 @@ def dispatch_ass_visual(
     crop_out: str | None = None,
     times_sec: list[float] | None = None,
     expected_color: str | None = None,
+    extra_args: list[str] | None = None,
     force: bool = False,
     compact: bool = True,
 ) -> str:
@@ -681,6 +696,15 @@ def dispatch_ass_visual(
         if force:
             argv.append("--force")
         return _run_cli("visual_evidence.py", argv, compact=compact)
+    if action == "blur_match":
+        argv = list(extra_args or [])
+        if video_path and "--video" not in argv:
+            argv.extend(["--video", video_path])
+        if output_path and "--output" not in argv:
+            argv.extend(["--output", output_path])
+        if not argv:
+            return _err_json("missing_arg", "extra_args is required for blur_match (e.g. ['--frames-dir', 'frames/', '--point', '640,360'])", field_path="$.extra_args")
+        return _run_cli("blur_match.py", argv, compact=compact)
     if action == "ruler_crop":
         if not image_path or not output_path:
             return _err_json("missing_arg", "image_path and output_path are required for ruler_crop", field_path="$")
@@ -1042,6 +1066,7 @@ def dispatch_ass_colab(
         "run_audio": "audio",
         "run_mesh_track": "mesh-track",
         "run_roto": "roto",
+        "run_cleanplate": "cleanplate",
         "run_depth_surface": "depth-surface",
         "run_ocr_sr": "ocr-sr",
         "run_sign_scan": "sign-scan",

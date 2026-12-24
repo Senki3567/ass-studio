@@ -2332,6 +2332,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_vg.add_argument("--precision", type=int, default=2)
     p_vg.add_argument("--output", help="Optional output JSON path")
 
+    p_tf = sub.add_parser("texture-fill", help="Clip a vector texture ASS drawing inside a base outline drawing (RheaSigns AddTexture)")
+    p_tf.add_argument("--base", required=True, help="Target outline/shape ASS drawing")
+    p_tf.add_argument("--texture", required=True, help="Vector texture/pattern ASS drawing to clip inside --base")
+    p_tf.add_argument("--p-scale", type=int, default=1, choices=[1, 2, 3, 4])
+    p_tf.add_argument("--precision", type=int, default=2)
+    p_tf.add_argument("--bezier-steps", type=int, default=16)
+    p_tf.add_argument("--backend", choices=["auto", "pyclipper", "shapely"], default="auto")
+    p_tf.add_argument("--output", help="Optional output JSON path")
+
     agent_io = _get_agent_io()
     for _sp in sub.choices.values():
         agent_io.add_compact_arg(_sp)
@@ -2414,6 +2423,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "required_args": [],
             "optional_flags": ["--mode", "--width", "--height", "--steps", "--direction", "--precision", "--output", "--compact"],
             "minimal_example": 'python3 scripts/shape_ops.py vector-gradient --mode box --width 200 --height 100 --steps 8 --compact',
+        },
+        "texture-fill": {
+            "schema": "ass-studio.cli-schema.v1",
+            "command": "shape_ops.py texture-fill",
+            "required_args": ["--base", "--texture"],
+            "optional_flags": ["--p-scale", "--precision", "--bezier-steps", "--backend", "--output", "--compact"],
+            "minimal_example": 'python3 scripts/shape_ops.py texture-fill --base "m 0 0 l 100 0 100 100 0 100" --texture "m 0 10 l 120 10 120 30 0 30 m 0 50 l 120 50 120 70 0 70" --compact',
         },
     }
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2540,6 +2556,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 direction=args.direction,
                 precision=args.precision,
             )
+        elif args.command == "texture-fill":
+            result = boolean_op(
+                args.base,
+                args.texture,
+                op="intersection",
+                p_scale=args.p_scale,
+                precision=args.precision,
+                bezier_steps=args.bezier_steps,
+                backend=args.backend,
+            )
+            result["operation"] = "texture-fill"
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2

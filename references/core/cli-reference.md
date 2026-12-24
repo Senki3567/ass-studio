@@ -17,6 +17,9 @@
 | **FBF Occlusion Masking (`\iclip`)** | `object_clip.py discover` → `object_clip.py segment --backend auto|onnx|color` → `object_clip.py apply --mode iclip` |
 | **Font Matching & VI Patching** | `font_db.py match-font orig.ttf --text "Câu đích"` · `font_vi_patch.py patch base.ttf --out patched.ttf` |
 | **Hash-Locked `.ass` Editing** | `ass_tools.py inspect ep.ass --compact` → `ass_tools.py patch ...` → `ass_tools.py compare orig.ass cand.ass --compact` |
+| **Video-Driven Auto-Blur Match** | `python3 scripts/blur_match.py --frames-dir frames/ --point x,y --mode continuous --compact` |
+| **Local Audio Timing & SubWave JSON** | `python3 scripts/audio_timing.py waveform ep.mkv --output ep.waveform.json --compact` → `audio_timing.py retime ep.ass --waveform ep.waveform.json --output cand.ass --compact` |
+| **MKV Mux Preflight & Texture Fill** | `python3 scripts/font_pack.py mux-preflight ep.ass --font-dir Fonts/ --compact` · `python3 scripts/shape_ops.py texture-fill --base "..." --texture "..." --compact` |
 
 > **Coordinate & Time Conventions**: `--roi x,y,w,h`, `--points "x1,y1;x2,y2"`, `--play-res WxH`, consistent `0-based` frame indices / PTS (`frame_0001.png..N` automatically rebases to `0..N-1` when `frames.json` is absent).
 
@@ -27,9 +30,9 @@
 | Layer | Role for the Agent | Primary Entry-Point Scripts |
 |---|---|---|
 | **Layer D — Orchestrators & Bridges** | 1-shot high-level gates (prefer first) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
-| **Layer A — Visual & Measurement Primitives** | Fast *view, coordinate/color probe, 2× burn-in / all-unique-sheet* inspection | `video_frames.py`, `visual_evidence.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
+| **Layer A — Visual & Measurement Primitives** | Fast *view, coordinate/color probe, blur match, 2× burn-in / all-unique-sheet* inspection | `video_frames.py`, `visual_evidence.py`, `blur_match.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
 | **Layer B — ASS & Geometry Core Primitives** | Hash-locked `.ass` structure ops & pure vector math | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py` |
-| **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
+| **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `audio_timing.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
 
 <details>
 <summary><strong>Internal Modules (Do not invoke directly — direct execution returns an `internal_module` JSON pointing to the entry point)</strong></summary>

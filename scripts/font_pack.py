@@ -396,6 +396,152 @@ def compile_ass_shapes_to_ttf(shapes_input, out_ttf, family_name, upem=1000, cur
     }
 
 
+def mux_preflight_ass(
+    ass_path,
+    *,
+    font_dirs=None,
+    video_path=None,
+    output_mkv=None,
+    execute=False,
+    encoding=None,
+):
+    """Preflight MKV muxing: verify referenced fonts, detect variable fonts (fvar),
+    flag family collisions, and build a safe mkvmerge command (dry-run by default)."""
+    import shutil
+    import subprocess
+
+    ass_p = Path(ass_path).resolve()
+    if not ass_p.is_file():
+        raise FileNotFoundError(f'ASS file not found: {ass_p}')
+
+    doc = Document.read(ass_p, encoding)
+    usage = collect_ass_font_chars(doc)
+    referenced = sorted(usage.keys())
+
+    has_fonttools = True
+    try:
+        from fontTools.ttLib import TTCollection, TTFont
+    except ImportError:
+        has_fonttools = False
+        TTFont = None  # type: ignore[assignment]
+        TTCollection = None  # type: ignore[assignment]
+
+    font_files: list[Path] = []
+    for fdir in (font_dirs or []):
+        dp = Path(fdir).resolve()
+        if dp.is_dir():
+            for fp in sorted(dp.rglob('*')):
+                if fp.is_file() and fp.suffix.lower() in {'.ttf', '.otf', '.ttc', '.woff', '.woff2'}:
+                    font_files.append(fp)
+
+    family_index: dict[str, list[dict[str, Any]]] = {}
+    all_variable_fonts: list[dict[str, Any]] = []
+    duplicate_families: list[dict[str, Any]] = []
+    scan_errors: list[dict[str, str]] = []
+
+    if has_fonttools and TTFont is not None:
+        for fp in font_files:
+            try:
+                is_ttc = fp.suffix.lower() == '.ttc'
+                faces = list(TTCollection(str(fp), lazy=True).fonts) if (is_ttc and TTCollection is not None) else [TTFont(str(fp), lazy=True)]
+                for face_idx, font in enumerate(faces):
+                    try:
+                        name_tbl = font.get('name')
+                        fams: set[str] = set()
+                        if name_tbl is not None:
+                            for rec in name_tbl.names:
+                                if rec.nameID in (1, 16):
+                                    try:
+                                        val = rec.toUnicode().strip()
+                                        if val:
+                                            fams.add(val)
+                                    except Exception:
+                                        pass
+                        is_var = 'fvar' in font
+                        axes = [ax.axisTag for ax in font['fvar'].axes] if is_var else []
+                        info = {'path': str(fp), 'face_index': face_idx, 'families': sorted(fams), 'variable': is_var, 'axes': axes}
+                        if is_var:
+                            all_variable_fonts.append(info)
+                        for fam in fams:
+                            family_index.setdefault(fam.lower(), []).append(info)
+                    finally:
+                        font.close()
+            except Exception as exc:
+                scan_errors.append({'path': str(fp), 'error': str(exc)})
+
+    matched_files: list[str] = []
+    missing_fonts: list[str] = []
+    variable_fonts: list[dict[str, Any]] = []
+    matched_set: set[str] = set()
+    var_seen: set[tuple[str, int]] = set()
+    for fam in referenced:
+        hits = family_index.get(fam.lower(), [])
+        if not hits:
+            missing_fonts.append(fam)
+        else:
+            unique_paths = sorted({h['path'] for h in hits})
+            if len(unique_paths) > 1:
+                duplicate_families.append({'family': fam, 'files': unique_paths})
+            for h in hits:
+                if h['path'] not in matched_set:
+                    matched_set.add(h['path'])
+                    matched_files.append(h['path'])
+                if h['variable']:
+                    vk = (h['path'], h['face_index'])
+                    if vk not in var_seen:
+                        var_seen.add(vk)
+                        variable_fonts.append(h)
+
+    mkvmerge_bin = shutil.which('mkvmerge')
+    mkvmerge_cmd: list[str] | None = None
+    if video_path and output_mkv:
+        vid_res = Path(video_path).resolve()
+        out_res = Path(output_mkv).resolve()
+        mkvmerge_cmd = [mkvmerge_bin or 'mkvmerge', '-o', str(out_res), str(vid_res), str(ass_p)]
+        for fp in matched_files:
+            mime = 'font/otf' if fp.lower().endswith('.otf') else 'font/ttf'
+            mkvmerge_cmd.extend(['--attachment-mime-type', mime, '--attach-file', fp])
+
+    executed = False
+    if execute:
+        if not mkvmerge_bin:
+            raise RuntimeError('mkvmerge not found on PATH; cannot execute mux.')
+        if not mkvmerge_cmd or not video_path or not output_mkv:
+            raise ValueError('--execute requires both --video and --output-mkv.')
+        if Path(output_mkv).resolve() == Path(video_path).resolve():
+            raise ValueError('Refusing --execute: --output-mkv must differ from --video (no in-place overwrite).')
+        if missing_fonts:
+            raise ValueError(f'Refusing --execute: missing referenced fonts {missing_fonts}.')
+        subprocess.run(mkvmerge_cmd, check=True)
+        executed = True
+
+    if not has_fonttools:
+        status = 'UNKNOWN'
+    elif missing_fonts or scan_errors:
+        status = 'FAIL'
+    elif variable_fonts or duplicate_families:
+        status = 'WARN'
+    else:
+        status = 'PASS'
+
+    return {
+        'ok': status in ('PASS', 'WARN'),
+        'status': status,
+        'schema': 'ass-studio.mux-preflight.v1',
+        'ass': str(ass_p),
+        'fonttools_available': has_fonttools,
+        'mkvmerge_available': mkvmerge_bin is not None,
+        'referenced_fonts': referenced,
+        'matched_attachments': matched_files,
+        'missing_fonts': missing_fonts,
+        'variable_fonts': variable_fonts,
+        'duplicate_families': duplicate_families,
+        'scan_errors': scan_errors,
+        'mkvmerge_cmd': mkvmerge_cmd,
+        'executed': executed,
+    }
+
+
 def _load_agent_io():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -451,6 +597,14 @@ def main(argv=None):
     a2t.add_argument('--output', required=True)
     a2t.add_argument('--upem', type=int, default=1000)
 
+    mp = sub.add_parser('mux-preflight', help='Verify fonts, detect variable fonts (fvar), and build safe mkvmerge command (dry-run by default)')
+    mp.add_argument('ass')
+    mp.add_argument('--font-dir', action='append', default=[])
+    mp.add_argument('--video', default=None)
+    mp.add_argument('--output-mkv', default=None)
+    mp.add_argument('--execute', action='store_true', default=False)
+    mp.add_argument('--encoding', default=None)
+
     aio.add_agent_flags(p)
     schema_rc = aio.maybe_emit_schema(
         argv,
@@ -460,6 +614,7 @@ def main(argv=None):
             None: 'python3 scripts/font_pack.py subset ep.ass --font-dir Fonts --out-dir subset_out --compact',
             'subset': 'python3 scripts/font_pack.py subset ep.ass --font-dir Fonts --out-dir subset_out --compact',
             'ass2ttf': 'python3 scripts/font_pack.py ass2ttf --shapes-json shapes.json --family SignShapes --output shapes.ttf --compact',
+            'mux-preflight': 'python3 scripts/font_pack.py mux-preflight ep.ass --font-dir Fonts --video ep.mkv --output-mkv ep_muxed.mkv --compact',
         },
     )
     if schema_rc is not None:
@@ -471,6 +626,11 @@ def main(argv=None):
             res = subset_fonts_for_ass(
                 args.ass, font_dirs=args.font_dir, out_dir=args.out_dir,
                 rename_prefix=args.rename_prefix, encoding=args.encoding,
+            )
+        elif args.command == 'mux-preflight':
+            res = mux_preflight_ass(
+                args.ass, font_dirs=args.font_dir, video_path=args.video,
+                output_mkv=args.output_mkv, execute=args.execute, encoding=args.encoding,
             )
         else:
             raw = json.loads(Path(args.shapes_json).read_text(encoding='utf-8'))

@@ -788,6 +788,16 @@ def lint_event_text(text, duration_ms=None):
         # Check drawing mode changes
         p_hits = re.findall(r'\\p(\d+)', blk)
         if p_hits:
+            for p_raw in p_hits:
+                p_val = int(p_raw)
+                if p_val > 9:
+                    issues.append({
+                        'issue': 'drawing_scale_out_of_range',
+                        'severity': 'error',
+                        'p_scale': p_val,
+                        'block_index': b_idx,
+                        'detail': f'\\p{p_val} exceeds valid ASS drawing scale range 0..9',
+                    })
             new_mode = int(p_hits[-1])
             if new_mode != drawing_mode:
                 if drawing_mode > 0 and active_p_runs:
@@ -835,6 +845,12 @@ def lint_event_text(text, duration_ms=None):
         bad_tokens = [tok for tok in tokens if not DRAWING_TOKEN_RE.match(tok)]
         if bad_tokens:
             issues.append({'issue': 'non_drawing_text_while_p_mode_active', 'sample_tokens': bad_tokens[:5]})
+    if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', text):
+        issues.append({
+            'issue': 'event_control_bytes',
+            'severity': 'warning',
+            'detail': 'Non-printable ASCII control byte(s) detected in event text; may corrupt Aegisub/libass parsing',
+        })
     if fay_vi_hit:
         issues.append({
             'issue': 'fay_vietnamese_diacritic_cluster',
