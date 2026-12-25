@@ -338,6 +338,105 @@ class TestCraftBridge(unittest.TestCase):
             self.assertEqual(fa_data['vi_required'], 134)
             self.assertIn('vectorcraft_tier2_workflow', fa_data)
 
+    def test_audit_regressions_single_out_defs_layer_index_and_sdf_validation(self):
+        from craft_bridge import _js_resolve_layer, convert_svg_to_layered_ass, extract_union_silhouette_drawing
+
+        # 1. ExtendScript layer resolution handles both 1-based numeric index and named layer
+        js_num = _js_resolve_layer("2")
+        self.assertIn('comp.layer("2")', js_num)
+        self.assertIn('comp.layer(2)', js_num)
+        js_named = _js_resolve_layer("Sign Layer")
+        self.assertIn('comp.layer("Sign Layer")', js_named)
+        self.assertNotIn('comp.layer(1)', js_named)
+
+        # 2. Layered SVG ignores <defs>, <clipPath>, <mask>
+        svg_defs = (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<defs><path id="d1" d="M 0 0 L 50 0 L 50 50 Z" fill="#00ff00"/></defs>'
+            '<clipPath id="c1"><rect x="0" y="0" width="50" height="50" fill="#0000ff"/></clipPath>'
+            '<mask id="m1"><rect x="0" y="0" width="50" height="50" fill="#ffffff"/></mask>'
+            '<rect x="10" y="10" width="20" height="20" fill="#ff0000"/>'
+            '</svg>'
+        )
+        res_defs = convert_svg_to_layered_ass(svg_defs)
+        self.assertEqual(res_defs['raw_shape_count'], 1)
+
+        # 3. Silhouette extraction caps huge bbox without OOM
+        huge_shapes = [
+            {"drawing": "m 0 0 l 200 0 l 200 200 l 0 200 c", "bbox": (0.0, 0.0, 200.0, 200.0)},
+            {"drawing": "m 20000 20000 l 20200 20000 l 20200 20200 l 20000 20200 c", "bbox": (20000.0, 20000.0, 20200.0, 20200.0)},
+        ]
+        sil = extract_union_silhouette_drawing(huge_shapes)
+        self.assertTrue(sil.startswith('m '))
+
+        with tempfile.TemporaryDirectory() as td:
+            # 4. svg-to-ass --mode single honors --out and --force
+            svg_p = Path(td) / 'one.svg'
+            out_p = Path(td) / 'one.ass'
+            svg_p.write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M 0 0 L 10 10 Z" fill="#ff0000"/></svg>', encoding='utf-8')
+            p1 = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', str(svg_p),
+                 '--format', 'dialogue', '--out', str(out_p), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertTrue(out_p.is_file())
+            self.assertIn('[Events]', out_p.read_text(encoding='utf-8'))
+            p_guard = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', str(svg_p),
+                 '--out', str(out_p)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_guard.returncode, 0)
+
+            # 5. Missing input / malformed XML returns clean exit 1 without traceback
+            p_empty = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', '--mode', 'layered'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_empty.returncode, 1)
+            self.assertNotIn('Traceback', p_empty.stderr)
+
+            bad_svg = Path(td) / 'bad.svg'
+            bad_svg.write_text('<svg><unclosed', encoding='utf-8')
+            p_bad = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'craft_bridge.py'), 'svg-to-ass', str(bad_svg), '--mode', 'layered'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad.returncode, 1)
+            self.assertNotIn('Traceback', p_bad.stderr)
+
+            # 6. sdf_matcap rejects unknown preset and floor-clamp only edits inside {...}
+            p_bad_mc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'sdf_matcap.py'), 'render',
+                 '--text', 'A', '--font', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+                 '--matcap', 'nonexistent_preset', '--out', str(Path(td) / 'x.ass')],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad_mc.returncode, 1)
+            self.assertIn('Unknown matcap preset', p_bad_mc.stderr)
+
+            in_ass = Path(td) / 'in.ass'
+            out_fc = Path(td) / 'fc.ass'
+            in_ass.write_text(
+                '[Events]\n'
+                'Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\1c&H000000&\\4c&HFFFFFF}Literal \\1c&H000000&\n',
+                encoding='utf-8',
+            )
+            p_fc = subprocess.run(
+                [sys.executable, str(SCRIPTS / 'sdf_matcap.py'), 'floor-clamp',
+                 str(in_ass), '--black-floor', '16,20,32', '--white-floor', '240,235,230',
+                 '--out', str(out_fc), '--compact'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fc.returncode, 0, p_fc.stderr)
+            meta_fc = json.loads(p_fc.stdout)
+            self.assertEqual(meta_fc['changed_tags'], 2)
+            fc_txt = out_fc.read_text(encoding='utf-8')
+            self.assertIn(r'\1c&H201410&', fc_txt)
+            self.assertIn(r'\4c&HE6EBF0', fc_txt)
+            self.assertIn(r'Literal \1c&H000000&', fc_txt)
+
 
 if __name__ == '__main__':
     unittest.main()

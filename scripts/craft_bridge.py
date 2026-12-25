@@ -725,11 +725,17 @@ def _extract_layered_svg_shapes(
     white_floor: tuple[int, int, int] | None = None,
 ) -> list[dict]:
     import xml.etree.ElementTree as ET
-    root = ET.fromstring(svg_content)
+    try:
+        root = ET.fromstring(svg_content)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid SVG XML: {exc}") from exc
     shapes = []
+    skip_tags = {"defs", "clippath", "mask", "symbol", "marker", "pattern", "title", "desc", "metadata", "style", "script"}
 
     def _walk(elem, parent_fill: str, parent_op: float, ptx: float, pty: float):
         tag = elem.tag.split("}")[-1].lower()
+        if tag in skip_tags:
+            return
         tx_l, ty_l = _parse_translate(elem.attrib.get("transform", ""))
         tx_cur, ty_cur = ptx + tx_l, pty + ty_l
         fill_attr = elem.attrib.get("fill", "").strip()
@@ -1140,14 +1146,26 @@ def extract_union_silhouette_drawing(shapes: list[dict], simplify_eps: float = 1
     y0 = int(math.floor(min(sh["bbox"][1] for sh in shapes))) - 2
     x1 = int(math.ceil(max(sh["bbox"][2] for sh in shapes))) + 3
     y1 = int(math.ceil(max(sh["bbox"][3] for sh in shapes))) + 3
-    w, h = max(4, x1 - x0), max(4, y1 - y0)
+    raw_w, raw_h = max(4, x1 - x0), max(4, y1 - y0)
+    max_pixels = 16_000_000  # 16 MP cap (~16 MB L-mode) to prevent OOM on outlier coords
+    scale = 1.0
+    if raw_w * raw_h > max_pixels:
+        scale = math.sqrt(max_pixels / float(raw_w * raw_h))
+    w = max(4, int(math.ceil(raw_w * scale)))
+    h = max(4, int(math.ceil(raw_h * scale)))
     img = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(img)
     for sh in shapes:
         for poly in _sample_ass_polygons(sh["drawing"]):
-            shifted = [(px - x0, py - y0) for px, py in poly]
+            shifted = [((px - x0) * scale, (py - y0) * scale) for px, py in poly]
             draw.polygon(shifted, fill=255)
-    return _trace_mask_contours(img.tobytes(), w, h, x0, y0, eps=simplify_eps)
+    inv_scale = 1.0 / scale
+    return _trace_mask_contours(
+        img.tobytes(), w, h, x0, y0,
+        eps=simplify_eps * scale,
+        scale_x=inv_scale,
+        scale_y=inv_scale,
+    )
 
 
 def convert_svg_to_layered_ass(
@@ -1282,8 +1300,12 @@ def svg_to_ass_subcommand(args):
         if not svg_files:
             print(f"Error: No .svg files found in {in_dir}", file=sys.stderr)
             return 1
-        bf = _parse_rgb_triplet(getattr(args, "black_floor", None))
-        wf = _parse_rgb_triplet(getattr(args, "white_floor", None))
+        try:
+            bf = _parse_rgb_triplet(getattr(args, "black_floor", None))
+            wf = _parse_rgb_triplet(getattr(args, "white_floor", None))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         items = []
         max_events = 0
         warn_count = 0
@@ -1292,63 +1314,67 @@ def svg_to_ass_subcommand(args):
             if out_ass.exists() and not getattr(args, "force", False):
                 print(f"Error: Output file already exists (pass --force to overwrite): {out_ass}", file=sys.stderr)
                 return 1
-            if getattr(args, "mode", "single") == "layered":
-                res = convert_svg_to_layered_ass(
-                    str(sf),
-                    scale_x=args.scale_x,
-                    scale_y=args.scale_y,
-                    offset_x=args.offset_x,
-                    offset_y=args.offset_y,
-                    decimals=args.decimals,
-                    normalize_svg=getattr(args, "normalize_svg", False),
-                    coalesce=getattr(args, "coalesce", "local"),
-                    delta_e=getattr(args, "delta_e", 0.02),
-                    max_gap=getattr(args, "max_gap", 80.0),
-                    max_waste_ratio=getattr(args, "max_waste", 2.5),
-                    seam_bord=getattr(args, "seam_bord", 0.35),
-                    black_floor=bf,
-                    white_floor=wf,
-                    emit_silhouette=bool(getattr(args, "emit_silhouette", False)),
-                    style=args.style,
-                    layer=getattr(args, "layer", 0),
-                    start=args.start,
-                    end=args.end,
-                )
-                doc_text = _format_ass_document(
-                    res["lines"],
-                    style=args.style,
-                    play_res=getattr(args, "play_res", "1920x1080"),
-                    silhouette=res["silhouette"],
-                )
-                out_ass.write_text(doc_text, encoding="utf-8")
-                max_events = max(max_events, res["event_count"])
-                if res.get("raster_budget_status") == "WARN":
-                    warn_count += 1
-                items.append({
-                    "svg": sf.name,
-                    "ass": str(out_ass),
-                    "event_count": res["event_count"],
-                    "raster_budget_status": res.get("raster_budget_status", "OK"),
-                })
-            else:
-                res = convert_svg_to_ass(
-                    str(sf),
-                    scale_x=args.scale_x,
-                    scale_y=args.scale_y,
-                    offset_x=args.offset_x,
-                    offset_y=args.offset_y,
-                    decimals=args.decimals,
-                    parser_mode=getattr(args, "parser", "auto"),
-                    normalize_svg=getattr(args, "normalize_svg", False),
-                )
-                pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
-                line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{res['drawing']}{{\\p0}}"
-                out_ass.write_text(
-                    _format_ass_document([line], style=args.style, play_res=getattr(args, "play_res", "1920x1080")),
-                    encoding="utf-8",
-                )
-                max_events = max(max_events, 1)
-                items.append({"svg": sf.name, "ass": str(out_ass), "event_count": 1})
+            try:
+                if getattr(args, "mode", "single") == "layered":
+                    res = convert_svg_to_layered_ass(
+                        str(sf),
+                        scale_x=args.scale_x,
+                        scale_y=args.scale_y,
+                        offset_x=args.offset_x,
+                        offset_y=args.offset_y,
+                        decimals=args.decimals,
+                        normalize_svg=getattr(args, "normalize_svg", False),
+                        coalesce=getattr(args, "coalesce", "local"),
+                        delta_e=getattr(args, "delta_e", 0.02),
+                        max_gap=getattr(args, "max_gap", 80.0),
+                        max_waste_ratio=getattr(args, "max_waste", 2.5),
+                        seam_bord=getattr(args, "seam_bord", 0.35),
+                        black_floor=bf,
+                        white_floor=wf,
+                        emit_silhouette=bool(getattr(args, "emit_silhouette", False)),
+                        style=args.style,
+                        layer=getattr(args, "layer", 0),
+                        start=args.start,
+                        end=args.end,
+                    )
+                    doc_text = _format_ass_document(
+                        res["lines"],
+                        style=args.style,
+                        play_res=getattr(args, "play_res", "1920x1080"),
+                        silhouette=res["silhouette"],
+                    )
+                    out_ass.write_text(doc_text, encoding="utf-8")
+                    max_events = max(max_events, res["event_count"])
+                    if res.get("raster_budget_status") == "WARN":
+                        warn_count += 1
+                    items.append({
+                        "svg": sf.name,
+                        "ass": str(out_ass),
+                        "event_count": res["event_count"],
+                        "raster_budget_status": res.get("raster_budget_status", "OK"),
+                    })
+                else:
+                    res = convert_svg_to_ass(
+                        str(sf),
+                        scale_x=args.scale_x,
+                        scale_y=args.scale_y,
+                        offset_x=args.offset_x,
+                        offset_y=args.offset_y,
+                        decimals=args.decimals,
+                        parser_mode=getattr(args, "parser", "auto"),
+                        normalize_svg=getattr(args, "normalize_svg", False),
+                    )
+                    pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
+                    line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{res['drawing']}{{\\p0}}"
+                    out_ass.write_text(
+                        _format_ass_document([line], style=args.style, play_res=getattr(args, "play_res", "1920x1080")),
+                        encoding="utf-8",
+                    )
+                    max_events = max(max_events, 1)
+                    items.append({"svg": sf.name, "ass": str(out_ass), "event_count": 1})
+            except (ValueError, ImportError, OSError) as exc:
+                print(f"Error processing {sf.name}: {exc}", file=sys.stderr)
+                return 1
         aio = _load_agent_io()
         aio.emit_json({
             "status": "OK",
@@ -1361,7 +1387,10 @@ def svg_to_ass_subcommand(args):
         }, compact=bool(getattr(args, "compact", False)))
         return 0
 
-    svg_input = args.svg_file
+    svg_input = (args.svg_file or "").strip()
+    if not svg_input:
+        print("Error: supply an SVG file/path, '-' for stdin, or --batch-dir.", file=sys.stderr)
+        return 1
     if svg_input == "-":
         svg_input = sys.stdin.read()
         if not svg_input.strip():
@@ -1453,20 +1482,56 @@ def svg_to_ass_subcommand(args):
     body = res["drawing"]
 
     if args.format == "clip":
-        print(f"\\clip({body})")
+        formatted = f"\\clip({body})"
     elif args.format == "iclip":
-        print(f"\\iclip({body})")
+        formatted = f"\\iclip({body})"
     elif args.format == "dialogue":
         pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
-        line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{body}{{\\p0}}"
-        print(line)
+        formatted = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{body}{{\\p0}}"
     else:
-        print(body)
+        formatted = body
+
+    out_file = getattr(args, "out", None)
+    if out_file:
+        out_p = Path(out_file)
+        if out_p.exists() and not getattr(args, "force", False):
+            print(f"Error: Output file already exists (pass --force to overwrite): {out_p}", file=sys.stderr)
+            return 1
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if args.format == "dialogue" and out_p.suffix.lower() == ".ass":
+            out_p.write_text(
+                _format_ass_document([formatted], style=args.style, play_res=getattr(args, "play_res", "1920x1080")),
+                encoding="utf-8",
+            )
+        else:
+            out_p.write_text(formatted + "\n", encoding="utf-8")
+        aio = _load_agent_io()
+        aio.emit_json({
+            "status": "OK",
+            "output": str(out_p),
+            "mode": "single",
+            "format": args.format,
+        }, compact=bool(getattr(args, "compact", False)))
+    else:
+        print(formatted)
     return 0
 
 
 def _find_effectcraft_bin():
     return _find_binary("effectcraft-cli", "/usr/bin/effectcraft-cli", "/snap/bin/effectcraft.cli", "effectcraft.cli")
+
+
+def _js_resolve_layer(layer_arg, fallback_name: str | None = None) -> str:
+    """Build ExtendScript snippet resolving a layer by name first, then 1-based integer index if numeric."""
+    raw = str(layer_arg).strip()
+    lines = [f"var layer = comp.layer({json.dumps(raw)});"]
+    if raw.isdigit():
+        idx = int(raw)
+        if idx >= 1:
+            lines.append(f"if (!layer && {idx} <= comp.numLayers) {{ layer = comp.layer({idx}); }}")
+    if fallback_name:
+        lines.append(f"if (!layer) {{ layer = comp.layer({json.dumps(fallback_name)}); }}")
+    return " ".join(lines)
 
 
 def extract_keyframes_subcommand(args):
@@ -1489,10 +1554,7 @@ def extract_keyframes_subcommand(args):
     if (!comp) {{
         writeLn(JSON.stringify({{"error": "No composition found"}}));
     }} else {{
-        var layer = comp.layer({json.dumps(args.layer)});
-        if (!layer) {{
-            layer = comp.layer(1);
-        }}
+        {_js_resolve_layer(args.layer)}
         if (!layer) {{
             writeLn(JSON.stringify({{"error": "Layer not found"}}));
         }} else {{
@@ -1903,7 +1965,7 @@ def extract_masks_subcommand(args):
         }}
         if (!comp) {{ writeLn(JSON.stringify({{"error": "No composition found"}})); }}
         else {{
-            var layer = comp.layer({json.dumps(args.layer)}) || comp.layer(1);
+            {_js_resolve_layer(args.layer)}
             var masks = layer ? layer.property("Masks") : null;
             if (!masks || masks.numProperties < 1) {{
                 writeLn(JSON.stringify({{"error": "No Masks found on layer"}}));
@@ -2019,7 +2081,7 @@ def extract_cornerpin_subcommand(args):
         }}
         if (!comp) {{ writeLn(JSON.stringify({{"error": "No composition found"}})); }}
         else {{
-            var layer = comp.layer({json.dumps(args.layer)}) || comp.layer(1);
+            {_js_resolve_layer(args.layer)}
             var fx = layer ? layer.property("Effects") : null;
             var pin = fx ? (fx.property("CC Power Pin") || fx.property("Corner Pin") || fx.property(1)) : null;
             if (!pin) {{ writeLn(JSON.stringify({{"error": "No Corner Pin / CC Power Pin effect found"}})); }}
@@ -2160,7 +2222,7 @@ def extract_audio_kfx_subcommand(args):
         }}
         if (!comp) {{ writeLn(JSON.stringify({{"error": "No composition found"}})); }}
         else {{
-            var layer = comp.layer({json.dumps(args.layer)}) || comp.layer("Audio Amplitude");
+            {_js_resolve_layer(args.layer, fallback_name="Audio Amplitude")}
             var fx = layer ? layer.property("Effects") : null;
             var both = fx ? (fx.property("Both Channels") || fx.property(1)) : null;
             var slider = both ? both.property("Slider") : null;

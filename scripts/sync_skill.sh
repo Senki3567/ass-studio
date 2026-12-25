@@ -128,11 +128,11 @@ if (( SKILL_BYTES > 16384 )); then
   echo "ERROR: SKILL.md exceeded 16384-byte budget (current: ${SKILL_BYTES} bytes)" >&2
   exit 2
 fi
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py "$SRC/agents/antigravity/hooks/ass_guard.py"
+PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$SRC/scripts/_common.py" "$SRC/scripts/ass_core.py" "$SRC/scripts/studio_pipeline.py" "$SRC/scripts/agent_io.py" "$SRC/scripts/colab_bridge.py" "$SRC/scripts/colab_vector_worker.py" "$SRC/scripts/ass_studio_mcp.py" "$SRC/scripts/craft_bridge.py" "$SRC/scripts/sdf_matcap.py" "$SRC/scripts/bezier_fit.py" "$SRC"/scripts/surface_warp*.py "$SRC"/scripts/object_clip*.py "$SRC/scripts/ass_organize.py" "$SRC/scripts/font_render.py" "$SRC/scripts/font_outline_utils.py" "$SRC"/scripts/font_vi_*.py "$SRC"/scripts/colab_workers/*.py "$SRC/agents/antigravity/hooks/ass_guard.py"
 echo "PREFLIGHT OK: SKILL.md=${SKILL_BYTES}B (<=16384B), core+Track1-3+MCP+Colab scripts compiled"
 
 if [[ -n "$GEMINI_ZIP" ]]; then
-  PYTHONDONTWRITEBYTECODE=1 python3 - "$SRC" "$GEMINI_ZIP" "$DRY_RUN" <<'PY'
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SRC" "$GEMINI_ZIP" "$DRY_RUN" "$WITH_COLAB" <<'PY'
 import pathlib, sys, zipfile
 
 src = pathlib.Path(sys.argv[1]).resolve()
@@ -140,6 +140,7 @@ out_zip = pathlib.Path(sys.argv[2])
 if not out_zip.is_absolute():
     out_zip = (pathlib.Path.cwd() / out_zip).resolve()
 dry_run = sys.argv[3] == "1"
+with_colab = sys.argv[4] == "1"
 
 excluded_dirs = {
     ".git", "__pycache__", ".venv", ".cache", "work", "tmp", ".aistudio", "public",
@@ -156,6 +157,14 @@ excluded_files = {
     ".gitignore", ".gitattributes", "README.md", "AGENTS.md",
     "agents/openai.yaml", "scripts/sync_skill.sh",
 }
+if not with_colab:
+    excluded_prefixes = excluded_prefixes + ("scripts/colab_workers/",)
+    excluded_files = excluded_files | {
+        "scripts/colab_bridge.py",
+        "scripts/colab_embed_worker.py",
+        "scripts/colab_vector_worker.py",
+        "references/typeset-motion/colab-gpu-offload.md",
+    }
 
 files = []
 for p in sorted(src.rglob("*")):
@@ -530,6 +539,8 @@ COMPILE_LIST=(
   "$PRIMARY_DST/scripts/studio_pipeline.py"
   "$PRIMARY_DST/scripts/agent_io.py"
   "$PRIMARY_DST/scripts/ass_studio_mcp.py"
+  "$PRIMARY_DST/scripts/craft_bridge.py"
+  "$PRIMARY_DST/scripts/sdf_matcap.py"
   "$PRIMARY_DST/scripts/bezier_fit.py"
   "$PRIMARY_DST"/scripts/surface_warp*.py
   "$PRIMARY_DST"/scripts/object_clip*.py

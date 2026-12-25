@@ -148,6 +148,9 @@ def _lerp_rgb(c0: tuple[float, float, float], c1: tuple[float, float, float], t:
     )
 
 
+VALID_MATCAP_PRESETS = ("chrome", "gold", "silver", "copper")
+
+
 def sample_procedural_matcap(nx: float, ny: float, nz: float, y_norm: float, preset: str) -> tuple[int, int, int]:
     """Sloan (2001) Lit Sphere procedural metallic horizon lookup from reflection vector R_y = 2*nz*ny."""
     ry = 2.0 * nz * ny
@@ -160,7 +163,9 @@ def sample_procedural_matcap(nx: float, ny: float, nz: float, y_norm: float, pre
         "silver": ((188, 192, 200), (254, 254, 255), (30, 32, 38), (74, 78, 86), (212, 215, 222), (175, 175, 180)),
         "copper": ((214, 138, 98),  (255, 232, 212), (44, 18, 12), (104, 48, 28), (224, 140, 96), (175, 140, 120)),
     }
-    sky_lo, sky_hi, hor_dark, gnd_lo, gnd_hi, spec_tint = presets.get(preset, presets["chrome"])
+    if preset not in presets:
+        raise ValueError(f"Unknown matcap preset {preset!r}; expected one of {', '.join(VALID_MATCAP_PRESETS)} or 'file:<path>'")
+    sky_lo, sky_hi, hor_dark, gnd_lo, gnd_hi, spec_tint = presets[preset]
 
     if t < -0.18:
         u = min(1.0, (-t - 0.18) / 0.82)
@@ -308,6 +313,8 @@ def render_sdf_matcap_ass(
         out_p_chk = Path(out_path)
         if out_p_chk.exists() and not force:
             raise FileExistsError(f"Output file already exists (pass --force to overwrite): {out_p_chk}")
+    if not matcap.startswith("file:") and matcap not in VALID_MATCAP_PRESETS:
+        raise ValueError(f"Unknown matcap preset {matcap!r}; expected one of {', '.join(VALID_MATCAP_PRESETS)} or 'file:<path>'")
 
     gs = max(0.25, min(1.0, float(grid_scale)))
     inv_scale = 1.0 / gs
@@ -516,11 +523,12 @@ def clamp_ass_file_floors(
     if out_p.exists() and not force:
         raise FileExistsError(f"Output file already exists (pass --force to overwrite): {out_p}")
     lines = in_p.read_text(encoding="utf-8-sig").splitlines(keepends=True)
-    color_re = re.compile(r"(\\(?:1c|3c|c)&H)([0-9A-Fa-f]{6})(&)")
+    block_re = re.compile(r"\{[^}]*\}")
+    color_re = re.compile(r"(\\(?:[1-4]c|c)&H)([0-9A-Fa-f]{6})(&?)")
     changed_lines = 0
     changed_tags = 0
 
-    def _repl(m):
+    def _repl_color(m):
         nonlocal changed_tags
         hx = m.group(2)
         b, g, r = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
@@ -528,12 +536,15 @@ def clamp_ass_file_floors(
         changed_tags += 1
         return f"{m.group(1)}{nb:02X}{ng:02X}{nr:02X}{m.group(3)}"
 
+    def _repl_block(bm):
+        return color_re.sub(_repl_color, bm.group(0))
+
     out_lines = []
     for ln in lines:
         if ln.startswith("Dialogue:"):
             parts = ln.split(",", 9)
             if len(parts) == 10 and (not style_filter or parts[3].strip() == style_filter):
-                new_text = color_re.sub(_repl, parts[9])
+                new_text = block_re.sub(_repl_block, parts[9])
                 if new_text != parts[9]:
                     changed_lines += 1
                     parts[9] = new_text
