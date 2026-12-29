@@ -24,11 +24,12 @@ scipy>=1.10
 # - mpv (true-color mpv-probe & visual QA burn-in)
 # - python3-fontforge (FontForge Python bindings for M7.1 boolean weld_union/hollow/exclude)
 #
-# Tier 2 — ArtCraft Production Suite (strongly recommended for 3D signs, logo tracing, local SAM 2.1 Roto, corner-pin tracking, cleanplates & Font Tier-2):
-# - artcraft-launcher + craft-ai-mcp (--stdio gateway & shared craft-font)
-# - vectorcraft-cli (VectorCraft MCP: tracing, 3D extrude, batch signs, Font Tier-2)
-# - effectcraft-cli (EffectCraft MCP: local Roto/AutoTrace, perspective tracking, audio-to-keyframes, Rec.709 scopes)
-# - photocraft-cli (PhotoCraft MCP: pass --automation-read-root <dir> --automation-write-root <dir> without --headless)
+# Tier 2 — Native MCP Production Suite (strongly recommended for live ASS/HSS typeset, 3D signs, logo tracing, local SAM 2.1/ObjectMatte Roto, corner-pin/3D tracking, cleanplates, karaoke/FX, Font Tier-2 & atomic mux; see SETUP.md for copy-paste mcp_config.json):
+# - hikarisub (0.1.0-rc.5+; launch with --mcp --mcp-profile progressive for 20 core tools + search_tools lazy-loader over 172 ops, plus headless CLI compile/convert/mux)
+# - artcraft-launcher + craft-ai-mcp (--stdio unified gateway & shared craft-font)
+# - vectorcraft-cli (plain `vectorcraft-cli mcp` — omit --automation-read-root/--headless to stay attached to live GUI; tracing, analytical Bezier offset/ribbon, 3D extrude, batch signs, Font Tier-2)
+# - effectcraft-cli (pass repeatable --automation-read-root <dir> + --automation-write-root <dir> without --headless; objectMatte/Roto/AutoTrace, corner-pin/3D camera tracking, puppet/null warps, audio-to-keyframes, Rec.709 scopes, ~700ms GPU Dual-Diff)
+# - photocraft-cli (pass repeatable --automation-read-root <dir> + --automation-write-root <dir> without --headless; AI subject cutouts for Lineart-First C(s), direct work-path SVG, channel/border ink isolation, content-aware cleanplates)
 # (When Tier 2 is absent, ASS Studio degrades cleanly to pure-Python CLIs / optional Colab GPU workers.)
 #
 # Optional system tools:

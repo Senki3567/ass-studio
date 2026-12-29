@@ -1,6 +1,6 @@
 # Full-Scale Series Production & Automated Audit Gates
 
-> **Quick-Start**: Lock `series_bible.json` before splitting episodes · run multi-episode gates with `studio_pipeline.py series-qc ep*.ass --out-dir series_qc/ --compact` and organize folds cleanly with `ass_organize.py organize --compact` before packaging.
+> **Quick-Start**: Lock `series_bible.json` (mirrored in `memory` MCP + `anilist` canonical names) before splitting episodes · batch recurring title cards in **VectorCraft** (`batch_episodic_signs`) · run **HikariSub** (`hikari_timing_qc_mux`: `fonts_audit`/`collect`, `qc_audit`, `mux_plan`) + `studio_pipeline.py series-qc ep*.ass --out-dir series_qc/ --compact` and `ass_organize.py organize --compact` before packaging.
 
 Read this when producing subtitles for a multi-episode TV/anime series (12–26 episodes), a multi-part film series, or taking over a large multi-contributor subtitle project.
 
@@ -71,7 +71,15 @@ To keep terminology, pronouns, and technical contracts aligned across episodes, 
 }
 ```
 
-## 3. Four Automated Audit Gates (`scripts/ass_tools.py`)
+## 3. Studio MCP Acceleration Across 12–26 Episodes
+
+Before running final Python audit gates, leverage connected MCP servers to eliminate repetitive cross-episode drift:
+
+- **Canonical Metadata & Cross-Session Glossary (`anilist` + `memory` MCP)**: Pull official character names, gender, relationships, and OP/ED credits via `anilist`, and mirror `series_bible.json` pronoun stages and recurring sign specs into `memory` MCP so later episodes/sessions never drift on honorifics or terminology.
+- **Batch Recurring Signs & Episodic Title Cards (`VectorCraft` MCP)**: Author recurring eyecatches, episode titles, and next-episode cards once using datasets (`craft_bridge.py recipe batch_episodic_signs --compact`: `action.batch`, `addon.document.batchTraceFolder`) → `craft_bridge.py svg-to-ass --batch-dir` so every episode shares identical geometry, winding, and styling ([craft-apps-integration.md](../typeset-motion/craft-apps-integration.md)).
+- **Modular `.hss` Styles, Font Collection, QC & Atomic MKV Mux (`HikariSub` MCP & CLI)**: Use `hikarisub convert ep.ass -o ep.hss --extract-styles styles.hss` / `hikarisub compile` for shared multi-episode style sheets, and run `hikari_timing_qc_mux` (`document_resample`, `fonts_audit`, `fonts_collect`, `qc_audit`, `mux_plan` dry-run → CLI `hikarisub mux`) in tandem with `studio_pipeline.py deliver-gate --strict` ([hikarisub-integration.md](../typeset-motion/hikarisub-integration.md)).
+
+## 4. Four Automated Audit Gates (`scripts/ass_tools.py`)
 
 Before packaging any episode for delivery, run all four automated audit gates:
 
@@ -117,13 +125,13 @@ python3 scripts/ass_tools.py series-audit ep01.ass ep02.ass ep03.ass --strict-st
 - Compares `[V4+ Styles]`: detects color/font/size drift or styles missing in some episodes.
 - Compares `Actor` lists: flags typos/drift in character names (e.g., ep01 `Ichika`, ep02 `Ichika-senpai`, ep03 `Itchika`).
 
-## 4. Delivery Governance & Version Control
+## 5. Delivery Governance & Version Control
 
 1. **Lock Baseline Checksums**: Record pre-edit hashes for every change (`scripts/ass_tools.py compare`).
 2. **Never Overwrite Blindly**: Every macro, generator, or script writes to a candidate file first, passes all 4 audit gates plus render verification, and only then replaces the master.
 3. **Track Fonts via Git LFS**: Manage binary fonts (`.ttf`, `.otf`, `.ttc`) with Git LFS; never commit empty font files or broken LFS pointers to a release repo.
 
-## 5. Multi-Episode Deployment, NC Renders, Git/LFS & Container Traps
+## 6. Multi-Episode Deployment, NC Renders, Git/LFS & Container Traps
 
 - **Verify the actual artifact being delivered**: Re-open the final ZIP/MKV/ASS/video (list contents, test extract, verify manifest hashes, probe tracks/language/default flags, verify font attachments, and inspect start–middle–end) rather than trusting exit code `0` from the packager.
 - **Deploying OP/ED/Title across episodes**: Always compile from a frozen editable source; verify each episode's cut, FPS, `start_time`, and own anchor; replace old blocks via explicit selectors (style/actor/fold + content) rather than blindly wiping all lines in a time window; update absolute clocks in config before compiling; stage per episode and verify baseline hashes before installing.

@@ -4,6 +4,19 @@ Read this when text must stick to a surface across camera motion, when the cente
 
 This guide complements decision-making in [visual-reasoning.md](visual-reasoning.md) without replacing the measurement pipeline in [typesetting-tracking.md](typesetting-tracking.md). Read only the sections relevant to the current defect; never force a pure-translation sign through a full projective workflow.
 
+## 0. Native MCP Tracking & Verification Escalation
+
+Match the tracking engine to the shot's true degrees of freedom instead of hand-coding trackers or forcing planar homographies onto every shot (pull exact command sequences via `python3 scripts/craft_bridge.py recipe <task> --compact`):
+
+| Shot Motion Class | Optimal Native MCP Route | Bridge / Verification Handoff |
+|---|---|---|
+| **Static perspective board / simple 2D plane** | **HikariSub** (`hikari_typeset_verify`: `visual_solve_perspective`, `typeset_perspective`) | Atomic `typeset_check` → `document_apply` → `media_burn_clip` (no need to open a compositor). |
+| **Rigid 4-corner planar board under camera motion** | **EffectCraft** (`perspective_track`: `track.motion` / `track.mask` corner-pin) | `craft_bridge.py extract-cornerpin` (or `motion_fit.py` CSV when headless) → inject via **HikariSub** `motion_apply_tracking`. |
+| **3D camera dolly / orbit with depth parallax** | **EffectCraft** (`ec_camera_3d_solve`: `track.camera`) or Blender camera track | `craft_bridge.py extract-keyframes` → verify residual spread across depths before emitting ASS 3D / baked shapes. |
+| **Non-rigid / bending paper / swaying cloth** | **EffectCraft** (`ec_puppet_warp_rig`: `puppet.*` + `paths.pointsFollowNulls`) | Never force a single planar homography when regional residuals bend; use puppet/null rig or `surface_warp.py` ([non-rigid-surface-warp.md](non-rigid-surface-warp.md)). |
+| **Foreground anime character passing over tracked sign** | **EffectCraft** (`ec_object_matte_clip`) or **PhotoCraft** (`pc_subject_clip`) → **Lineart-First `C(s)`** | Keep occluder track completely separate from plane `H`; lock ink centerline via `object_clip.py --lineart-first --recess-px 1.0` ([fbf-object-clip.md](fbf-object-clip.md)). |
+| **Pre-batch Photometric & Geometry Lock** | **EffectCraft** (`scopes.analyze` + ~700ms GPU `render_frame`) · **HikariSub** (`typeset_check`) | Run `craft_bridge.py render-compare` (Dual-Diff against `libass`) on start/mid/extrema before batch-emitting FBF lines. |
+
 ## 1. Establish What Must Stay Fixed Relative to What
 
 Distinguish scene-locked text, screen-locked graphics, and text with independent local animation on a moving surface. A constant screen-space offset suits screen-locked graphics; on scene-locked signs it causes drift whenever the camera pans, rotates, or zooms.
@@ -106,7 +119,8 @@ Separate what each check actually proves:
 | Check | Proves | Does Not Prove |
 |---|---|---|
 | Fit residual + held-out points | Model fits measured observations at checked regions/times | Real glyphs/renders or unmeasured frames |
-| Real-glyph composite over raw | Placement, perspective, appearance on inspected frames | Uninspected frames |
+| EffectCraft GPU Dual-Diff (`render-compare`) / HikariSub `typeset_check` | Pixel delta between reference compositor and `libass` on checked frames | Uninspected frames, temporal jitter, or 6×–10× anime seam halos |
+| Real-glyph composite over raw (2× signs; 6×–10× anime `\iclip` seams) | Placement, perspective, cel-ink uniformity, and appearance on inspected frames | Uninspected frames |
 | Pre/post-optimization RGBA diff | Visual parity with baseline on rendered set | That baseline matched footage |
 | Integration field diff | Structural/event edits stayed in scope | That inherited fonts/styles still render identically |
 | Paired benchmark | Cost on measured setup and timestamps | All players/machines or full-video playback |

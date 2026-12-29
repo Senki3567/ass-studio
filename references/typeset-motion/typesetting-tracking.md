@@ -2,6 +2,20 @@
 
 When rebuilding a measurement workflow from scratch or breaking out of guesswork parameter loops, read [visual-reasoning.md](visual-reasoning.md). Once landmarks are collected across frames, see the transform fitting section (`motion_fit.py`) below; [scene-contract.md](../core/scene-contract.md) tracks source mappings for follow-up edits.
 
+## 0. Optimal-App Stage Routing (MCP-First Before Python/FFmpeg)
+
+Before writing custom Python/FFmpeg glue or hand-tuning tags blindly, check connected native MCP apps (`python3 scripts/craft_bridge.py check --compact`) and route each typesetting stage to its strongest engine (fetch exact command chains via `craft_bridge.py recipe <task> --compact`):
+
+| Stage | Optimal Native MCP App & Recipe | How & When to Leverage (vs. Pure-Python Fallback) |
+|---|---|---|
+| **1. Color, BBox & Perspective Probe** | **HikariSub** (`hikari_typeset_verify`: `search_tools({"group":"visual"})` → `visual_sample_frame_color`, `visual_measure_text_bbox`, `visual_solve_perspective`) | Samples exact ASS `&HBBGGRR&` directly from the active video renderer (zero `ffmpeg` 601/709 matrix shift) and solves VT3 perspective tags from real ink bounds. Fall back to `visual_evidence.py ruler-crop` + `mpv --no-config --vo=image` when headless. |
+| **2. Cleanplates & Complex Signs / Logos** | **PhotoCraft** (`pc_cleanplate_inpaint`) · **EffectCraft** (`ec_video_cleanplate`, `cleanplate_scopes`) · **VectorCraft** (`logo_trace`, `vc_clip_offset_ribbon`, `sign_3d_tracked`) | Static cleanplate → PhotoCraft `contentAwareFill`; moving camera cleanplate → EffectCraft tracked mask + temporal `layer.newContentAwareFill` + `scopes.analyze` Rec.709 floor check. Complex emblems/curved/3D signs → VectorCraft → `craft_bridge.py svg-to-ass --mode layered --emit-silhouette`. Keep trivial flat signs (`<15` vertices) in pure ASS. |
+| **3. Surface & Camera Tracking** | **EffectCraft** (`perspective_track`, `ec_camera_3d_solve`, `ec_puppet_warp_rig`) → **HikariSub** (`motion_apply_tracking`) | Planar 4-corner boards → EffectCraft `track.motion`/`track.mask` → `craft_bridge.py extract-cornerpin`; 3D dolly/parallax → `ec_camera_3d_solve`; deforming cloth/paper → `ec_puppet_warp_rig` (or `surface_warp.py`). Use `motion_fit.py` CSV when working from manual/headless landmarks. |
+| **4. Anime Character Occlusion (`\iclip`)** | **PhotoCraft** (`pc_subject_clip`, `pc_channel_border_isolate`) or **EffectCraft** (`ec_object_matte_clip`, `occlusion_roto`) → **Lineart-First `C(s)`** | Never trust soft matting edges directly (`±1–3 px` non-uniform drift) or paint outlines over drifted masks (causes double-line splitting). Feed coarse masks into `object_clip.py segment --lineart-first --recess-px 1.0 --emit-outline-ribbon` so `\iclip` and optional tiled `320×320` Layer 6 outline ribbon derive from one ink centerline `C(s)` ([fbf-object-clip.md](fbf-object-clip.md)). |
+| **5. Atomic Render-Check & Dual-Diff** | **HikariSub** (`typeset_check` → `document_apply` → `media_burn_clip`) · **EffectCraft** (`render_frame` → `craft_bridge.py render-compare`) | Validate Frame 0 + extrema with atomic ink diff *before* batch-emitting FBF lines. For anime character clips, escalate visual QA to **6×–10× native zoom** around contact seams alongside `object_clip.py qa` `lineart_uniformity_summary`. |
+
+See [hikarisub-integration.md](hikarisub-integration.md) and [craft-apps-integration.md](craft-apps-integration.md) for full tool groups and cross-app handoffs.
+
 ## From Footage to Design
 
 Understand the sign's role: in-world board, credit, phone screen, title card, or decorative graphic. Lock legible copy and visual hierarchy; choose fonts by stroke anatomy, width, weight, and spacing visible on screen—never merely by broad serif/sans category. Place baseline, anchor, width, and line spacing using real rendered glyphs. Font metric boxes rarely match visible ink edges, especially uppercase `Đ` and Vietnamese diacritics.
@@ -40,6 +54,8 @@ If the cover mask holds but text warps/drifts, lock the mask and refit text alon
 ## Masking & Shapes
 
 Preserve outer contours and hole order; verify winding/rendering on letter cutouts. Never assume two semi-transparent shapes sum to full opacity. Adjacent shapes with blur/antialiasing can leak seams—inspect both zoomed and normal playback.
+
+- **Anime Character Occluders (Lineart-First Single-Source `C(s)`)**: Anime characters have closed dark/colored ink outlines; raw neural matting or feathered selections routinely drift `±1–3 px` non-uniformly along hair and collars, causing bright AA halos or **double-line splitting** if an outline is overlaid on a drifted mask. Use **PhotoCraft** (`pc_subject_clip` / `pc_channel_border_isolate`) or **EffectCraft** (`ec_object_matte_clip`) only as a coarse prior, then lock the boundary onto the real ink centerline `C(s)` via `object_clip.py segment --lineart-first --recess-px 1.0 --emit-outline-ribbon` (or **VectorCraft** `vc_clip_offset_ribbon` for analytical Bézier offset/ribbon on clean vectors). Audit contact edges at **6×–10× zoom** before accepting ([fbf-object-clip.md](fbf-object-clip.md)).
 
 Convert fonts to shapes only when cutouts or piece effects require it and copy is locked; retain editable text/layout sources. Keep drawing scale (`\p1`/`\p4`), clip scale, anchor, bbox, and transforms consistent. Simplify only after silhouette and render comparison—never assume "Simplify" preserves look.
 

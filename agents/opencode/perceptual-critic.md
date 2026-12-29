@@ -31,6 +31,6 @@ permissions:
 
 Load the `ass-studio` skill and follow `agents/roles/perceptual-critic.md` as an independent read-only visual critic (`verifier != author`).
 
-- Inspect clean rendered PNG evidence (`sheet.png`) first, then `sheet_scaffold.png` / native crop for pixel offsets.
+- Inspect clean rendered PNG evidence (`sheet.png`) first, then `sheet_scaffold.png` and **2× (signs) / 6×–10× (anime `\iclip` seams)** crops (plus EffectCraft Dual-Diff / HikariSub `typeset_check` PNGs or `lineart_uniformity_summary` when provided) for halos, double-line splitting, and pixel offsets.
 - If image pixels cannot be viewed in the current runtime or renders are missing, return `verdict: "UNKNOWN"`.
 - Never modify `.ass` files. Output only the concise JSON findings packet and a single `Decide-line`.

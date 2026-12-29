@@ -10,6 +10,14 @@ For each cue, record heard `speech_start`/`speech_end`, proposed cue `Start`/`En
 
 An auditable timing record includes: cue identity/hash; speaker or `unknown`; `audio_span`; before/after `Start`/`End`; preceding/following cuts; neighboring cues and gap/overlap; decision type (`onset`, `lead`, `link`, `snap`, `split`, `merge`, `shift`); rationale and confidence. You do not need a full table for clean cues, but it is required for batch shifts, disputed cues, and exceptions.
 
+## MCP-Assisted Timing Workflow (HikariSub + Evidence Discipline)
+
+When **HikariSub** MCP is connected (`craft_bridge.py recipe hikari_timing_qc_mux --compact`), use its native media/timing engine to speed up mechanical passes without bypassing audio/frame evidence:
+
+1. **Probe Real Media & Candidates**: Pull exact stream metadata, keyframes, and audio energy regions via `video_info`, `video_keyframes`, `audio_peaks`, and `audio_silence_segments` (or run off-UI-thread WhisperX/MFA rough alignment via `search_tools({"group":"align"})` → `align_run`). Treat keyframes and silence segments as **candidates to verify**, never ground truth—always cross-check cuts with `shot_detect.py` or actual video frames.
+2. **Apply Atomic, Diffable Hygiene**: Run `timing_snap_to_keyframes`, `timing_fix_overlaps`, and `timing_apply_lead` (via `document_apply` / `document_script` inside a single undoable transaction) on a candidate copy, then immediately inspect before/after diffs with `document_compare` or `ass_tools.py compare` to catch TPP-style side effects (cut clips, swallowed short cues, false chain-links).
+3. **Dual Timing Gate**: Run **HikariSub** `qc_audit` + `problems_list` alongside `studio_pipeline.py qc <cand.ass> --cuts-json scene_cuts.json --compact` before your continuous playback QC pass ([hikarisub-integration.md](../typeset-motion/hikarisub-integration.md)).
+
 ## Three-Pass Workflow
 
 1. **Rough pass from audio:** listen across sufficient context, marking turns and speech regions. Waveforms aid navigation, but soft consonants, breaths, music/SFX, and overlapping speech require real listening. When translated sources split/merge differently, group child cues into one utterance span before judging cutoffs.

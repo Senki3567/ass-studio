@@ -154,7 +154,7 @@ excluded_prefixes = (
     "agents/opencode/",
 )
 excluded_files = {
-    ".gitignore", ".gitattributes", "README.md", "AGENTS.md",
+    ".gitignore", ".gitattributes", "README.md", "SETUP.md", "AGENTS.md",
     "agents/openai.yaml", "scripts/sync_skill.sh",
 }
 if not with_colab:
@@ -363,6 +363,7 @@ if [[ "$FULL_SYNC" -eq 0 ]]; then
     --exclude '/.gitignore'
     --exclude '/.gitattributes'
     --exclude '/README.md'
+    --exclude '/SETUP.md'
     --exclude '/scripts/sync_skill.sh'
     --exclude '/data'
   )
@@ -402,7 +403,7 @@ sync_one_dir() {
     if [[ "$FULL_SYNC" -eq 0 ]]; then
       rm -rf "$dst/tests" "$dst/evals" "$dst/references/archive" "$dst/references/evals" \
              "$dst/agents/antigravity" "$dst/agents/claude" "$dst/agents/opencode" "$dst/data"
-      rm -f "$dst/.gitignore" "$dst/.gitattributes" "$dst/README.md" "$dst/scripts/sync_skill.sh"
+      rm -f "$dst/.gitignore" "$dst/.gitattributes" "$dst/README.md" "$dst/SETUP.md" "$dst/scripts/sync_skill.sh"
       if [[ "$WITH_COLAB" -eq 0 ]]; then
         rm -rf "$dst/scripts/colab_workers"
         rm -f "$dst/scripts/colab_bridge.py" "$dst/scripts/colab_embed_worker.py" \

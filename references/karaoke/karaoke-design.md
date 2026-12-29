@@ -2,10 +2,12 @@
 
 ## 0. Complexity-Based Strategy Matrix (Agent-First)
 
-| Karaoke / KFX Task | Recommended Strategy | Mandatory Acceptance Gate |
+| Karaoke / KFX Task | Recommended Strategy (MCP-First → Python Fallback) | Mandatory Acceptance Gate |
 |---|---|---|
-| **Minor edits / timing check / style or simple fade tweaks** | Inspect structure & clocks via `kfx_inspect.py` → edit source/native tags directly (`\k`, `\t`, `gradient-by-char`, `reveal-phantom`); **do not** bake whole-song FBF | `ass_tools.py compare` + `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` on short & long notes |
-| **Multi-layer KFX / per-grapheme morph / multi-episode OP-ED** | Decouple `sung_start/end` (content clock) from visibility clock; use deterministic generator / `motion_studio.py compile` for multi-syllable repetition | Inspect `qa_2x.png` at highlight start/mid/end, line transitions + profile via `libass_render.py --summary-stats` |
+| **Syllable timing, onset snap & forced alignment** | **HikariSub** (`hikari_karaoke_fx`: `karaoke_split`, `karaoke_onsets`, `karaoke_snap`, `karaoke_align` / `align_run` WhisperX/MFA, `audio_peaks`, `japanese_tokenize`) → validate via `karaoke_check`; never quantize `\k` to a BPM grid | `karaoke_check` + `kfx_inspect.py` clock manifest + real playback on short/long notes |
+| **Minor edits / style or simple fade tweaks / Lua templates** | **HikariSub** `effects_preview`/`effects_apply` (47-node FX) or `automation_run_macro` (built-in Aegisub Lua host for `gradient-factory`, `SubInspector`) → or inspect via `kfx_inspect.py` and edit native `\k`/`\t` directly; **do not** bake whole-song FBF | `ass_tools.py compare` + **HikariSub** `media_burn_clip` or `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
+| **Beat-reactive pulses & per-character kinetic KFX** | **EffectCraft** `audio_kfx` (`keys.audioToKeyframes` → `craft_bridge.py extract-audio-kfx`) for FX accents only, or `ec_text_animator_kfx` (`text.animator*` → `extract-keyframes`) for per-char kinetics | Dual-Diff (`craft_bridge.py render-compare`) + `qa_2x.png` on beat accents & line overlaps |
+| **Multi-layer KFX / grade-linked OP-ED / multi-episode reuse** | Decouple `sung_start/end` (content clock) from visibility clock; compile deterministically via `motion_studio.py compile` or **HikariSub** `.hss` + `effects_apply` | Inspect `qa_2x.png` at highlight start/mid/end, line transitions + profile via `libass_render.py --summary-stats` |
 
 ## Read Sources & Lock Visual Grammar
 
@@ -62,10 +64,12 @@ Replacing lyrics, fonts, or alignment on a rendered master requires layout and r
 
 ---
 
-## Choosing Automation: Templater, Generators, `aegisub-cli` & `motion_studio.py`
+## Choosing Automation: HikariSub, EffectCraft, Templater, `aegisub-cli` & `motion_studio.py`
 
+- **HikariSub MCP (`hikari_karaoke_fx`) First**: When `hikarisub` is connected (`craft_bridge.py check --compact`), prefer its native karaoke/audio engine (`karaoke_split`, `karaoke_onsets`, `karaoke_snap`, `karaoke_template_preview`, `karaoke_check`, `align_run`), its 47-node procedural FX graph (`effects_graphs`/`effects_preview`/`effects_apply`), and its built-in **Aegisub Lua/MoonScript host** (`automation_run_macro` for `a-mo.Aegisub-Motion`, `gradient-factory`, `SubInspector`) over manual `aegisub-cli` setup ([hikarisub-integration.md](../typeset-motion/hikarisub-integration.md)).
+- **EffectCraft MCP (`audio_kfx`, `ec_text_animator_kfx`)**: Use `keys.audioToKeyframes` → `craft_bridge.py extract-audio-kfx` to drive beat-reactive scale/glow/alpha pulses (strictly as FX accents—never shift `sung_start/end`), and `text.animator*` → `extract-keyframes` for per-character kinetic sweeps ([craft-apps-integration.md](../typeset-motion/craft-apps-integration.md)).
 - **Karaoke Templater vs. Python Generator**: Use Templater when sources are `\k`/`\kf`/`\ko` with line/syllable/char rules stored inside the ASS—always match the exact implementation ([kfx-templater-compatibility.md](kfx-templater-compatibility.md): stock Aegisub vs. The0x539 differ on source markers and old `fx` deletion). Use deterministic Python generators for multi-clock effects, tracked video trajectories, grade-matched palettes, or complex shapes; generate idempotently from frozen sources + seed/config, never feeding generated output back as input.
-- **`aegisub-cli` & Pure-Python Equivalents**: `aegisub-cli` executes Automation macros only (never export filters; see [aegisub-cli.md](aegisub-cli.md)). Headless or without DependencyControl/GUI, call `scripts/motion_studio.py` directly: `quad-to-ass3d` ($d=312.5$), `text-to-shape`, `clip-gradient --separate-border-layer` (details in [sign-fx-recipes.md](../typeset-motion/sign-fx-recipes.md)). For Blender → AAE tracking, see [craft-apps-integration.md](../typeset-motion/craft-apps-integration.md) and [typesetting-tracking.md](../typeset-motion/typesetting-tracking.md).
+- **`aegisub-cli` & Pure-Python Equivalents**: When headless without HikariSub, `aegisub-cli` executes Automation macros only (never export filters; see [aegisub-cli.md](aegisub-cli.md)), or call `scripts/motion_studio.py` directly: `quad-to-ass3d` ($d=312.5$), `text-to-shape`, `clip-gradient --separate-border-layer` (details in [sign-fx-recipes.md](../typeset-motion/sign-fx-recipes.md)). For Blender → AAE tracking, see [craft-apps-integration.md](../typeset-motion/craft-apps-integration.md) and [typesetting-tracking.md](../typeset-motion/typesetting-tracking.md).
 - **Renderer Boundaries**: `PlayRes` governs coordinates/sizes; `LayoutRes` governs blur, `\frx`/`\fry` perspective, and text width. Judge performance by real `libass` bitmaps/cache/layers ([render-performance.md](../qc-delivery/render-performance.md)), never raw line count.
 
 ---

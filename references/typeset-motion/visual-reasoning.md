@@ -1,6 +1,6 @@
 # From Footage to Models, Effects & Visual Verification
 
-> **Quick-Start**: Lock hierarchy `Temporal → Surface Geometry → Layout/Mask → Local Easing → Photometric` · measure coordinates & colors with `visual_evidence.py ruler-crop` · mandatory 2× visual acceptance via `visual_evidence.py preview-burn --compact`.
+> **Quick-Start**: Lock hierarchy `Temporal → Surface Geometry → Layout/Mask → Local Easing → Photometric` · probe exact color/bbox via **HikariSub** (`visual_sample_frame_color`, `visual_measure_text_bbox`) or `visual_evidence.py ruler-crop` · run **EffectCraft** Dual-Diff (`render_frame` → `craft_bridge.py render-compare`) + mandatory **2× (signs) / 6×–10× (anime `\iclip` seams)** real `libass` burn-in inspection (`hikarisub.media_burn_clip` or `visual_evidence.py preview-burn --compact`).
 
 Read this when matching signs, inferring motion, recreating reference FX, or diagnosing visuals that look off. This workflow converts visual evidence into actionable operations on any capable harness, coordinated by the 4-role loop (Decomposer $\rightarrow$ Architect $\rightarrow$ Executor $\rightarrow$ Perceptual Critic) in [agent-motion-architecture.md](agent-motion-architecture.md). Skip verbose internal narration—record observations, measurements, tested hypotheses, outcomes, and limits cleanly for continuation.
 
@@ -42,6 +42,14 @@ Script any calculation repeated across more than a few manual frames. Static sig
 - **Binary Search in Time:** when start/end pass but mid-span fails, bisect the interval and inspect adjacent frames. For flashes/gaps, check `[Start, End)` and centisecond rounding; for FBF, check whether `\t`/`\fad` restarts at each `Start`.
 - **Single-Anchor Clock Audit:** log one absolute onset, output `Start`, and relative tag offset. Hand-check one example or verify via `motion_studio.py compile` before batching. Keep multi-layer effects tied to one shared source timeline rather than blindly copying tags when `Start` shifts.
 
+## MCP-Accelerated Observe → Probe → Critique Stack
+
+Use connected native MCP apps to replace slow ad-hoc probing and catch visual defects earlier in the loop:
+
+- **Exact Color, BBox & Ink Probing (HikariSub)**: Prefer `search_tools({"group":"visual"})` → `visual_sample_frame_color`, `visual_measure_text_bbox`, and `video_ink_bounds` over `ffmpeg -vf ass` (~10 RGB 601/709 matrix shift) or eyeball picks. Validate candidate lines atomically with `typeset_check` and hardsub bounded review clips with `media_burn_clip` ([hikarisub-integration.md](hikarisub-integration.md)).
+- **Rec.709 Scopes & ~700ms GPU Dual-Diff Critic (EffectCraft)**: Use `scopes.analyze` (`cleanplate_scopes`) to verify black/white floor and chroma match on cover patches, and `render_frame` → `craft_bridge.py render-compare` to generate pixel-exact Dual-Diff heatmaps between the reference compositor and `libass` before signing off complex FX/3D signs.
+- **6×–10× Zoom Escalation for Anime Character Clipping (`\iclip` & Outline Ribbons)**: Standard 2× crops catch sign placement/blur errors, but **miss** `±1–3 px` non-uniform matting drift, bright AA halos, and **double-line splitting** (caused by overlaying a stroke/outline on top of a drifted matting mask instead of deriving both `\iclip` and outline ribbon from one **Lineart-First `C(s)`** centerline). For every anime character occlusion shot, inspect **6×–10× native crops** on contact seams *and* check `object_clip.py qa` `lineart_uniformity_summary` alongside `suspect_frames` ([fbf-object-clip.md](fbf-object-clip.md)).
+
 ## Image Tools & Stopping Criteria
 
 `scripts/visual_evidence.py times` reads `video_frames.py` manifests, adds offsets to true PTS, and floors to milliseconds for `libass` to prevent rounding across cue boundaries. Pass those timestamps to `libass_render.py`, then composite raw + RGBA via `sheet --render-report ...`. `evidence.json` records crop/resize→native mappings; inspect sheets with the harness's real image tool and open 1:1 native crops whenever thumbnails blur strokes or diacritics. `compare` measures premultiplied RGBA differences and outputs heatmaps—it does not judge aesthetics.
@@ -66,8 +74,8 @@ Format every Perceptual Critic finding as a **localized critique (`UICrit` / `Ae
 |---|---|---|
 | 1. `spatial_alignment` | Center, 4 corners, and baseline match surface within tolerance (`<= 1.0 px` static, `<= 1.5 px` tracked) | `compare --ruler-grid --overlay-bbox`, `motion_track.py` |
 | 2. `temporal_easing` | `1s/2s/3s` cadence and entry/exit acceleration match raw; no 2-step stutter or `\t` restarts | `sheet --motion-trail`, `seam-check`, `fit-curve` |
-| 3. `mask_occlusion` | Zero original-text leakage across fades/motion; clean foreground cuts with no seam leaks | `compare --auto-roi`, `object_clip.py` |
-| 4. `photometric_blend` | Color, `\blur` (`blur-calib`), `HF std` grain, and alpha blend cleanly (including HDR tone-map); mask colors match on a real player (no 601/709 matrix shift) | `mpv --no-config --vo=image` (mask color match), `compare --hf-grain`, `preview-burn --tonemap auto` |
+| 3. `mask_occlusion` | Zero original-text leakage across fades/motion; clean foreground cuts with uniform recess (`±0.5 px`), zero bright AA halo, and zero double-line splitting on anime character `\iclip` | `compare --auto-roi`, `object_clip.py qa` (`lineart_uniformity_summary`), **6×–10×** `preview-burn` seam crops |
+| 4. `photometric_blend` | Color, `\blur` (`blur-calib`), `HF std` grain, and alpha blend cleanly (including HDR tone-map); mask colors match on a real player (no 601/709 matrix shift) | **HikariSub** `visual_sample_frame_color` / `typeset_check`, **EffectCraft** `scopes.analyze` + `render-compare`, `mpv --no-config --vo=image`, `compare --hf-grain`, `preview-burn --tonemap auto` |
 | 5. `vietnamese_typography` | Complete NFC diacritics, zero font fallback (`--fail-on-font-fallback`), no clipped/colliding marks | `libass_render.py --fail-on-font-fallback`, `ass_tools.py lint-tags` |
 | 6. `visual_hierarchy_readability` | Legible on both bright/dark backgrounds: OKLab `ΔL >= 0.45` (or WCAG `>= 4.5:1`) for text–border and sign–outer `3–8 px` ring | `visual_evidence.py readability-check` |
 
