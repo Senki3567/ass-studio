@@ -21,6 +21,12 @@ permissions:
   - action: bash
     resource: "*studio_pipeline.py visual-qa*"
     effect: allow
+  - action: bash
+    resource: "*craft_bridge.py render-compare*"
+    effect: allow
+  - action: bash
+    resource: "*object_clip.py qa*"
+    effect: allow
   - action: edit
     resource: "*"
     effect: deny

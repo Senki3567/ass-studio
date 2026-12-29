@@ -29,7 +29,7 @@ Independent technical verification role (`verifier != author`) for `.ass` delive
    ```
 2. For multi-episode audits, run `studio_pipeline.py series-qc <ep*.ass> --out-dir <out_dir> --compact`.
 3. **Optional Read-Only Cross-Checks**:
-   - If **HikariSub** MCP is connected, you may run read-only `qc_audit`, `fonts_audit`, `fonts_check_coverage`, `problems_list`, or `document_compare` (never call mutating ops like `document_apply` or `problems_fix`).
+   - If **HikariSub** MCP is connected, you may run read-only `qc_audit`, `fonts_audit`, `fonts_check_coverage`, `problems_list`, or `document_compare` (never call mutating tools like `document_apply`, `document_script`, `hss_patch`, `timing_*`, or `fonts_collect`).
    - If `clip_masks_json` is provided, run `python3 <skill_root>/scripts/object_clip.py qa --masks <masks.json> --out-dir <out_dir> --only-suspects --compact` and cite `lineart_uniformity_summary` + suspect frame count.
 4. Inspect `<out_dir>/*.qc_report.json` only for `FAIL`/`WARN` items that require line-number citations. Never dump the entire JSON into the response.
 
