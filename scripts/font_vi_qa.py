@@ -994,6 +994,275 @@ def audit_diacritic_consistency(
         tt.close()
 
 
+_DEFAULT_DIACRITIC_SAMPLES = (
+    "á", "à", "ả", "ã", "ạ", "ă", "â", "ấ", "ầ", "ắ", "ề", "ệ",
+    "ộ", "ơ", "ớ", "ư", "ứ", "ự", "đ", "Đ", "Ơ", "Ư", "Ấ", "Ề", "Ự",
+)
+
+
+def _ring_area_perim(ring: list[tuple[float, float]]) -> tuple[float, float]:
+    """Return signed polygon area (shoelace) and perimeter for a closed ring."""
+    n = len(ring)
+    if n < 3:
+        return 0.0, 0.0
+    area2 = 0.0
+    perim = 0.0
+    for i in range(n):
+        x0, y0 = ring[i]
+        x1, y1 = ring[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+        perim += math.hypot(x1 - x0, y1 - y0)
+    return 0.5 * area2, perim
+
+
+def _estimate_base_stem_width(tt: TTFont, tan_s: float, x_h: float) -> float | None:
+    """Measure median horizontal stem stroke width from straight glyphs (I/l/H/n)."""
+    cm = tt.getBestCmap() or {}
+    widths: list[float] = []
+    for ch in ("I", "l", "H", "n"):
+        gn = cm.get(ord(ch))
+        if not gn:
+            continue
+        rings = _deskew_rings(_flatten_rings(tt, gn, steps=8), tan_s)
+        bb = _rings_bbox(rings)
+        if not bb or (bb[3] - bb[1]) < 0.4 * x_h:
+            continue
+        y0, y1 = bb[1], bb[3]
+        for frac in (0.40, 0.50, 0.60):
+            ys = y0 + frac * (y1 - y0)
+            xs: list[float] = []
+            for r in rings:
+                rn = len(r)
+                for i in range(rn):
+                    ax, ay = r[i]
+                    bx, by = r[(i + 1) % rn]
+                    if (ay <= ys < by) or (by <= ys < ay):
+                        t = (ys - ay) / (by - ay)
+                        xs.append(ax + t * (bx - ax))
+            xs.sort()
+            if len(xs) >= 2:
+                runs = [xs[j + 1] - xs[j] for j in range(0, len(xs) - 1, 2) if xs[j + 1] - xs[j] > 1.0]
+                if runs:
+                    widths.append(min(runs))
+    return float(statistics.median(widths)) if widths else None
+
+
+def _estimate_cluster_stroke_width(rings: list[list[tuple[float, float]]]) -> float | None:
+    """Estimate mean stroke thickness of mark contours via 2 * |net_area| / perimeter."""
+    if not rings:
+        return None
+    total_area = 0.0
+    total_perim = 0.0
+    for r in rings:
+        a, p = _ring_area_perim(r)
+        total_area += a
+        total_perim += p
+    net_area = abs(total_area)
+    if total_perim <= 1e-6 or net_area <= 1e-6:
+        return None
+    # Subtract hole perimeters cleanly isn't needed for thin strokes; clamp sanity ratio.
+    return float(2.0 * net_area / total_perim)
+
+
+def _cluster_rings_by_bbox(
+    rings_with_bb: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]],
+    pad: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Merge overlapping/adjacent rings into distinct mark clusters sorted bottom-to-top."""
+    clusters: list[dict[str, Any]] = []
+    for r, rbb in sorted(rings_with_bb, key=lambda item: item[1][1]):
+        merged = False
+        for cl in clusters:
+            bb = cl["bbox"]
+            if not (rbb[2] < bb[0] - pad or rbb[0] > bb[2] + pad or rbb[3] < bb[1] - pad or rbb[1] > bb[3] + pad):
+                cl["bbox"] = (
+                    min(bb[0], rbb[0]),
+                    min(bb[1], rbb[1]),
+                    max(bb[2], rbb[2]),
+                    max(bb[3], rbb[3]),
+                )
+                cl["rings"].append(r)
+                merged = True
+                break
+        if not merged:
+            clusters.append({"bbox": rbb, "rings": [r]})
+    clusters.sort(key=lambda cl: cl["bbox"][1])
+    return clusters
+
+
+def measure_diacritic_metrics(
+    font_path: str | Path,
+    text: str | None = None,
+    *,
+    face_idx: int = 0,
+    max_samples: int = 40,
+) -> list[dict[str, Any]]:
+    """Compute exact UPM per-glyph diacritic geometry for Tier-2 tweak decisions.
+
+    Returns a list of dicts with keys:
+      - `char`
+      - `base_to_mark_gap_upm`
+      - `mark_to_tone_gap_upm`
+      - `mark_vs_stem_stroke_ratio`
+      - `right_clearance_upm`
+      - `slant_delta_deg`
+    """
+    tt = TTFont(str(font_path), fontNumber=face_idx, recalcBBoxes=False)
+    try:
+        cm = tt.getBestCmap() or {}
+        hmtx = tt["hmtx"].metrics if "hmtx" in tt else {}
+        x_bb = _glyph_ink_bounds(tt, cm.get(ord("x"), "")) if ord("x") in cm else None
+        h_bb = _glyph_ink_bounds(tt, cm.get(ord("H"), "")) if ord("H") in cm else None
+        x_h = float(x_bb[3] - x_bb[1]) if x_bb and (x_bb[3] > x_bb[1]) else 500.0
+        cap_h = float(h_bb[3] - h_bb[1]) if h_bb and (h_bb[3] > h_bb[1]) else 700.0
+        slant_deg = _estimate_stem_slant_deg(tt, x_h)
+        tan_s = math.tan(math.radians(slant_deg))
+        base_stem_w = _estimate_base_stem_width(tt, tan_s, x_h)
+
+        # Pick unique Vietnamese glyphs present in text (falling back to canonical samples).
+        if text:
+            seen_ch: set[str] = set()
+            candidates: list[str] = []
+            for ch in unicodedata.normalize("NFC", text):
+                if ch in VI_ALL and ch not in seen_ch and ord(ch) in cm:
+                    seen_ch.add(ch)
+                    candidates.append(ch)
+            if not candidates:
+                candidates = [ch for ch in _DEFAULT_DIACRITIC_SAMPLES if ord(ch) in cm]
+        else:
+            candidates = [ch for ch in _DEFAULT_DIACRITIC_SAMPLES if ord(ch) in cm]
+        candidates = candidates[:max(1, int(max_samples))]
+
+        base_cache: dict[str, tuple[tuple[float, float, float, float], float] | None] = {}
+
+        def _get_base_info(base_ch: str, marks: set[str] | None = None):
+            above_marks = {"\u0300", "\u0301", "\u0302", "\u0303", "\u0306", "\u0309"}
+            use_dotless = base_ch == "i" and bool(marks and (marks & above_marks))
+            cache_key = "dotlessi" if use_dotless else base_ch
+            if cache_key in base_cache:
+                return base_cache[cache_key]
+            gn = None
+            if use_dotless:
+                gn = cm.get(0x0131) or ("dotlessi" if "dotlessi" in tt.getGlyphOrder() else None)
+            if not gn:
+                lookup_ch = "d" if base_ch == "đ" else ("D" if base_ch == "Đ" else base_ch)
+                gn = cm.get(ord(lookup_ch))
+            if not gn:
+                base_cache[cache_key] = None
+                return None
+            b_rings = _deskew_rings(_flatten_rings(tt, gn, steps=8), tan_s)
+            b_bb = _rings_bbox(b_rings)
+            b_ax = _quarter_top_axis_x(b_rings)
+            if not b_bb or b_ax is None:
+                base_cache[cache_key] = None
+                return None
+            base_cache[cache_key] = (b_bb, b_ax)
+            return base_cache[cache_key]
+
+        results: list[dict[str, Any]] = []
+        for ch in candidates:
+            gn = cm.get(ord(ch))
+            if not gn:
+                continue
+            raw_rings = _flatten_rings(tt, gn, steps=8)
+            raw_bb = _rings_bbox(raw_rings)
+            if not raw_bb:
+                continue
+            adv_w = float(hmtx[gn][0]) if gn in hmtx else float(raw_bb[2])
+            right_clearance = round(adv_w - float(raw_bb[2]), 2)
+
+            deskew_rings = _deskew_rings(raw_rings, tan_s)
+            nfd = unicodedata.normalize("NFD", ch)
+            base_ch = nfd[0]
+            marks = set(nfd[1:])
+            has_circ = "\u0302" in marks
+            has_breve = "\u0306" in marks
+            has_horn = "\u031b" in marks
+            has_dot_below = "\u0323" in marks
+            top_tones = marks & {"\u0301", "\u0300", "\u0309", "\u0303"}
+            ref_h = cap_h if ch.isupper() else x_h
+
+            binfo = _get_base_info(base_ch, marks)
+            base_to_mark_gap = None
+            mark_to_tone_gap = None
+            mark_vs_stem_ratio = None
+            slant_delta_deg = 0.0
+
+            if binfo is not None:
+                b_bb, b_ax = binfo
+                base_bot, base_top = b_bb[1], b_bb[3]
+                above_items: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]] = []
+                below_items: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]] = []
+                for r in deskew_rings:
+                    rbb = _rings_bbox([r])
+                    if not rbb:
+                        continue
+                    if rbb[1] > base_top - 0.04 * ref_h:
+                        above_items.append((r, rbb))
+                    elif rbb[3] < base_bot + 0.04 * ref_h:
+                        below_items.append((r, rbb))
+
+                above_clusters = _cluster_rings_by_bbox(above_items) if above_items else []
+                below_clusters = _cluster_rings_by_bbox(below_items) if below_items else []
+
+                if above_clusters:
+                    # For compact side-by-side stacked glyphs (e.g. DejaVu Sans `ấ`), distinct
+                    # modifier and tone contours can slightly overlap in Y and merge into 1 bbox.
+                    if (has_circ or has_breve) and top_tones and len(above_clusters) < 2 and len(above_items) >= 2:
+                        sorted_items = sorted(above_items, key=lambda it: 0.5 * (it[1][1] + it[1][3]))
+                        first_cl = {"bbox": sorted_items[0][1], "rings": [sorted_items[0][0]]}
+                        tone_cl = {"bbox": sorted_items[-1][1], "rings": [sorted_items[-1][0]]}
+                        base_to_mark_gap = round(float(first_cl["bbox"][1] - base_top), 2)
+                        mark_to_tone_gap = round(float(tone_cl["bbox"][1] - first_cl["bbox"][3]), 2)
+                    else:
+                        first_cl = above_clusters[0]
+                        base_to_mark_gap = round(float(first_cl["bbox"][1] - base_top), 2)
+                        if (has_circ or has_breve) and top_tones and len(above_clusters) >= 2:
+                            mod_cl = above_clusters[0]
+                            tone_cl = above_clusters[-1]
+                            mark_to_tone_gap = round(float(tone_cl["bbox"][1] - mod_cl["bbox"][3]), 2)
+
+                    all_mark_rings = [r for cl in above_clusters for r in cl["rings"]]
+                    mark_sw = _estimate_cluster_stroke_width(all_mark_rings)
+                    if mark_sw is not None and base_stem_w is not None and base_stem_w > 1e-6:
+                        mark_vs_stem_ratio = round(mark_sw / base_stem_w, 3)
+
+                    first_cx = 0.5 * (first_cl["bbox"][0] + first_cl["bbox"][2])
+                    first_cy = 0.5 * (first_cl["bbox"][1] + first_cl["bbox"][3])
+                    dy = first_cy - base_top
+                    if dy > 0.05 * ref_h:
+                        slant_delta_deg = round(math.degrees(math.atan2(first_cx - b_ax, dy)), 2)
+                elif has_dot_below and below_clusters:
+                    dot_cl = below_clusters[-1]
+                    base_to_mark_gap = round(float(base_bot - dot_cl["bbox"][3]), 2)
+                    mark_sw = _estimate_cluster_stroke_width(dot_cl["rings"])
+                    if mark_sw is not None and base_stem_w is not None and base_stem_w > 1e-6:
+                        mark_vs_stem_ratio = round(mark_sw / base_stem_w, 3)
+                elif has_horn:
+                    # Measure protruding horn horizontally relative to deskewed base right edge.
+                    horn_rings: list[list[tuple[float, float]]] = []
+                    for r in deskew_rings:
+                        rbb = _rings_bbox([r])
+                        if rbb is not None and rbb[0] > b_bb[2] - 0.15 * ref_h:
+                            horn_rings.append(r)
+                    if horn_rings:
+                        mark_sw = _estimate_cluster_stroke_width(horn_rings)
+                        if mark_sw is not None and base_stem_w is not None and base_stem_w > 1e-6:
+                            mark_vs_stem_ratio = round(mark_sw / base_stem_w, 3)
+
+            results.append({
+                "char": ch,
+                "base_to_mark_gap_upm": base_to_mark_gap,
+                "mark_to_tone_gap_upm": mark_to_tone_gap,
+                "mark_vs_stem_stroke_ratio": mark_vs_stem_ratio,
+                "right_clearance_upm": right_clearance,
+                "slant_delta_deg": slant_delta_deg,
+            })
+        return results
+    finally:
+        tt.close()
+
+
 if __name__ == "__main__":
     import json as _json
     import sys as _sys

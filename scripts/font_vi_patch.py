@@ -3264,11 +3264,13 @@ def run_verify(orig_path: str, orig_idx: int, patched_path: str, text: str, out_
     tt_p.close()
     win_compat = None
     diac_consistency = None
+    diac_metrics = None
     qa_error = None
     try:
         import font_vi_qa
         win_compat = font_vi_qa.audit_windows_compat(patched_path, orig_path, face_idx=orig_idx)
         diac_consistency = font_vi_qa.audit_diacritic_consistency(patched_path, face_idx=0)
+        diac_metrics = font_vi_qa.measure_diacritic_metrics(patched_path, text=text, face_idx=0)
     except Exception as exc:
         qa_error = str(exc)
 
@@ -3306,6 +3308,7 @@ def run_verify(orig_path: str, orig_idx: int, patched_path: str, text: str, out_
         **({"bord4_warning": bord4_warning} if bord4_warning else {}),
         **({"windows_compat": win_compat} if win_compat is not None else {}),
         **({"diacritic_consistency": diac_consistency} if diac_consistency is not None else {}),
+        **({"diacritic_metrics": diac_metrics} if diac_metrics is not None else {}),
         **({"qa_error": qa_error} if qa_error is not None else {}),
     }
 

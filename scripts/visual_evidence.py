@@ -1762,16 +1762,19 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
                  matrix='auto', force=False, tonemap='off', tonemap_npl=100,
                  roi=None, zoom=None, grid_step=0, all_unique_sheet=None,
                  frames_json=None, frame_range=None, cadence_thresh=2.5,
-                 max_panels_per_sheet=16, sheet_cols=2, tile_width=320):
+                 max_panels_per_sheet=16, sheet_cols=2, tile_width=320,
+                 diagnose=False, target_box=None):
     ass_path = Path(ass_file).resolve()
     video_path = Path(video).resolve()
     out_path = Path(out).resolve() if out else None
     font_dir_path = Path(font_dir).resolve() if font_dir else None
     crop_out_path = Path(crop_out).resolve() if crop_out else None
     all_unique_path = Path(all_unique_sheet).resolve() if all_unique_sheet else None
+    parsed_target_box = list(_parse_roi_xywh_tuple(target_box)) if target_box is not None else None
+    want_diagnose = bool(diagnose or parsed_target_box is not None)
 
-    if out_path is None and crop_out_path is None and all_unique_path is None:
-        raise ValueError('preview-burn requires --out <preview.mp4>, --crop-out <audit.png>, and/or --all-unique-sheet <sheet.png>')
+    if out_path is None and crop_out_path is None and all_unique_path is None and not want_diagnose:
+        raise ValueError('preview-burn requires --out <preview.mp4>, --crop-out <audit.png>, --all-unique-sheet <sheet.png>, or --diagnose')
     if not ass_path.is_file():
         raise ValueError(f'ASS file does not exist: {ass_file}')
     if not video_path.is_file():
@@ -1796,7 +1799,7 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
     elif frames_json is not None:
         frames_to_audit = _load_frames_from_json(frames_json)
         unique_frame_source = 'frames_json'
-    elif crop_out_path is not None and all_unique_path is None:
+    elif (crop_out_path is not None or want_diagnose) and all_unique_path is None:
         frames_to_audit = [0]
 
     outputs = ([out_path] if out_path is not None else []) + ([crop_out_path] if crop_out_path is not None else [])
@@ -1806,6 +1809,7 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
     video_frames = _sibling('video_frames')
     warnings = []
     audit_records = []
+    diag_records = []
     all_unique_sheets = []
     all_unique_pages = []
     tonemap_vf = None
@@ -2006,10 +2010,22 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
                             'mae_rgb_255': float(diff.mean()),
                             'max_diff_rgb_255': float(diff.max()),
                         })
+            if want_diagnose:
+                Image, _, _ = imaging()
+                np = _numpy()
+                for idx, rp, bp in pairs:
+                    with Image.open(rp) as ri, Image.open(bp) as bi:
+                        r_arr = np.asarray(ri.convert('RGB'), dtype=np.float32)
+                        b_arr = np.asarray(bi.convert('RGB'), dtype=np.float32)
+                    d_entry = _compute_burn_diagnostics(
+                        r_arr, b_arr, roi_xywh=parsed_roi, target_box=parsed_target_box,
+                    )
+                    d_entry['frame_index_0based'] = int(idx)
+                    diag_records.append(d_entry)
     finally:
         tmp_dir.cleanup()
 
-    return {
+    report = {
         'schema': 'ass-studio.preview-burn.v1',
         'ass': str(ass_path),
         'video': str(video_path),
@@ -2046,6 +2062,175 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
         'unique_frames': list(frames_to_audit) if frames_to_audit is not None else [],
         'unique_frame_count': len(frames_to_audit) if frames_to_audit is not None else 0,
     }
+    if want_diagnose and diag_records:
+        first_d = dict(diag_records[0])
+        first_d['per_frame'] = diag_records
+        report['diagnostics'] = first_d
+    return report
+
+
+def _gradient_mag_luma(rgb_f32):
+    """Pure-NumPy Sobel-like central-difference luma gradient magnitude."""
+    np = _numpy()
+    luma = 0.2126 * rgb_f32[:, :, 0] + 0.7152 * rgb_f32[:, :, 1] + 0.0722 * rgb_f32[:, :, 2]
+    h, w = luma.shape
+    if h < 3 or w < 3:
+        return np.zeros((h, w), dtype=np.float32), luma
+    gx = np.zeros_like(luma)
+    gy = np.zeros_like(luma)
+    gx[:, 1:-1] = (luma[:, 2:] - luma[:, :-2]) * 0.5
+    gy[1:-1, :] = (luma[2:, :] - luma[:-2, :]) * 0.5
+    gx[:, 0] = luma[:, 1] - luma[:, 0]
+    gx[:, -1] = luma[:, -1] - luma[:, -2]
+    gy[0, :] = luma[1, :] - luma[0, :]
+    gy[-1, :] = luma[-1, :] - luma[-2, :]
+    return np.hypot(gx, gy), luma
+
+
+def _compute_burn_diagnostics(raw_rgb, burn_rgb, *, roi_xywh=None, target_box=None,
+                              inner_border_px=2, outer_lo_px=3, outer_hi_px=8,
+                              diff_thresh=12.0, edge_thresh=20.0):
+    """Compute numeric cover/burn diagnostics comparing raw vs burned RGB frames."""
+    np = _numpy()
+    fh, fw = raw_rgb.shape[:2]
+    raw_f = np.asarray(raw_rgb, dtype=np.float32)
+    burn_f = np.asarray(burn_rgb, dtype=np.float32)
+
+    clipped_target = _clip_roi_xywh(target_box, fw, fh) if target_box is not None else None
+    if roi_xywh is not None:
+        rx, ry, rw, rh = _clip_roi_xywh(roi_xywh, fw, fh)
+    elif clipped_target is not None:
+        rx, ry, rw, rh = clipped_target
+    else:
+        changed_all = np.max(np.abs(burn_f - raw_f), axis=2) > diff_thresh
+        ys, xs = np.nonzero(changed_all)
+        if ys.size > 0:
+            rx, ry = int(xs.min()), int(ys.min())
+            rw, rh = int(xs.max()) - rx + 1, int(ys.max()) - ry + 1
+        else:
+            rx, ry, rw, rh = 0, 0, fw, fh
+
+    x0, y0, x1, y1 = rx, ry, rx + rw, ry + rh
+
+    # 1. Seam delta: inner ROI border vs outer 3-8 px ring on burned frame (and delta vs raw).
+    ib = max(1, min(int(inner_border_px), max(1, min(rw, rh) // 4)))
+    inner_mask = np.zeros((fh, fw), dtype=bool)
+    inner_mask[y0:y1, x0:x1] = True
+    if rw > 2 * ib and rh > 2 * ib:
+        inner_mask[y0 + ib:y1 - ib, x0 + ib:x1 - ib] = False
+
+    def _build_outer_ring(lo_px, hi_px):
+        ox0, oy0 = max(0, x0 - hi_px), max(0, y0 - hi_px)
+        ox1, oy1 = min(fw, x1 + hi_px), min(fh, y1 + hi_px)
+        ix0, iy0 = max(0, x0 - lo_px), max(0, y0 - lo_px)
+        ix1, iy1 = min(fw, x1 + lo_px), min(fh, y1 + lo_px)
+        m = np.zeros((fh, fw), dtype=bool)
+        m[oy0:oy1, ox0:ox1] = True
+        m[iy0:iy1, ix0:ix1] = False
+        return m
+
+    outer_mask = _build_outer_ring(int(outer_lo_px), int(outer_hi_px))
+    outer_empty = False
+    if int(outer_mask.sum()) == 0:
+        outer_mask = _build_outer_ring(0, max(2, int(outer_lo_px)))
+    if int(outer_mask.sum()) == 0:
+        outer_empty = True
+
+    inner_burn_med = np.median(burn_f[inner_mask], axis=0) if int(inner_mask.sum()) > 0 else np.zeros(3, dtype=np.float32)
+    inner_raw_med = np.median(raw_f[inner_mask], axis=0) if int(inner_mask.sum()) > 0 else np.zeros(3, dtype=np.float32)
+    if outer_empty:
+        outer_burn_med = inner_burn_med
+        outer_raw_med = inner_raw_med
+    else:
+        outer_burn_med = np.median(burn_f[outer_mask], axis=0)
+        outer_raw_med = np.median(raw_f[outer_mask], axis=0)
+
+    seam_delta_rgb = [round(float(inner_burn_med[c] - outer_burn_med[c]), 2) for c in range(3)]
+    raw_seam_delta_rgb = [round(float(inner_raw_med[c] - outer_raw_med[c]), 2) for c in range(3)]
+    seam_delta_vs_raw = [round(float(seam_delta_rgb[c] - raw_seam_delta_rgb[c]), 2) for c in range(3)]
+    shift_rgb = [round(-seam_delta_rgb[c], 2) for c in range(3)]
+    outer_rgb_u8 = [int(round(max(0.0, min(255.0, float(outer_burn_med[c]))))) for c in range(3)]
+    suggested_ass_color_delta = {
+        'shift_rgb': shift_rgb,
+        'outer_ring_rgb': outer_rgb_u8,
+        'outer_ring_ass_color': f'&H{outer_rgb_u8[2]:02X}{outer_rgb_u8[1]:02X}{outer_rgb_u8[0]:02X}&',
+        'delta_bbggrr': f'dB={shift_rgb[2]:+.1f},dG={shift_rgb[1]:+.1f},dR={shift_rgb[0]:+.1f}',
+    }
+
+    # 2. Leak pixels: raw high-frequency ink edges inside ROI persisting after burn.
+    raw_roi = raw_f[y0:y1, x0:x1]
+    burn_roi = burn_f[y0:y1, x0:x1]
+    raw_grad, raw_luma = _gradient_mag_luma(raw_roi)
+    burn_grad, burn_luma = _gradient_mag_luma(burn_roi)
+    raw_edge_mask = raw_grad >= float(edge_thresh)
+    raw_edge_count = int(raw_edge_mask.sum())
+    if raw_edge_count > 0:
+        luma_diff = np.abs(burn_luma - raw_luma)
+        leak_mask = raw_edge_mask & (burn_grad >= 0.5 * raw_grad) & (luma_diff < 24.0)
+        leak_pixels = int(leak_mask.sum())
+        leak_ratio = round(float(leak_pixels) / float(raw_edge_count), 5)
+    else:
+        leak_pixels = 0
+        leak_ratio = 0.0
+
+    result = {
+        'roi': [int(rx), int(ry), int(rw), int(rh)],
+        'seam_delta_rgb': seam_delta_rgb,
+        'raw_seam_delta_rgb': raw_seam_delta_rgb,
+        'seam_delta_vs_raw_rgb': seam_delta_vs_raw,
+        'outer_ring_empty': outer_empty,
+        'suggested_ass_color_delta': suggested_ass_color_delta,
+        'raw_edge_pixels': raw_edge_count,
+        'leak_pixels': leak_pixels,
+        'leak_ratio': leak_ratio,
+    }
+
+    # 3. Optional target-box ink bbox delta.
+    if target_box is not None:
+        tx, ty, tw, th = [int(v) for v in target_box]
+        pad = 32
+        sx0 = max(0, min(rx, tx) - pad)
+        sy0 = max(0, min(ry, ty) - pad)
+        sx1 = min(fw, max(x1, tx + tw) + pad)
+        sy1 = min(fh, max(y1, ty + th) + pad)
+        mean_diff = np.mean(np.abs(burn_f[sy0:sy1, sx0:sx1] - raw_f[sy0:sy1, sx0:sx1]), axis=2)
+        changed = mean_diff > float(diff_thresh)
+        # Filter 1-px H.264/chroma ringing lines along uncovered sharp edges via 2x2 support.
+        if changed.shape[0] >= 2 and changed.shape[1] >= 2:
+            b2 = changed[:-1, :-1] & changed[:-1, 1:] & changed[1:, :-1] & changed[1:, 1:]
+            bys, bxs = np.nonzero(b2)
+            if bys.size > 0:
+                bx = int(sx0 + bxs.min())
+                by = int(sy0 + bys.min())
+                bw = int(bxs.max() - bxs.min() + 2)
+                bh = int(bys.max() - bys.min() + 2)
+                ys, xs = bys, bxs
+            else:
+                ys, xs = np.nonzero(changed)
+                bx = int(sx0 + xs.min()) if ys.size > 0 else 0
+                by = int(sy0 + ys.min()) if ys.size > 0 else 0
+                bw = int(xs.max() - xs.min() + 1) if ys.size > 0 else 0
+                bh = int(ys.max() - ys.min() + 1) if ys.size > 0 else 0
+        else:
+            ys, xs = np.nonzero(changed)
+            bx = int(sx0 + xs.min()) if ys.size > 0 else 0
+            by = int(sy0 + ys.min()) if ys.size > 0 else 0
+            bw = int(xs.max() - xs.min() + 1) if ys.size > 0 else 0
+            bh = int(ys.max() - ys.min() + 1) if ys.size > 0 else 0
+        result['target_box'] = [tx, ty, tw, th]
+        if ys.size > 0:
+            result['burned_ink_bbox'] = [bx, by, bw, bh]
+            result['ink_bbox_delta'] = {
+                'dx': bx - tx,
+                'dy': by - ty,
+                'dw': bw - tw,
+                'dh': bh - th,
+            }
+        else:
+            result['burned_ink_bbox'] = None
+            result['ink_bbox_delta'] = None
+
+    return result
 
 
 def _normalize_compare_roi_argv(argv):
@@ -2192,6 +2377,8 @@ def mpv_probe(
     out_dir: str | None = None,
     font_dir: str | None = None,
     expected_ass_color: str | None = None,
+    diagnose: bool = False,
+    target_box: str | None = None,
     force: bool = False,
 ) -> dict:
     """Render raw vs burned frames via real `mpv --no-config --vo=image` and measure ROI RGB colors."""
@@ -2215,7 +2402,10 @@ def mpv_probe(
     if not ts_list:
         ts_list = [0.0]
     exp_rgb = _parse_ass_bbggrr(expected_ass_color) if expected_ass_color else None
-    parsed_roi = parse_roi(roi) if roi else None
+    parsed_roi = _parse_roi_xywh_tuple(roi) if roi else None
+    parsed_target_box = _parse_roi_xywh_tuple(target_box) if target_box else None
+    # Auto-enable diagnostics when --roi is passed (or explicit --diagnose / --target-box).
+    want_diagnose = bool(diagnose or parsed_roi is not None or parsed_target_box is not None)
 
     keep_dir = Path(out_dir).resolve() if out_dir else None
     if keep_dir is not None:
@@ -2273,12 +2463,15 @@ def mpv_probe(
             if pixel_available:
                 im_raw = _PILImage.open(raw_img_p).convert('RGB')
                 im_burn = _PILImage.open(burn_img_p).convert('RGB')
-                arr_raw = _np.asarray(im_raw, dtype=_np.float32)
-                arr_burn = _np.asarray(im_burn, dtype=_np.float32)
+                full_raw = _np.asarray(im_raw, dtype=_np.float32)
+                full_burn = _np.asarray(im_burn, dtype=_np.float32)
+                arr_raw = full_raw
+                arr_burn = full_burn
                 if parsed_roi is not None:
-                    x0, y0, w, h = parsed_roi
-                    arr_raw = arr_raw[y0:y0 + h, x0:x0 + w]
-                    arr_burn = arr_burn[y0:y0 + h, x0:x0 + w]
+                    fh, fw = full_raw.shape[:2]
+                    x0, y0, w, h = _clip_roi_xywh(parsed_roi, fw, fh)
+                    arr_raw = full_raw[y0:y0 + h, x0:x0 + w]
+                    arr_burn = full_burn[y0:y0 + h, x0:x0 + w]
                 raw_med = [round(float(v), 2) for v in _np.median(arr_raw.reshape(-1, 3), axis=0)]
                 burn_med = [round(float(v), 2) for v in _np.median(arr_burn.reshape(-1, 3), axis=0)]
                 delta_med = [round(burn_med[c] - raw_med[c], 2) for c in range(3)]
@@ -2294,6 +2487,10 @@ def mpv_probe(
                 if exp_rgb is not None:
                     entry['expected_rgb'] = list(exp_rgb)
                     entry['burn_vs_expected_rgb'] = [round(burn_med[c] - exp_rgb[c], 2) for c in range(3)]
+                if want_diagnose:
+                    entry['diagnostics'] = _compute_burn_diagnostics(
+                        full_raw, full_burn, roi_xywh=parsed_roi, target_box=parsed_target_box,
+                    )
             else:
                 entry['pixel_metrics_status'] = 'UNKNOWN'
                 entry['pixel_metrics_reason'] = 'numpy_or_pillow_missing'
@@ -2384,6 +2581,8 @@ def main(argv=None):
     burn.add_argument('--matrix',choices=('bt709','bt601','auto'),default='auto')
     burn.add_argument('--tonemap',choices=('off','auto'),default='off',help='HDR->BT.709 Hable tone-mapping before ASS burn')
     burn.add_argument('--tonemap-npl',type=int,default=100)
+    burn.add_argument('--diagnose',action='store_true',help='Attach numeric cover/burn diagnostics (seam_delta_rgb, leak_pixels, suggested_ass_color_delta)')
+    burn.add_argument('--target-box',default=None,metavar='X,Y,W,H',help='Optional target box x,y,w,h to compute ink_bbox_delta (auto-enables --diagnose)')
     burn.add_argument('--force',action='store_true')
 
     rc=commands.add_parser('ruler-crop',help='Zoomed ROI with native-coord ruler grid and ASS color sampling for direct Agent authoring')
@@ -2404,6 +2603,8 @@ def main(argv=None):
     mp.add_argument('--out-dir',default=None,help='Optional directory to save raw & mpv-burned PNGs')
     mp.add_argument('--font-dir',default=None,help='Optional font directory passed to mpv --sub-fonts-dir')
     mp.add_argument('--expected-color',default=None,help='Optional target ASS &HBBGGRR& color to diff against mpv-burned ROI median')
+    mp.add_argument('--diagnose',action='store_true',help='Attach numeric diagnostics (auto-enabled when --roi or --target-box is set)')
+    mp.add_argument('--target-box',default=None,metavar='X,Y,W,H',help='Optional target box x,y,w,h to compute ink_bbox_delta')
     mp.add_argument('--force',action='store_true')
 
     scripts_dir=str(Path(__file__).resolve().parent)
@@ -2496,7 +2697,7 @@ def main(argv=None):
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'visual_evidence.py preview-burn',
             'required_args': ['ass', '--video', '--out|--crop-out|--all-unique-sheet'],
-            'optional_flags': ['--out', '--crop-out', '--all-unique-sheet', '--frames-json', '--range', '--cadence-thresh', '--max-panels-per-sheet', '--sheet-cols', '--tile-width', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--force', '--compact'],
+            'optional_flags': ['--out', '--crop-out', '--all-unique-sheet', '--frames-json', '--range', '--cadence-thresh', '--max-panels-per-sheet', '--sheet-cols', '--tile-width', '--audit-frames', '--roi', '--zoom', '--grid-step', '--font-dir', '--matrix', '--tonemap', '--tonemap-npl', '--diagnose', '--target-box', '--force', '--compact'],
             'minimal_example': 'python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi 120,80,640,320 --all-unique-sheet qa_all.png --force --compact',
         },
         'ruler-crop': {
@@ -2510,7 +2711,7 @@ def main(argv=None):
             'schema': 'ass-studio.cli-schema.v1',
             'command': 'visual_evidence.py mpv-probe',
             'required_args': ['ass', '--video'],
-            'optional_flags': ['--times', '--roi', '--out-dir', '--font-dir', '--expected-color', '--force', '--compact'],
+            'optional_flags': ['--times', '--roi', '--out-dir', '--font-dir', '--expected-color', '--diagnose', '--target-box', '--force', '--compact'],
             'minimal_example': 'python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi 100,80,200,100 --compact',
         },
     }
@@ -2569,7 +2770,9 @@ def main(argv=None):
         elif args.command=='mpv-probe':
             report=mpv_probe(args.ass,args.video,times_sec=args.times,roi=args.roi,
                              out_dir=args.out_dir,font_dir=args.font_dir,
-                             expected_ass_color=args.expected_color,force=args.force)
+                             expected_ass_color=args.expected_color,
+                             diagnose=args.diagnose,target_box=args.target_box,
+                             force=args.force)
             agent_io.emit_json(report,compact=args.compact)
         else:
             report=preview_burn(args.ass,args.video,args.out,args.font_dir,args.audit_frames,
@@ -2581,7 +2784,9 @@ def main(argv=None):
                                 cadence_thresh=args.cadence_thresh,
                                 max_panels_per_sheet=args.max_panels_per_sheet,
                                 sheet_cols=args.sheet_cols,
-                                tile_width=args.tile_width)
+                                tile_width=args.tile_width,
+                                diagnose=args.diagnose,
+                                target_box=args.target_box)
             agent_io.emit_json(report,compact=args.compact)
         return 0
     except (ValueError,OSError,KeyError,TypeError,InvalidOperation,subprocess.CalledProcessError) as exc:

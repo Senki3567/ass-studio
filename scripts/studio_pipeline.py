@@ -78,6 +78,14 @@ _PIPELINE_SCHEMAS: dict[str, dict[str, Any]] = {
         "optional_flags": ["--roi", "--zoom", "--grid-step", "--points", "--ass", "--tonemap", "--force", "--compact"],
         "minimal_example": "python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi 400,200,500,300 --out-dir probe/ --compact",
     },
+    "span-detect": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py span-detect",
+        "description": "Single-pass O(N) bounded-memory frame scan detecting appear/steady/fade-out/disappear frames, flash/cut spikes, and animation cadence (1s/2s/3s).",
+        "required_args": ["--video", "--start-s", "--end-s"],
+        "optional_flags": ["--roi", "--diff-thresh", "--flash-luma-jump", "--fps", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py span-detect --video v.mkv --start-s 10.0 --end-s 14.0 --roi 400,200,500,300 --compact",
+    },
 }
 
 
@@ -1021,6 +1029,342 @@ def run_sign_probe(
     }
 
 
+def _parse_fps_ratio(text: str | None) -> float | None:
+    if not text:
+        return None
+    s = str(text).strip()
+    if "/" in s:
+        num_s, den_s = s.split("/", 1)
+        try:
+            num, den = float(num_s), float(den_s)
+            if den > 0 and num > 0:
+                return num / den
+        except ValueError:
+            return None
+    try:
+        val = float(s)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_yavg_file(path: Path) -> list[float]:
+    vals: list[float] = []
+    if not path.is_file():
+        return vals
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "lavfi.signalstats.YAVG=" in line:
+            _, rhs = line.split("lavfi.signalstats.YAVG=", 1)
+            try:
+                vals.append(float(rhs.strip()))
+            except ValueError:
+                continue
+    return vals
+
+
+def _classify_cadence(consec_diffs: list[float], indices: list[int], change_thresh: float) -> str:
+    """Estimate animation cadence ('1s', '2s', '3s', or 'static') from frame-to-frame diffs."""
+    if len(indices) < 2:
+        return "static"
+    change_positions = [i for i in indices if i > 0 and consec_diffs[i] >= change_thresh]
+    if len(change_positions) < 2:
+        return "static"
+    gaps = [b - a for a, b in zip(change_positions, change_positions[1:]) if b > a]
+    if not gaps:
+        return "static"
+    gaps.sort()
+    med_gap = gaps[len(gaps) // 2]
+    if med_gap <= 1:
+        return "1s"
+    if med_gap == 2:
+        return "2s"
+    if med_gap == 3:
+        return "3s"
+    return "static"
+
+
+def run_span_detect(
+    video_path: str,
+    start_s: float,
+    end_s: float,
+    *,
+    roi: str | None = None,
+    diff_thresh: float = 2.5,
+    flash_luma_jump: float = 45.0,
+    fps_override: float | None = None,
+) -> dict[str, Any]:
+    """Single-pass O(N) bounded-memory frame scan for sign lifespan, flashes, cuts, and cadence."""
+    import math
+    import os
+    import subprocess
+    import tempfile
+    import numpy as np
+    import video_frames
+
+    vid_p = Path(video_path).resolve()
+    if not vid_p.is_file():
+        raise FileNotFoundError(f"Video file not found: {vid_p}")
+    start_s = float(start_s)
+    end_s = float(end_s)
+    if not (math.isfinite(start_s) and math.isfinite(end_s)) or start_s < 0.0 or end_s <= start_s:
+        raise ValueError("Require finite 0 <= start_s < end_s")
+    diff_thresh = max(0.1, float(diff_thresh))
+    flash_luma_jump = max(1.0, float(flash_luma_jump))
+
+    meta = video_frames.probe(vid_p)
+    v_streams = [
+        s for s in meta.get("streams", [])
+        if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+    ]
+    if not v_streams:
+        raise ValueError("No video stream found in input video")
+    v0 = v_streams[0]
+    vid_w = int(v0.get("width", 0))
+    vid_h = int(v0.get("height", 0))
+    if vid_w <= 0 or vid_h <= 0:
+        raise ValueError("Video stream has invalid dimensions")
+    probed_fps = _parse_fps_ratio(v0.get("avg_frame_rate")) or _parse_fps_ratio(v0.get("r_frame_rate")) or 24.0
+    fps = float(fps_override) if (fps_override is not None and float(fps_override) > 0) else probed_fps
+    duration_s = end_s - start_s
+    start_frame = int(round(start_s * fps))
+
+    # Parse & clip ROI if given.
+    crop_roi: tuple[int, int, int, int] | None = None
+    if roi is not None:
+        rx, ry, rw, rh = (int(round(v)) for v in agent_io.parse_roi_xywh(roi))
+        x0 = max(0, min(vid_w - 1, rx))
+        y0 = max(0, min(vid_h - 1, ry))
+        x1 = max(x0 + 1, min(vid_w, rx + rw))
+        y1 = max(y0 + 1, min(vid_h, ry + rh))
+        crop_roi = (x0, y0, x1 - x0, y1 - y0)
+
+    consec_diffs: list[float] = []
+    base_diffs: list[float] = []
+    mean_ys: list[float] = []
+
+    use_split_yavg = crop_roi is not None and (vid_w * vid_h > 640 * 360)
+    with tempfile.TemporaryDirectory(prefix="ass_span_detect_") as td:
+        td_p = Path(td)
+        ext = vid_p.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", vid_p.suffix) else ".mp4"
+        vid_link = td_p / f"in{ext}"
+        os.symlink(vid_p, vid_link)
+        yavg_path = td_p / "yavg.txt"
+
+        if use_split_yavg and crop_roi is not None:
+            rx, ry, rw, rh = crop_roi
+            out_w, out_h = rw, rh
+            fc = (
+                f"[0:v:{int(v0.get('index', 0))}]split=2[g][r];"
+                f"[g]scale=160:90,format=yuv420p,signalstats,"
+                f"metadata=print:key=lavfi.signalstats.YAVG:file=yavg.txt,nullsink;"
+                f"[r]crop={rw}:{rh}:{rx}:{ry},format=rgb24[out]"
+            )
+            cmd = [
+                "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                "-ss", f"{start_s:.6f}", "-t", f"{duration_s:.6f}",
+                "-i", vid_link.name,
+                "-filter_complex", fc,
+                "-map", "[out]",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+        elif crop_roi is not None:
+            # Small frames: stream full native RGB24 for exact global mean_Y + exact ROI crop in memory.
+            out_w, out_h = vid_w, vid_h
+            cmd = [
+                "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                "-ss", f"{start_s:.6f}", "-t", f"{duration_s:.6f}",
+                "-i", vid_link.name,
+                "-map", f"0:{int(v0.get('index', 0))}",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+        else:
+            if vid_w > 320:
+                out_w = 320
+                out_h = max(2, int(round(vid_h * (320.0 / vid_w) / 2.0)) * 2)
+                vf = f"scale={out_w}:{out_h},format=rgb24"
+            else:
+                out_w, out_h = vid_w, vid_h
+                vf = "format=rgb24"
+            cmd = [
+                "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                "-ss", f"{start_s:.6f}", "-t", f"{duration_s:.6f}",
+                "-i", vid_link.name,
+                "-map", f"0:{int(v0.get('index', 0))}",
+                "-vf", vf,
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+
+        frame_bytes = out_w * out_h * 3
+        proc = subprocess.Popen(cmd, cwd=td_p, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        baseline_arr: np.ndarray | None = None
+        prev_arr: np.ndarray | None = None
+        stderr_out = b""
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunks: list[bytes] = []
+                got = 0
+                while got < frame_bytes:
+                    chunk = proc.stdout.read(frame_bytes - got)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    got += len(chunk)
+                if got < frame_bytes:
+                    break
+                buf = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, out_w, 3)
+
+                if not use_split_yavg:
+                    my = (
+                        0.2126 * float(frame[:, :, 0].mean())
+                        + 0.7152 * float(frame[:, :, 1].mean())
+                        + 0.0722 * float(frame[:, :, 2].mean())
+                    )
+                    mean_ys.append(my)
+
+                if crop_roi is not None and not use_split_yavg:
+                    rx, ry, rw, rh = crop_roi
+                    roi_f = frame[ry:ry + rh, rx:rx + rw].astype(np.float32)
+                else:
+                    roi_f = frame.astype(np.float32)
+
+                if baseline_arr is None:
+                    baseline_arr = roi_f.copy()
+                    prev_arr = roi_f
+                    consec_diffs.append(0.0)
+                    base_diffs.append(0.0)
+                else:
+                    assert prev_arr is not None
+                    consec_diffs.append(float(np.mean(np.abs(roi_f - prev_arr))))
+                    base_diffs.append(float(np.mean(np.abs(roi_f - baseline_arr))))
+                    prev_arr = roi_f
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                stderr_out = proc.stderr.read()
+                proc.stderr.close()
+            rc = proc.wait()
+
+        if rc != 0:
+            raise ValueError(f"ffmpeg span-detect failed (exit {rc}): {stderr_out.decode('utf-8', errors='replace')[-600:]}")
+
+        if use_split_yavg:
+            parsed_y = _parse_yavg_file(yavg_path)
+            if len(parsed_y) >= len(base_diffs):
+                mean_ys = parsed_y[:len(base_diffs)]
+            else:
+                pad_val = parsed_y[-1] if parsed_y else 0.0
+                mean_ys = parsed_y + [pad_val] * (len(base_diffs) - len(parsed_y))
+
+    n = len(base_diffs)
+    if n == 0:
+        return {
+            "schema": "ass-studio.span-detect.v1",
+            "appear_frame": None,
+            "appear_ms": None,
+            "steady_start_frame": None,
+            "fade_out_start_frame": None,
+            "disappear_frame": None,
+            "disappear_ms": None,
+            "cut_frames": [],
+            "flash_frames": [],
+            "cadence": "static",
+            "sample_count": 0,
+        }
+
+    # Classify flash spikes (jump + return within 1..5 frames) vs persistent cuts.
+    flash_local: set[int] = set()
+    cut_local: set[int] = set()
+    cut_diff_thresh = max(28.0, diff_thresh * 8.0)
+    i = 1
+    while i < n:
+        dy = mean_ys[i] - mean_ys[i - 1]
+        if abs(dy) >= flash_luma_jump:
+            # Look ahead up to 5 frames for return near pre-jump luma.
+            pre_y = mean_ys[i - 1]
+            ret_idx = None
+            for k in range(i + 1, min(n, i + 6)):
+                if abs(mean_ys[k] - pre_y) <= max(8.0, 0.45 * abs(dy)):
+                    ret_idx = k
+                    break
+            if ret_idx is not None:
+                for f_k in range(i, ret_idx):
+                    flash_local.add(f_k)
+                i = ret_idx + 1
+                continue
+            cut_local.add(i)
+            i += 1
+            continue
+        # Non-luma-spike full-frame cut (only reliable when roi is None).
+        if crop_roi is None and consec_diffs[i] >= cut_diff_thresh:
+            cut_local.add(i)
+        i += 1
+
+    # Find active span (excluding flash frames).
+    active_idxs = [idx for idx in range(n) if idx not in flash_local and base_diffs[idx] >= diff_thresh]
+    if not active_idxs:
+        return {
+            "schema": "ass-studio.span-detect.v1",
+            "appear_frame": None,
+            "appear_ms": None,
+            "steady_start_frame": None,
+            "fade_out_start_frame": None,
+            "disappear_frame": None,
+            "disappear_ms": None,
+            "cut_frames": [start_frame + idx for idx in sorted(cut_local)],
+            "flash_frames": [start_frame + idx for idx in sorted(flash_local)],
+            "cadence": "static",
+            "sample_count": n,
+        }
+
+    first_active = active_idxs[0]
+    last_active = active_idxs[-1]
+    disappear_local = (last_active + 1) if (last_active + 1 < n) else last_active
+
+    # Determine steady plateau threshold from high percentile of active non-flash base_diffs.
+    active_vals = sorted(base_diffs[idx] for idx in active_idxs)
+    p90_idx = min(len(active_vals) - 1, int(round(0.90 * (len(active_vals) - 1))))
+    peak_diff = active_vals[p90_idx]
+    plateau_thresh = max(diff_thresh, 0.90 * peak_diff)
+
+    steady_idxs = [idx for idx in active_idxs if base_diffs[idx] >= plateau_thresh]
+    if steady_idxs:
+        steady_start_local = steady_idxs[0]
+        last_steady_local = steady_idxs[-1]
+        fade_out_local = (last_steady_local + 1) if last_steady_local < last_active else None
+    else:
+        steady_start_local = first_active
+        last_steady_local = last_active
+        fade_out_local = None
+
+    # Estimate cadence inside steady span first (excluding flash/cut); fall back to active span.
+    cad_change_thresh = max(1.0, diff_thresh * 0.5)
+    steady_window = [idx for idx in range(steady_start_local, last_steady_local + 1) if idx not in flash_local and idx not in cut_local]
+    cadence = _classify_cadence(consec_diffs, steady_window, cad_change_thresh)
+    if cadence == "static":
+        active_window = [idx for idx in range(first_active, last_active + 1) if idx not in flash_local and idx not in cut_local]
+        cadence = _classify_cadence(consec_diffs, active_window, cad_change_thresh)
+
+    def _to_ms(local_idx: int) -> float:
+        return round(((start_frame + local_idx) / fps) * 1000.0, 2)
+
+    return {
+        "schema": "ass-studio.span-detect.v1",
+        "appear_frame": start_frame + first_active,
+        "appear_ms": _to_ms(first_active),
+        "steady_start_frame": start_frame + steady_start_local,
+        "fade_out_start_frame": (start_frame + fade_out_local) if fade_out_local is not None else None,
+        "disappear_frame": start_frame + disappear_local,
+        "disappear_ms": _to_ms(disappear_local),
+        "cut_frames": [start_frame + idx for idx in sorted(cut_local)],
+        "flash_frames": [start_frame + idx for idx in sorted(flash_local)],
+        "cadence": cadence,
+        "sample_count": n,
+    }
+
+
 def _parse_size(val: str) -> tuple[int, int]:
     try:
         return _common.parse_play_res(val)
@@ -1157,6 +1501,17 @@ def main(argv: list[str] | None = None) -> int:
     p_sp.add_argument("--force", action="store_true")
     agent_io.add_compact_arg(p_sp)
     agent_io.add_schema_arg(p_sp)
+
+    p_sd = sub.add_parser("span-detect", help="Single-pass O(N) bounded-memory scan for appear/steady/fade-out/disappear frames, flash/cut spikes, and cadence")
+    p_sd.add_argument("--video", help="Source video path")
+    p_sd.add_argument("--start-s", type=float, help="Start timestamp in seconds")
+    p_sd.add_argument("--end-s", type=float, help="End timestamp in seconds")
+    p_sd.add_argument("--roi", help="Optional ROI X,Y,W,H for sign diff measurement")
+    p_sd.add_argument("--diff-thresh", type=float, default=2.5, help="RGB L1 diff threshold (0..255) for active sign detection (default 2.5)")
+    p_sd.add_argument("--flash-luma-jump", type=float, default=45.0, help="Global mean_Y jump threshold for flash/cut spike detection (default 45.0)")
+    p_sd.add_argument("--fps", type=float, default=None, help="Optional FPS override (auto-probed via ffprobe if omitted)")
+    agent_io.add_compact_arg(p_sd)
+    agent_io.add_schema_arg(p_sd)
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and "--schema" in raw_argv and set(raw_argv).issubset({"--schema", "--compact"}):
@@ -1400,6 +1755,27 @@ def main(argv: list[str] | None = None) -> int:
                 ass_path=args.ass,
                 tonemap=args.tonemap,
                 force=args.force,
+            )
+            agent_io.emit_json(res, compact=args.compact)
+            return 0
+
+        if args.command == "span-detect":
+            if not args.video or args.start_s is None or args.end_s is None:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    "span-detect requires --video, --start-s, and --end-s",
+                    field_path="$",
+                    hint="Pass --video, --start-s, and --end-s or run --schema.",
+                    schema_cmd="python3 scripts/studio_pipeline.py span-detect --schema",
+                )
+            res = run_span_detect(
+                args.video,
+                args.start_s,
+                args.end_s,
+                roi=args.roi,
+                diff_thresh=args.diff_thresh,
+                flash_luma_jump=args.flash_luma_jump,
+                fps_override=args.fps,
             )
             agent_io.emit_json(res, compact=args.compact)
             return 0
