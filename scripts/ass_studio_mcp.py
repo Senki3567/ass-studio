@@ -60,7 +60,7 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         ],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, mpv-probe true-color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur_match, and headless fallback ruler-crop / preview-burn (prefer hikarisub MCP visual.*/typeset.check/media.burn_clip when connected).",
+        "description": "Visual QA pipeline, mpv-probe true-color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur_match, and headless fallback ruler-crop / preview-burn (prefer hikarisub MCP visual_sample_frame_color/typeset_check/media_burn_clip after search_tools when connected).",
         "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {

@@ -8,9 +8,9 @@ This document defines the technical architecture and production workflow for com
 
 | ASS Production Stage | Legacy Approach | Limitation / Failure Mode | Production Solution with ArtCraft Suite |
 |---|---|---|---|
-| **Vector, Curved & 3D Signs (`\p1`)** | Extract glyphs via `fontTools`, or eyeball `m x y b...` coordinates manually. | Cannot draw new anime logos, emblems, curved text, or 3D extruded bevels; no visual feedback while tuning Bézier handles. | **VectorCraft**: Construct Bézier paths, Text-on-Path, Live Blends, `pathfinder` booleans, and `threeD.extrude`; `craft_bridge.py svg-to-ass` auto-elevates $Q \to C$ (`--mode single\|layered --emit-silhouette`). |
+| **Vector, Curved & 3D Signs (`\p1`)** | Extract glyphs via `fontTools`, or eyeball `m x y b...` coordinates manually. | Cannot draw new anime logos, emblems, curved text, or 3D extruded bevels; no visual feedback while tuning Bézier handles. | **VectorCraft**: Construct Bézier paths, Text-on-Path, Live Blends, `pathfinder` booleans, and `effect.apply` (`threeD.extrude`); `craft_bridge.py svg-to-ass` auto-elevates $Q \to C$ (`--mode single\|layered --emit-silhouette`). |
 | **Occluder Masks (`\iclip`), Cleanplates & MatCap** | Rectangular bounding boxes, coarse hand-clicked polygons, or blurry solid rectangles over textured signs. | Hair/hands crossing a sign leak or clip awkwardly; covering wood/brick/gradient signs with flat `\p1` patches looks pasted-on. | **PhotoCraft**: Paint/select tight foreground alpha masks → `craft_bridge.py mask-to-ass --format iclip`; build textured cleanplates or extract 2D MatCap spheres for `sdf_matcap.py --matcap file:matcap.png`. |
-| **Motion Tracking, Rigs & Physics** | Manual 4-point landmarks (`motion_fit.py`), or Blender $\to$ AAE Export $\to$ Aegisub-Motion. | Manual clicks drift/jitter; cannot simulate wiggle, spring overshoot, inertia, or parent-child multi-layer sign rigs. | **EffectCraft**: Run AE ExtendScript (`effectcraft.cli script`), evaluate expressions & Null parent rigs, and sample exact coordinates at video PTS via `extract-keyframes`. |
+| **Motion Tracking, Rigs & Physics** | Manual 4-point landmarks (`motion_fit.py`), or Blender $\to$ AAE Export $\to$ Aegisub-Motion. | Manual clicks drift/jitter; cannot simulate wiggle, spring overshoot, inertia, or parent-child multi-layer sign rigs. | **EffectCraft**: Run AE ExtendScript (`effectcraft-cli script`), evaluate expressions & Null parent rigs, and sample exact coordinates at video PTS via `extract-keyframes`. |
 | **Visual Verification (Critic Loop)** | Mux video or compile ASS $\to$ `libass_render.py` $\to$ compare to raw frame. | When misaligned, hard to tell whether tracking drifted or ASS `\t` compilation distorted the curve. | **EffectCraft Dual-Diff**: Render GPU reference frame in ~700 ms (`render-frame`), then dual-diff: Raw vs. EffectCraft (model accuracy) $\to$ EffectCraft vs. ASS (compiler fidelity). |
 | **Multi-App MCP Context Overhead** | Connect 3–5 standalone Craft MCP servers simultaneously. | Hundreds of raw command schemas bloat agent prompt tokens before work begins. | **`craft-ai-mcp` Gateway**: Single stdio MCP exposing bounded on-demand discovery (`list_apps` → `find_commands` → `describe_command` → `run_command`), spinning up each app's CLI MCP lazily. |
 
@@ -42,7 +42,7 @@ flowchart TD
 
     subgraph Role4["4. Perceptual Critic (Dual-Diff Adversarial Judge)"]
         R3_ASS --> R4_Libass["libass_render.py"]
-        R2_EC --> R4_ECRender["effectcraft.cli render-frame (700ms)"]
+        R2_EC --> R4_ECRender["effectcraft-cli render-frame (700ms)"]
         R4_Libass --> R4_Diff["visual_evidence.py (Dual-Diff: Raw vs EC & EC vs ASS)"]
         R4_ECRender --> R4_Diff
         R4_Diff -->|Edge / mask mismatch| R2_VC
@@ -59,7 +59,7 @@ flowchart TD
 > - **Route through ArtCraft first** for: vector logos/emblems/curved/3D signs & episodic batch SVGs (`vectorcraft`), Tier-2 Vietnamese font glyph completion (`vectorcraft` + `font-assist`), `contentAware` cleanplates / alpha `\iclip` masks / MatCap spheres (`photocraft`), Roto/AutoTrace animated masks (`effectcraft` → `extract-masks`), 4-corner planar perspective tracking (`effectcraft` → `extract-cornerpin`), beat-reactive audio KFX (`effectcraft` → `extract-audio-kfx`), AE expressions / Null rigs (`effectcraft` → `extract-keyframes`), Rec.709 color scopes, and Dual-Diff Critic (`render-compare`).
 > - **Pull playbooks immediately**: Run `craft_bridge.py recipe <task> --compact` (or `ass_motion(action="craft_recipe")`) before authoring to get exact verified MCP command sequences instead of guessing flags or abandoning MCP.
 > - **When NOT to use ArtCraft**: Keep trivial flat 2D signs (`<15` vertices, basic `\pos`/`\an` text) in direct ASS, and fall back to pure-Python/OpenCV or Colab only when ArtCraft is genuinely absent from the runtime.
-> - **Transport & Paths**: Drive ArtCraft **via MCP tools first** (structured JSON, undoable history, `command_batch`, live preview), falling back to native `/usr/bin/<app>-cli` (or `/snap/bin/<app>.cli` on Snap) only on harnesses without MCP. Native `.deb` installs read/write directly in the workspace (or PhotoCraft's `--automation-read-root` / `--automation-write-root`); only Snap installs require staging under `~/snap/<app>/current/ass_studio_work/`.
+> - **Transport & Paths**: Drive ArtCraft **via MCP tools first** (structured JSON, undoable history, `command_batch`, live preview), falling back to native `/usr/bin/<app>-cli` (or `/snap/bin/<app>.cli` on Snap) only on harnesses without MCP. Native `.deb` installs read/write via configured `--automation-read-root` / `--automation-write-root` on **both PhotoCraft and EffectCraft** (keep VectorCraft plain `vectorcraft-cli mcp` for GUI attachment); only Snap installs require staging under `~/snap/<app>/current/ass_studio_work/`.
 
 ### Step 0: Unified Discovery via `craft-ai-mcp` (When Gateway Is Connected)
 Instead of guessing raw command names across apps, follow the 4-step lazy discovery pattern:
@@ -119,7 +119,7 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
 
 ### Step 4: Dual-Diff Verification Loop (Perceptual Critic)
 1. **Tier 1 (Motion Model Accuracy)**: Render reference frame via `effectcraft.render_frame` (~700 ms GPU) and diff against the raw frame using `visual_evidence.py compare`. If difference $> 5\%$, refine tracking/expressions in EffectCraft.
-2. **Tier 2 (ASS Compilation Fidelity)**: Run `craft_bridge.py render-compare cand.ass --time-s 2.0 --ec-png ~/snap/effectcraft/current/ass_studio_work/ec_ref.png --roi x,y,w,h --output diff_out/ --compact` to isolate ASS tag/interpolation drift from model error.
+2. **Tier 2 (ASS Compilation Fidelity)**: Run `craft_bridge.py render-compare cand.ass --time-s 2.0 --ec-png work/ec_ref.png --roi x,y,w,h --output diff_out/ --compact` to isolate ASS tag/interpolation drift from model error.
 
 ---
 
@@ -131,7 +131,7 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
 | **VectorCraft** | **Precision Logo Trace** (`imageTrace.make` `overlapping` → `recolor.reduce` → `select.object.hairlineSlivers` → `document.compare` → `clipboard.exportSvg`) | Clean seam-free vectors verified by RMSE before ASS export, no Colab GPU needed | `craft_bridge.py svg-to-ass - --mode layered --emit-silhouette` |
 | **VectorCraft** | **Font Tier-2 Vietnamese Patching** (`importFontOutlines` → `fontCoverage` → `suggestKerning` → `exportFont`) | Visual diacritic craft + optical kerning instead of blind FontForge composition | `craft_bridge.py font-assist MyFont.ttf` → `font_vi_qa.py` |
 | **VectorCraft** | **Batch Episodic Signs** (`action.batch` via `datasets`) | 100% consistent title cards / recurring signs across 12–24 episodes | `craft_bridge.py svg-to-ass --batch-dir svgs/ --mode layered --out ass_dir/` |
-| **VectorCraft** | **`threeD.extrude` (shaded) + `recolor.pickTheme`** | True 3D depth with scene-matched palette & Vietnamese diacritics intact (use `sdf_matcap.py` for metallic chrome) | `craft_bridge.py svg-to-ass ext3d.svg --mode layered --emit-silhouette` |
+| **VectorCraft** | **`effect.apply` (`threeD.extrude`, shaded) + `recolor.pickTheme`** | True 3D depth with scene-matched palette & Vietnamese diacritics intact (use `sdf_matcap.py` for metallic chrome) | `craft_bridge.py svg-to-ass ext3d.svg --mode layered --emit-silhouette` |
 | **VectorCraft** | **Analytical Bezier Offset, Smooth & Outline Ribbon** (`object.path.{simplify,smooth,offsetPath,outlineStroke}`, `addon.document.batchTraceFolder`) | Exact mathematical Bezier recess (`-1.0 px`) & smooth vector outline ribbons without raster sawtooth, plus batch FBF tracing | `craft_bridge.py recipe vc_clip_offset_ribbon` · `vc_batch_trace_fbf` |
 | **PhotoCraft** | **AI Subject Cutout, Direct WorkPath SVG, Channel/Border Isolation & Content-Aware Fill** (`select.{subject,refineEdge,toWorkPath}`, `path.toShape`, `layer.smartObjects.exportSvg`, `channel.split`, `select.modify.border`, `filter.stylize.findEdges`, `edit.contentAwareFill`) | Native subject priors, direct selection→vector SVG, anime ink band isolation, and textured cleanplates | `craft_bridge.py recipe pc_subject_clip` · `pc_direct_vector_clip` · `pc_channel_border_isolate` |
 | **EffectCraft** | **Local `objectMatte.*` / SAM 2.1 Roto + `layer.autoTrace` + `track.mask`** | 100% local temporal foreground masks & animated Bézier clips (no Colab roundtrip) | `craft_bridge.py recipe ec_object_matte_clip` · `extract-masks --format iclip` |
@@ -143,9 +143,9 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
 
 ### Cross-App Production Playbooks
 1. **Anime Character Occlusion (`PhotoCraft / EffectCraft → Lineart-First C(s) → VectorCraft → HikariSub`)**: Cut coarse prior (`photocraft.select.subject` or `effectcraft.objectMatte.*`) + cleanplate (`edit.contentAwareFill`) → lock onto ink centerline `C(s)` via `object_clip.py --lineart-first --recess-px 1.0 --emit-outline-ribbon` → polish stubborn vectors in VectorCraft if needed → verify & burn preview clip in HikariSub (`typeset.check` + `media.burn_clip`).
-2. **3D/Logo Sign Tracked (`VectorCraft → EffectCraft → HikariSub / ASS`)**: `recolor.pickTheme` + `threeD.extrude` / `imageTrace.make` in VectorCraft → `edit.pasteSvg` into EffectCraft + `track.motion` → `craft_bridge.py svg-to-ass` + `extract-keyframes` → `hikarisub.typeset.check`.
+2. **3D/Logo Sign Tracked (`VectorCraft → EffectCraft → HikariSub / ASS`)**: `recolor.pickTheme` + `effect.apply` (`threeD.extrude`) / `imageTrace.make` in VectorCraft → `edit.pasteSvg` into EffectCraft + `track.motion` → `craft_bridge.py svg-to-ass` + `extract-keyframes` → HikariSub `typeset_check` (via `search_tools` group `"typeset"`).
 3. **Cleanplate + Rec.709 Floor Match (`PhotoCraft → EffectCraft → ASS`)**: `edit.contentAwareFill` in PhotoCraft → `file.import` into EffectCraft + `scopes.analyze` (`waveformLuma`, `rec709`) → `sdf_matcap.py floor-clamp` + `visual_evidence.py mpv-probe`.
-4. **Font Tier-2 Pipeline (`craft_bridge font-assist → VectorCraft → font_vi_qa → HikariSub fonts.collect / mux`)**: Audit missing 134 Vietnamese diacritics → refine & kern in VectorCraft → verify in `libass` via `font_vi_qa.py` → `hikarisub.fonts.collect` + `mux.run`.
+4. **Font Tier-2 Pipeline (`craft_bridge font-assist → VectorCraft → font_vi_patch verify → HikariSub fonts.collect / mux`)**: Audit missing 134 Vietnamese diacritics → refine & kern in VectorCraft → verify in `libass` via `font_vi_patch.py verify` → HikariSub `document_script` (`fonts.collect`) + `hikarisub mux`.
 
 ---
 

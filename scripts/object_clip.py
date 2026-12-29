@@ -75,8 +75,12 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
                 "--cadence-dedup", "--cadence-thresh",
                 "--depth-dir", "--depth-convention", "--occlusion-gate", "--depth-margin",
                 "--soft-bands", "--min-area", "--epsilon", "--outside-epsilon",
-                "--max-vertices", "--p-scale", "--vector-backend",
+                "--smooth-contour", "--max-vertices", "--p-scale", "--vector-backend",
                 "--play-res", "--ass", "--fps", "--save-masks-dir",
+                "--lineart-first", "--clean-ref", "--recess-px",
+                "--colored-ink-weight", "--gap-close-px",
+                "--emit-outline-ribbon", "--ribbon-outer-px", "--ribbon-inner-px",
+                "--ribbon-colors", "--ribbon-blur", "--ribbon-tile-px", "--ribbon-layer",
                 "--force", "--compact", "--schema",
             ],
             "output_schema": "ass-studio.object-clip-masks.v1",
@@ -88,7 +92,7 @@ OBJECT_CLIP_SCHEMA: dict[str, Any] = {
                 "--actor", "--backup-actor", "--slug", "--preserve-role", "--keep-source",
                 "--on-existing-clip", "--soft-bands", "--p-scale", "--fps", "--pts-tol-ms",
                 "--no-coalesce", "--allow-time-tags", "--fold", "--fold-title",
-                "--fold-expanded", "--report", "--force", "--compact", "--schema",
+                "--fold-expanded", "--emit-outline-ribbon", "--report", "--force", "--compact", "--schema",
             ],
             "output_schema": "ass-studio.object-clip-apply.v1",
         },
@@ -648,11 +652,18 @@ def run_segment(
                 "frame_index_0based": mr["frame_index_0based"],
                 "pts_ms": mr["pts_ms"],
                 "file": mr["frame_file"] or mr["mask_file"],
+                "has_real_frame": bool(mr["frame_file"]),
             })
         if frames_dir is not None and (
             cadence_dedup or flow_temporal or occlusion_gate in ("flow", "auto")
             or lineart_first or emit_outline_ribbon
         ):
+            if (lineart_first or emit_outline_ribbon) and any(not r.get("has_real_frame") for r in records):
+                missing_idx = [r["frame_index_0based"] for r in records if not r.get("has_real_frame")]
+                raise ValueError(
+                    f"--lineart-first / --emit-outline-ribbon requires matching raw video frames in --frames-dir "
+                    f"for every mask frame (never falls back to mask PNG); missing frame indices: {missing_idx[:10]}"
+                )
             loaded_bgr = []
             for r in records:
                 im = cv2.imread(str(r["file"]), cv2.IMREAD_COLOR)
@@ -660,6 +671,10 @@ def run_segment(
                     loaded_bgr.append(im)
             if len(loaded_bgr) == len(records):
                 imgs_bgr = loaded_bgr
+            elif lineart_first or emit_outline_ribbon:
+                raise ValueError(
+                    "--lineart-first / --emit-outline-ribbon failed to decode one or more raw video frames in --frames-dir"
+                )
         if cadence_dedup and imgs_bgr is not None and len(records) >= 2:
             uniq_idxs, frame_to_unique_pos, cadence_info = _detect_cadence_groups(
                 imgs_bgr, roi=sign_roi or roi, diff_thresh=cadence_thresh
@@ -759,7 +774,10 @@ def run_segment(
             eff_gate = "depth"
 
     # Stage 3a: invert + morphology + sign-ROI intersection + CC filtering.
+    # When lineart_first is enabled, preserve the full-frame prior (before sign_roi clipping)
+    # so large character cels spanning beyond sign_roi still score accurate interior overlap.
     proc_masks: list[Any] = []
+    pre_sign_roi_masks: list[Any] | None = [] if (lineart_first and sign_roi is not None) else None
     proc_alphas: list[Any | None] = []
     prev_cc = None
     has_morph = any(int(v) > 0 for v in (morph_open, morph_close, dilate_px, erode_px))
@@ -773,6 +791,8 @@ def run_segment(
             cur = _fill_mask_holes(cur)
             if cur_al is not None:
                 cur_al = np.where((cur > 127) & (cur_al < 127), 255, cur_al).astype(np.uint8)
+        if pre_sign_roi_masks is not None:
+            pre_sign_roi_masks.append(cur.copy())
         if sign_roi is not None:
             sx, sy, sw, sh = _clamp_roi(sign_roi, cur.shape[1], cur.shape[0])
             s_mask = np.zeros_like(cur)
@@ -898,8 +918,16 @@ def run_segment(
                     ribbon_events = cached_vec_by_unique[uniq_key].get("_outline_ribbon_events")
                     if "_recessed_mask" in cached_vec_by_unique[uniq_key]:
                         m = cached_vec_by_unique[uniq_key]["_recessed_mask"]
+                    if al is not None and lineart_first:
+                        al = m.copy()
                 else:
                     centerline_m = m
+                    ridge_m = None
+                    prior_for_lf = (
+                        pre_sign_roi_masks[idx_f]
+                        if (pre_sign_roi_masks is not None and idx_f < len(pre_sign_roi_masks))
+                        else m
+                    )
                     if lineart_first and imgs_bgr is not None:
                         ridge_m = lineart_mod.extract_lineart_ridge_map(
                             imgs_bgr[idx_f],
@@ -908,7 +936,7 @@ def run_segment(
                         )
                         lf_res = lineart_mod.segment_cel_regions_lineart_first(
                             ridge_m,
-                            m,
+                            prior_for_lf,
                             gap_close_px=gap_close_px,
                             min_region_px=max(12, int(min_area)),
                         )
@@ -919,8 +947,14 @@ def run_segment(
                         lineart_unif["lineart_fallback"] = bool(lf_res.get("lineart_fallback"))
                         lineart_unif["selected_regions"] = int(lf_res.get("selected_regions", 0))
                     if emit_outline_ribbon and imgs_bgr is not None:
+                        ribbon_centerline = centerline_m
+                        if sign_roi is not None:
+                            sx, sy, sw, sh = _clamp_roi(sign_roi, centerline_m.shape[1], centerline_m.shape[0])
+                            s_mask_r = np.zeros_like(centerline_m)
+                            s_mask_r[sy:sy + sh, sx:sx + sw] = 255
+                            ribbon_centerline = cv2.bitwise_and(centerline_m, s_mask_r)
                         ribbon_events = lineart_mod.build_single_source_outline_ribbon(
-                            centerline_m,
+                            ribbon_centerline,
                             imgs_bgr[idx_f],
                             outer_px=ribbon_outer_px,
                             inner_px=ribbon_inner_px,
@@ -930,6 +964,7 @@ def run_segment(
                             layer=ribbon_layer,
                             play_res=(target_w, target_h),
                             p_scale=p_scale,
+                            ridge_map=ridge_m,
                         )
                     if abs(eff_recess_px) > 1e-6:
                         m = lineart_mod.derive_uniform_recessed_mask(
@@ -937,6 +972,12 @@ def run_segment(
                         )
                     else:
                         m = centerline_m
+                    # Re-apply sign_roi after full-frame Lineart-First lock so large cels never leak outside sign_roi.
+                    if sign_roi is not None and lineart_first:
+                        sx, sy, sw, sh = _clamp_roi(sign_roi, m.shape[1], m.shape[0])
+                        s_mask_f = np.zeros_like(m)
+                        s_mask_f[sy:sy + sh, sx:sx + sw] = 255
+                        m = cv2.bitwise_and(m, s_mask_f)
                     if al is not None and lineart_first:
                         al = m.copy()
 
@@ -1488,6 +1529,7 @@ def apply_object_clip(
         e_str: str,
         ref_ev: Any,
         ribbon_specs: list[dict[str, Any]] | None,
+        sink: list[str] | None = None,
     ) -> None:
         nonlocal ribbon_event_count
         if not emit_outline_ribbon or not ribbon_specs:
@@ -1496,6 +1538,7 @@ def apply_object_clip(
         if span_key in emitted_ribbon_spans:
             return
         emitted_ribbon_spans.add(span_key)
+        target_list = sink if sink is not None else generated_lines
         base_r = ref_ev.data()
         for spec in ribbon_specs:
             rr = dict(base_r)
@@ -1508,12 +1551,13 @@ def apply_object_clip(
             rr["MarginV"] = "0"
             rr["Effect"] = ""
             rr["Text"] = str(spec["text"])
-            generated_lines.append(_format_event_line(ref_ev.prefix, ref_ev.fields, rr, ref_ev.newline or newline))
+            target_list.append(_format_event_line(ref_ev.prefix, ref_ev.fields, rr, ref_ev.newline or newline))
             ribbon_event_count += 1
 
     if is_existing_fbf:
         # Map 1-based line number -> list of replacement lines (supports multi-band expansion in-place)
         fbf_replacements: dict[int, list[str]] = {}
+        mode_b_ribbon_lines: list[str] = []
         for ev in target_events:
             row = ev.data()
             t0 = float(timestamp_ms(row["Start"]))
@@ -1554,7 +1598,9 @@ def apply_object_clip(
                     ]
                     modified_existing_count += 1
             if emit_outline_ribbon and fr.get("outline_ribbon_events"):
-                _emit_ribbon_lines_for_span(row["Start"], row["End"], ev, fr.get("outline_ribbon_events"))
+                _emit_ribbon_lines_for_span(
+                    row["Start"], row["End"], ev, fr.get("outline_ribbon_events"), sink=mode_b_ribbon_lines
+                )
         if fold:
             for ev in target_events:
                 if ev.line in fbf_replacements:
@@ -1562,14 +1608,19 @@ def apply_object_clip(
                 else:
                     generated_lines.append(out_lines[ev.line - 1])
                 removed_line_nos.add(ev.line)
-        elif fbf_replacements:
-            rebuilt_lines: list[str] = []
-            for idx_ln, ln_txt in enumerate(out_lines, 1):
-                if idx_ln in fbf_replacements:
-                    rebuilt_lines.extend(fbf_replacements[idx_ln])
-                else:
-                    rebuilt_lines.append(ln_txt)
-            out_lines = rebuilt_lines
+            if mode_b_ribbon_lines:
+                generated_lines.extend(mode_b_ribbon_lines)
+        else:
+            if fbf_replacements:
+                rebuilt_lines: list[str] = []
+                for idx_ln, ln_txt in enumerate(out_lines, 1):
+                    if idx_ln in fbf_replacements:
+                        rebuilt_lines.extend(fbf_replacements[idx_ln])
+                    else:
+                        rebuilt_lines.append(ln_txt)
+                out_lines = rebuilt_lines
+            if mode_b_ribbon_lines:
+                generated_lines.extend(mode_b_ribbon_lines)
     else:
         # Mode A: split static sign line(s) across 10ms centisecond-snapped CFR midpoints.
         for ev in target_events:
@@ -1999,7 +2050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_seg.add_argument("--recess-px", type=float, default=None, help="Uniform inward recess in px from C(s) via Euclidean SDF (default: 1.0 when --lineart-first, else 0.0)")
     p_seg.add_argument("--colored-ink-weight", type=float, default=0.65, help="CIELAB chromatic ridge weight for colored anime lineart (0.0-1.0)")
     p_seg.add_argument("--gap-close-px", type=int, default=2, help="Micro-gap closing radius in px for lineart barriers")
-    p_seg.add_argument("--emit-outline-ribbon", action="store_true", help="Precompute single-source Layer +N \\p outline ribbon events centered on C(s) in masks.json")
+    p_seg.add_argument("--emit-outline-ribbon", action="store_true", help="Precompute single-source Layer N (absolute, --ribbon-layer) \\p outline ribbon events centered on C(s) in masks.json")
     p_seg.add_argument("--ribbon-outer-px", type=float, default=0.8, help="Outline ribbon outward half-width from C(s) in px")
     p_seg.add_argument("--ribbon-inner-px", type=float, default=1.1, help="Outline ribbon inward half-width from C(s) in px")
     p_seg.add_argument("--ribbon-colors", type=int, default=8, help="Max K-means ink palette colors for outline ribbon")
@@ -2036,7 +2087,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_app.add_argument("--fold", action="store_true", help="Wrap output events in 04_CLIP Aegisub fold")
     p_app.add_argument("--fold-title", help="Custom fold header title")
     p_app.add_argument("--fold-expanded", action="store_true", help="Emit fold expanded instead of collapsed")
-    p_app.add_argument("--emit-outline-ribbon", action="store_true", help="Emit single-source Layer +N \\p outline ribbon events stored in masks.json alongside clipped lines")
+    p_app.add_argument("--emit-outline-ribbon", action="store_true", help="Emit single-source Layer N (absolute, --ribbon-layer) \\p outline ribbon events stored in masks.json alongside clipped lines")
     p_app.add_argument("--report", help="Optional JSON report path")
     p_app.add_argument("--force", action="store_true")
     agent_io.add_compact_arg(p_app)

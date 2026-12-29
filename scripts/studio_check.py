@@ -151,7 +151,7 @@ def inspect_environment(probe=False):
         'photocraft': _which_any('photocraft-cli', '/usr/bin/photocraft-cli', '/snap/bin/photocraft.cli', 'photocraft.cli'),
         'craft_ai_mcp': _which_any('craft-ai-mcp', '/usr/bin/craft-ai-mcp', '/usr/local/bin/craft-ai-mcp'),
         'artcraft_launcher': _which_any('artcraft-launcher', '/usr/bin/artcraft-launcher', 'craft-launcher'),
-        'hikarisub': _which_any('hikarisub', '/usr/bin/hikarisub', '/opt/hikarisub/hikarisub'),
+        'hikarisub': _which_any('hikarisub', '/usr/bin/hikarisub', '/opt/hikarisub/hikarisub', '/usr/local/bin/hikarisub'),
     }
     artcraft_ready = all(artcraft_suite[k] for k in ('vectorcraft', 'effectcraft', 'photocraft'))
     hikarisub_ready = bool(artcraft_suite['hikarisub'])

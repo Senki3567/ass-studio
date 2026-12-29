@@ -9,9 +9,9 @@
 python3 scripts/object_clip.py probe --ass ep.ass --frames-dir frames/ --compact
 python3 scripts/object_clip.py discover --frames-dir frames/ --sign-roi x,y,w,h --out-dir disc/ --compact
 
-# 2. FBF segmentation (select M1 from discovery_som.png, or --backend onnx|color|grabcut|diff|masks):
-python3 scripts/object_clip.py segment --frames-dir frames/ --backend auto --proposals disc/proposals.json \
-  --select M1 --cadence-dedup --smooth-contour 2.0 --vector-backend bezier --p-scale 4 --output masks.json --force --compact
+# 2. FBF segmentation (select M1 from discovery_som.png, or --backend onnx|birefnet|isnetis|color|grabcut|diff|masks):
+python3 scripts/object_clip.py segment --frames-dir frames/ --backend masks --masks-dir prior_masks/ \
+  --lineart-first --recess-px 1.0 --cadence-dedup --smooth-contour 2.0 --vector-backend bezier --p-scale 4 --output masks.json --force --compact
 
 # 3. Inject FBF \iclip (occlude sign) or \clip (reveal inside object) — never overwrites source:
 python3 scripts/object_clip.py apply --ass ep.ass --masks masks.json --mode iclip --slug occluder --fold --output ep_clip.ass --force --compact
@@ -169,7 +169,7 @@ Most foreground occluders in anime typesetting are **2D cel-shaded anime charact
    - Assign barrier pixels by medial-axis distance between selected character interiors and background interiors → the outer boundary locks **100% onto the exact ink centerline `C(s)`**, which simultaneously defines the exact subject mask.
 2. **Derive BOTH Outputs from the Exact Same `C(s)`**:
    - **Uniformly recessed `\iclip`** (`--recess-px 1.0`, subpixel Euclidean SDF): shifts `C(s)` inward by an identical distance everywhere (`0.8–1.2 px`), stripping original AA halo/old-BG bleed cleanly with zero thick/thin jitter.
-   - **Optional Shape Outline Overlay (`--emit-outline-ribbon`)**: when the recessed cut eats visibly into character lineart or bright/dark AA fringe still leaks, enable `--emit-outline-ribbon` in both `segment` and `apply`. This generates a **single-source `Layer +6` `\p` vector ribbon** spanning `[-outer_px, +inner_px]` (default `-0.8..+1.1 px`) centered **strictly on the same `C(s)`**, sampling original raw ink colors (K-clustered `--ribbon-colors 8`), matched `\blur` (`--ribbon-blur 0.55`), and **spatially tiled (`--ribbon-tile-px 320`)** so `libass` bitmap cache never bloats. Because both `\iclip` and the outline ribbon share `C(s)`, double-line splitting is mathematically eliminated.
+   - **Optional Shape Outline Overlay (`--emit-outline-ribbon`)**: when the recessed cut eats visibly into character lineart or bright/dark AA fringe still leaks, enable `--emit-outline-ribbon` in both `segment` and `apply`. This generates a **single-source `Layer 6` (absolute, configurable via `--ribbon-layer`) `\p` vector ribbon** spanning `[-outer_px, +inner_px]` (default `-0.8..+1.1 px`) centered **strictly on the same `C(s)`**, sampling original raw ink colors at peak ridge pixels (K-clustered `--ribbon-colors 8`), matched `\blur` (`--ribbon-blur 0.55`), and **spatially tiled (`--ribbon-tile-px 320`)** so `libass` bitmap cache never bloats. Because both `\iclip` and the outline ribbon share `C(s)`, double-line splitting is mathematically eliminated.
 
 ```bash
 # Lineart-First single-source C(s) from PhotoCraft/EffectCraft/Colab coarse prior masks:

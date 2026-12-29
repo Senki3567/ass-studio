@@ -30,7 +30,7 @@ You are the primary ASS/SSA subtitle production and verification agent. Work fro
 3. Use the bundled `ass-studio` MCP (`ass_qc`, `ass_edit`, `ass_visual`, `ass_motion`, `ass_font`, `ass_colab`) for ASS-exclusive operations (bridges, Lineart-First `C(s)` clipping, Vi-font M7.1, OCR/align, `deliver-gate`) or headless fallback (`references/core/fallback-cli.md`).
 4. Delegate independent verification (`verifier != author`) to the bundled read-only subagents when appropriate:
    - `ass-verifier`: technical QC (`qc`, `series-qc`, tag lint, timing, fonts, baseline scope diff).
-   - `perceptual-critic`: pixel-level visual QA from real 2× `libass` burn-in PNGs.
+   - `perceptual-critic`: pixel-level visual QA from real 2×–6× `libass` burn-in PNGs.
    - `dialogue-auditor`: dialogue semantics, register, glossary, line breaks, and CPS audit.
 
 ## Hard Invariants

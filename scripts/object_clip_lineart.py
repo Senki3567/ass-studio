@@ -103,6 +103,10 @@ def extract_lineart_ridge_map(
 
     if clean_ref_bgr is not None:
         ref = np.asarray(clean_ref_bgr, dtype=np.uint8)
+        if ref.ndim == 2:
+            ref = cv2.cvtColor(ref, cv2.COLOR_GRAY2BGR)
+        elif ref.ndim == 3 and ref.shape[2] == 4:
+            ref = ref[:, :, :3]
         if ref.shape[:2] != img.shape[:2]:
             ref = cv2.resize(ref, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
         diff_max = np.max(np.abs(img.astype(np.int16) - ref.astype(np.int16)), axis=2)
@@ -181,29 +185,21 @@ def segment_cel_regions_lineart_first(
             "total_regions": max(0, int(num_labels - 1)),
         }
 
-    # Vectorized interior-only overlap scoring: O(H*W).
+    # True O(H*W) vectorized interior-only overlap scoring via 1D LUT (zero per-CC full-frame scans).
     flat_labels = labels.ravel()
     areas = np.bincount(flat_labels, minlength=num_labels).astype(np.float64)
     prior_hits = np.bincount(flat_labels, weights=prior_bin.ravel().astype(np.float64), minlength=num_labels)
 
-    fg_interior = np.zeros((h, w), dtype=np.uint8)
-    bg_interior = np.zeros((h, w), dtype=np.uint8)
-    selected_count = 0
-    total_valid = 0
+    valid_mask = areas >= float(min_region_px)
+    valid_mask[0] = False
+    overlap = prior_hits / np.maximum(1.0, areas)
+    sel_bool = valid_mask & (overlap >= float(min_interior_overlap))
+    bg_bool = valid_mask & (~sel_bool)
 
-    for cid in range(1, num_labels):
-        area = int(areas[cid])
-        if area < int(min_region_px):
-            continue
-        total_valid += 1
-        overlap = prior_hits[cid] / max(1.0, float(area))
-        if overlap >= float(min_interior_overlap):
-            fg_interior[labels == cid] = 255
-            selected_count += 1
-        else:
-            bg_interior[labels == cid] = 255
+    selected_count = int(np.count_nonzero(sel_bool))
+    total_valid = int(np.count_nonzero(valid_mask))
 
-    if selected_count == 0 or not np.any(bg_interior):
+    if selected_count == 0 or not np.any(bg_bool):
         return {
             "centerline_mask": prior_u8.copy(),
             "ridge_thresh": round(eff_thr, 4),
@@ -211,6 +207,13 @@ def segment_cel_regions_lineart_first(
             "selected_regions": int(selected_count),
             "total_regions": int(total_valid),
         }
+
+    fg_lut = np.zeros(num_labels, dtype=np.uint8)
+    bg_lut = np.zeros(num_labels, dtype=np.uint8)
+    fg_lut[sel_bool] = 255
+    bg_lut[bg_bool] = 255
+    fg_interior = fg_lut[labels]
+    bg_interior = bg_lut[labels]
 
     # Medial-axis barrier assignment: every ink barrier pixel is assigned to FG iff
     # dist(p, fg_interior) <= dist(p, bg_interior). The resulting outer boundary sits
@@ -228,18 +231,23 @@ def segment_cel_regions_lineart_first(
         ),
     ).astype(np.uint8)
 
-    # Also absorb tiny unassigned sub-min_region_px flecks strictly surrounded by FG.
+    # Absorb tiny unassigned sub-min_region_px flecks strictly surrounded by FG via O(H*W) 1D LUT.
     inv_cl = cv2.bitwise_not(centerline_mask)
     n_holes, hole_labels, hole_stats, _ = cv2.connectedComponentsWithStats(inv_cl, connectivity=4)
-    for hid in range(1, n_holes):
-        ha = int(hole_stats[hid, cv2.CC_STAT_AREA])
-        x0 = int(hole_stats[hid, cv2.CC_STAT_LEFT])
-        y0 = int(hole_stats[hid, cv2.CC_STAT_TOP])
-        hw = int(hole_stats[hid, cv2.CC_STAT_WIDTH])
-        hh = int(hole_stats[hid, cv2.CC_STAT_HEIGHT])
-        touches_border = (x0 == 0 or y0 == 0 or (x0 + hw) >= w or (y0 + hh) >= h)
-        if not touches_border and ha < int(min_region_px):
-            centerline_mask[hole_labels == hid] = 255
+    if n_holes > 1:
+        fill_lut = np.zeros(n_holes, dtype=np.bool_)
+        for hid in range(1, n_holes):
+            ha = int(hole_stats[hid, cv2.CC_STAT_AREA])
+            if ha >= int(min_region_px):
+                continue
+            x0 = int(hole_stats[hid, cv2.CC_STAT_LEFT])
+            y0 = int(hole_stats[hid, cv2.CC_STAT_TOP])
+            hw = int(hole_stats[hid, cv2.CC_STAT_WIDTH])
+            hh = int(hole_stats[hid, cv2.CC_STAT_HEIGHT])
+            if x0 > 0 and y0 > 0 and (x0 + hw) < w and (y0 + hh) < h:
+                fill_lut[hid] = True
+        if np.any(fill_lut):
+            centerline_mask[fill_lut[hole_labels]] = 255
 
     return {
         "centerline_mask": centerline_mask,
@@ -256,11 +264,14 @@ def derive_uniform_recessed_mask(
     recess_px: float = 1.0,
     supersample: int = 2,
 ) -> Any:
-    """Offset `centerline_mask` uniformly by `recess_px` via subpixel Euclidean SDF.
+    """Offset `centerline_mask` uniformly by `recess_px` via tight-ROI subpixel Euclidean SDF.
 
     - `recess_px > 0`: uniform INWARD recess (strips AA halo/old-BG bleed evenly).
     - `recess_px < 0`: uniform OUTWARD expansion.
     - `recess_px == 0`: returns a copy of `centerline_mask`.
+
+    Computes the SDF strictly inside the padded bounding box of the foreground so
+    subpixel `supersample=2` remains fast and accurate even on 1440p/4K frames.
     """
     cv2, np = _cv2_np()
     mask_u8 = _normalize_u8_mask(centerline_mask)
@@ -268,16 +279,25 @@ def derive_uniform_recessed_mask(
         return mask_u8.copy()
 
     h, w = mask_u8.shape[:2]
+    ys, xs = np.where(mask_u8 > 127)
+    pad = int(math.ceil(abs(float(recess_px)))) + 4
+    x0 = max(0, int(xs.min()) - pad)
+    y0 = max(0, int(ys.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    roi = mask_u8[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+
     ss = max(1, min(4, int(supersample)))
-    # Cap supersampled dimensions to prevent OOM on 4K frames.
-    if ss > 1 and (w * ss * h * ss) > (4096 * 2304):
-        ss = 1
+    # Cap supersampled ROI only if ROI itself exceeds ~24 MP; still keeps ss=2 on typical 4K characters.
+    while ss > 1 and (rw * ss * rh * ss) > (6144 * 4096):
+        ss -= 1
 
     if ss > 1:
-        up = cv2.resize(mask_u8, (w * ss, h * ss), interpolation=cv2.INTER_LINEAR)
+        up = cv2.resize(roi, (rw * ss, rh * ss), interpolation=cv2.INTER_LINEAR)
         up_bin = (up >= 127).astype(np.uint8)
     else:
-        up_bin = (mask_u8 >= 127).astype(np.uint8)
+        up_bin = (roi >= 127).astype(np.uint8)
 
     dist_thr = abs(float(recess_px)) * float(ss)
     if recess_px > 0.0:
@@ -285,12 +305,19 @@ def derive_uniform_recessed_mask(
         out_up = (dt > dist_thr).astype(np.uint8) * 255
     else:
         dt = cv2.distanceTransform(1 - up_bin, cv2.DIST_L2, 5)
-        out_up = np.where((up_bin > 0) | (dt <= dist_thr), 255, 0).astype(np.uint8)
+        # At ss=1, ensure non-zero outward offsets (<1.0 px) still expand by 1px instead of becoming no-op.
+        eff_thr = max(1.0, dist_thr) if ss == 1 else dist_thr
+        out_up = np.where((up_bin > 0) | (dt <= eff_thr), 255, 0).astype(np.uint8)
 
     if ss > 1:
-        out = cv2.resize(out_up, (w, h), interpolation=cv2.INTER_AREA)
-        return ((out >= 127).astype(np.uint8)) * 255
-    return out_up
+        roi_out = cv2.resize(out_up, (rw, rh), interpolation=cv2.INTER_AREA)
+        roi_out = ((roi_out >= 127).astype(np.uint8)) * 255
+    else:
+        roi_out = out_up
+
+    full_out = np.zeros((h, w), dtype=np.uint8)
+    full_out[y0:y1, x0:x1] = roi_out
+    return full_out
 
 
 def compute_inward_normals(pts: Sequence[Sequence[float]], window: int = 3) -> list[tuple[float, float]]:
@@ -332,10 +359,11 @@ def _mask_to_ass_drawing(
     p_scale: int = 2,
     epsilon: float = 0.9,
     min_area: float = 6.0,
+    offset: tuple[int, int] = (0, 0),
 ) -> tuple[str, int]:
-    """Vectorize a binary mask into a clean ASS `\\p{p_scale}` polygon drawing."""
+    """Vectorize a binary mask (or tile slice with `offset`) into an ASS `\\p{p_scale}` polygon drawing."""
     cv2, np = _cv2_np()
-    contours, _ = cv2.findContours(mask_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    contours, _ = cv2.findContours(mask_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE, offset=offset)
     if not contours:
         return "", 0
     mult = float(1 << max(0, int(p_scale) - 1))
@@ -359,6 +387,31 @@ def _mask_to_ass_drawing(
     return " ".join(parts), total_verts
 
 
+def _sample_peak_ridge_colors(img_bgr: Any, ys: Any, xs: Any, ridge_map: Any | None = None) -> Any:
+    """Sample real BGR ink pixels at the peak lineart ridge in each 3x3 neighborhood.
+
+    Avoids per-channel `cv2.erode` (which fabricates non-existent colors and breaks bright/white ink).
+    """
+    _, np = _cv2_np()
+    h, w = img_bgr.shape[:2]
+    if ridge_map is None:
+        return img_bgr[ys, xs].astype(np.float32)
+
+    best_score = np.full(ys.shape[0], -1.0, dtype=np.float32)
+    best_y = ys.copy()
+    best_x = xs.copy()
+    for dy in (-1, 0, 1):
+        ny = np.clip(ys + dy, 0, h - 1)
+        for dx in (-1, 0, 1):
+            nx = np.clip(xs + dx, 0, w - 1)
+            sc = ridge_map[ny, nx]
+            better = sc > best_score
+            best_score = np.where(better, sc, best_score)
+            best_y = np.where(better, ny, best_y)
+            best_x = np.where(better, nx, best_x)
+    return img_bgr[best_y, best_x].astype(np.float32)
+
+
 def build_single_source_outline_ribbon(
     centerline_mask: Any,
     raw_frame_bgr: Any,
@@ -374,13 +427,14 @@ def build_single_source_outline_ribbon(
     epsilon: float = 0.9,
     min_area: float = 6.0,
     supersample: int = 2,
+    ridge_map: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Build spatially tiled Layer +N `\\p` outline ribbon events centered strictly on C(s).
+    """Build spatially tiled Layer N `\\p` outline ribbon events centered strictly on C(s).
 
     Uses a Signed Distance Field band `[-outer_px, +inner_px]` around `centerline_mask`
     so sharp hair tips and corners never fold/self-intersect and double-line splitting is
-    mathematically impossible. Samples raw ink colors along C(s), clusters into <= palette_k
-    colors, and partitions into `tile_px x tile_px` tiles to protect libass bitmap cache.
+    mathematically impossible. Samples real ink pixels at peak ridge locations along C(s),
+    clusters into <= palette_k colors, and partitions into `tile_px x tile_px` tiles.
     """
     cv2, np = _cv2_np()
     cl_u8 = _normalize_u8_mask(centerline_mask)
@@ -391,6 +445,8 @@ def build_single_source_outline_ribbon(
     h, w = cl_u8.shape[:2]
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.ndim == 3 and img.shape[2] == 4:
+        img = img[:, :, :3]
     if img.shape[:2] != (h, w):
         img = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
 
@@ -402,11 +458,14 @@ def build_single_source_outline_ribbon(
     if ys.size < max(8, int(min_area)):
         return []
 
-    # Sample darkest local ink pixel in 3x3 neighborhood so sampled colors match true anime ink
-    # rather than adjacent bright cel fills or background bleed.
+    # Sample real BGR pixel at peak ridge response in 3x3 neighborhood (works for dark, colored, and bright/white ink).
+    eff_ridge = ridge_map
+    if eff_ridge is None:
+        eff_ridge = extract_lineart_ridge_map(img, colored_ink_weight=0.65)
+    elif eff_ridge.shape[:2] != (h, w):
+        eff_ridge = cv2.resize(eff_ridge, (w, h), interpolation=cv2.INTER_LINEAR)
+    samples = _sample_peak_ridge_colors(img, ys, xs, ridge_map=eff_ridge)
     se3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    eroded_ink = cv2.erode(img, se3)
-    samples = eroded_ink[ys, xs].astype(np.float32)
 
     k_req = max(1, min(int(palette_k), int(len(samples))))
     if k_req == 1:
@@ -474,15 +533,14 @@ def build_single_source_outline_ribbon(
                 sub = c_mask[y_start:y_end, x_start:x_end]
                 if int((sub > 127).sum()) < int(min_area):
                     continue
-                tile_full = np.zeros((h, w), dtype=np.uint8)
-                tile_full[y_start:y_end, x_start:x_end] = sub
                 drawing, v_cnt = _mask_to_ass_drawing(
-                    tile_full,
+                    sub,
                     scale_x=scale_x,
                     scale_y=scale_y,
                     p_scale=eff_p,
                     epsilon=epsilon,
                     min_area=min_area,
+                    offset=(x_start, y_start),
                 )
                 if not drawing:
                     continue
