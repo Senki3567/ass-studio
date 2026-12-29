@@ -193,8 +193,10 @@ VALID_GLOBAL_KEYS = frozenset({
     "horn_scale", "horn_dx", "horn_dy", "dcroat_bar_thickness_mult",
     "dcroat_y_frac", "disable_prestacked", "chalk_texture",
 })
-VALID_MARK_PROPS = frozenset({"sx", "sy", "dx", "dy", "rot", "slant", "weight", "scale", "gap", "donor", "path"})
-VALID_GLYPH_PROPS = frozenset({"dx", "dy", "sx", "sy", "mark_dx", "mark_dy", "tone_dx", "tone_dy", "horn_dx", "horn_dy", "horn_scale", "gap_base_mult", "gap_stack_mult", "stack_layout", "lsb", "rsb", "advance"})
+VALID_MARK_PROPS = frozenset({"sx", "sy", "dx", "dy", "rot", "slant", "shear_deg", "weight", "weight_delta", "scale", "gap", "donor", "path"})
+VALID_GLYPH_PROPS = frozenset({"dx", "dy", "sx", "sy", "mark_dx", "mark_dy", "tone_dx", "tone_dy", "dx_mark", "dy_mark", "dx_tone", "dy_tone", "sx_mark", "sy_mark", "horn_dx", "horn_dy", "horn_scale", "gap_base_mult", "gap_stack_mult", "stack_layout", "lsb", "rsb", "advance", "adv_delta", "svg_path"})
+_MARK_PROP_ALIASES = {"weight": "weight_delta", "slant": "shear_deg"}
+_GLYPH_PROP_ALIASES = {"mark_dx": "dx_mark", "mark_dy": "dy_mark", "tone_dx": "dx_tone", "tone_dy": "dy_tone", "advance": "adv_delta"}
 
 
 def parse_val(v: str) -> Any:
@@ -311,14 +313,16 @@ def apply_set_kv(rec: dict[str, Any], raw_kv: str) -> None:
             raise ValueError(f"Expected marks.<mark_name>.<prop>, got {kpath!r}")
         if keys[2] not in VALID_MARK_PROPS:
             raise ValueError(f"Unknown mark property {keys[2]!r} in {kpath!r}; valid: {', '.join(sorted(VALID_MARK_PROPS))}")
-        rec.setdefault("marks", {}).setdefault(keys[1], {})[keys[2]] = val
+        canon_mp = _MARK_PROP_ALIASES.get(keys[2], keys[2])
+        rec.setdefault("marks", {}).setdefault(keys[1], {})[canon_mp] = val
         return
     if root == "glyphs":
         if len(keys) != 3:
             raise ValueError(f"Expected glyphs.<char>.<prop>, got {kpath!r}")
         if keys[2] not in VALID_GLYPH_PROPS:
             raise ValueError(f"Unknown glyph property {keys[2]!r} in {kpath!r}; valid: {', '.join(sorted(VALID_GLYPH_PROPS))}")
-        rec.setdefault("glyphs", {}).setdefault(keys[1], {})[keys[2]] = val
+        canon_gp = _GLYPH_PROP_ALIASES.get(keys[2], keys[2])
+        rec.setdefault("glyphs", {}).setdefault(keys[1], {})[canon_gp] = val
         return
 
 

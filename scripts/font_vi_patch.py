@@ -2959,18 +2959,23 @@ def run_localization_m7(
                         tone_cs = _fit_adv(transform_contours(tone_cs, sx=t_sc, sy=t_sc), adv_w)
                     t_bb = contours_bbox(tone_cs)
                     t_h = t_bb[3] - t_bb[1]
+                    if stack_layout == "compact_side" and mod == "circumflex" and tone in ("acute", "grave", "hookabove") and t_h > 0.28 * ref_h:
+                        cap_sc = (0.26 * ref_h) / t_h
+                        tone_cs = _zero_origin(transform_contours(tone_cs, sx=cap_sc, sy=cap_sc), tone)
+                        t_bb = contours_bbox(tone_cs)
+                        t_h = t_bb[3] - t_bb[1]
 
                     use_side = (mod == "circumflex" and tone in ("acute", "grave", "hookabove")) and stack_layout in ("compact_side", "vertical")
                     if use_side and tone in ("acute", "hookabove"):
                         y_t = max(pmod_bb[1] + 0.48 * mod_h, pmod_bb[3] - 0.30 * mod_h)
                         x_t = pmod_cx + 0.40 * mod_w + 0.72 * tan_s * ((y_t + 0.5 * t_h) - pmod_cy)
-                        sdir = (0.72 + 0.4 * tan_s, 0.68)
+                        sdir = (0.95 + 0.25 * tan_s, 0.28) if stack_layout == "compact_side" else (0.72 + 0.4 * tan_s, 0.68)
                     elif use_side and tone == "grave":
                         y_t = max(pmod_bb[1] + 0.48 * mod_h, pmod_bb[3] - 0.30 * mod_h)
                         # Counteract italic lean pushing grave into circumflex peak on ề/ồ
                         italic_grave_comp = -0.18 * tan_s * mod_h if abs(slant_deg) >= 3.0 else 0.0
                         x_t = pmod_cx - 0.40 * mod_w + italic_grave_comp + 0.72 * tan_s * ((y_t + 0.5 * t_h) - pmod_cy)
-                        sdir = (-0.72 + 0.25 * tan_s, 0.68)
+                        sdir = (-0.95 + 0.20 * tan_s, 0.28) if stack_layout == "compact_side" else (-0.72 + 0.25 * tan_s, 0.68)
                     else:
                         y_t = pmod_bb[3] + gap_stack
                         x_t = pmod_cx + 0.72 * tan_s * ((y_t + 0.5 * t_h) - pmod_cy)
