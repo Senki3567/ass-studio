@@ -644,11 +644,12 @@ def cmd_triage(args: argparse.Namespace) -> None:
     chunk_size = max(1, int(args.chunk_size))
     overlap = max(0, int(args.overlap))
 
-    # Mechanical EN-EN overlap detection from timestamps only
+    # Mechanical EN-EN overlap detection from timestamps only (sort index for out-of-order inputs)
     en_overlapping = set()
-    for i in range(total_en):
+    order = sorted(range(total_en), key=lambda idx: (float(eng_lines[idx]["start"]), float(eng_lines[idx]["end"])))
+    for pos_i, i in enumerate(order):
         si, ei = float(eng_lines[i]["start"]), float(eng_lines[i]["end"])
-        for j in range(i + 1, total_en):
+        for j in order[pos_i + 1:]:
             sj, ej = float(eng_lines[j]["start"]), float(eng_lines[j]["end"])
             if sj >= ei:
                 break

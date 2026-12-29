@@ -468,6 +468,29 @@ class TestVisualDiagnostics(unittest.TestCase):
             self.assertEqual(dg_stale.returncode, 0, dg_stale.stderr)
             self.assertFalse(json.loads(dg_stale.stdout)["checks"]["qc"]["reused"])
 
+    def test_visual_gate_uses_seam_delta_vs_raw_rgb_on_bordered_signs(self):
+        # High raw contrast border (175 RGB) with near-zero shift vs raw must PASS
+        ok_gate = visual_evidence._evaluate_visual_gate([{
+            "frame_index_0based": 8,
+            "outer_ring_empty": False,
+            "seam_delta_rgb": [175.0, 177.0, 170.0],
+            "seam_delta_vs_raw_rgb": [0.5, -1.0, 0.0],
+            "leak_ratio": 0.0,
+        }])
+        self.assertEqual(ok_gate["status"], "NUMERIC_PASS_SINGLE_CROP")
+        self.assertEqual(ok_gate["reasons"], [])
+
+        # Large shift vs raw must flag NEEDS_FIX with seam_delta_vs_raw_rgb reason
+        bad_gate = visual_evidence._evaluate_visual_gate([{
+            "frame_index_0based": 8,
+            "outer_ring_empty": False,
+            "seam_delta_rgb": [12.0, -8.0, 0.0],
+            "seam_delta_vs_raw_rgb": [12.0, -8.0, 0.0],
+            "leak_ratio": 0.0,
+        }])
+        self.assertEqual(bad_gate["status"], "NEEDS_FIX")
+        self.assertTrue(any("seam_delta_vs_raw_rgb" in r for r in bad_gate["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

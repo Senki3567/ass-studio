@@ -2083,9 +2083,11 @@ def _evaluate_visual_gate(diag_records):
         fidx = rec.get('frame_index_0based')
         prefix = f'f{fidx}:' if fidx is not None else ''
         if not rec.get('outer_ring_empty', True):
-            sd = rec.get('seam_delta_rgb') or []
+            sd_vs_raw = rec.get('seam_delta_vs_raw_rgb')
+            sd_key = 'seam_delta_vs_raw_rgb' if sd_vs_raw is not None else 'seam_delta_rgb'
+            sd = sd_vs_raw if sd_vs_raw is not None else (rec.get('seam_delta_rgb') or [])
             if sd and max(abs(float(v)) for v in sd) > 6.0:
-                reasons.append(f'{prefix}seam_delta_rgb={sd}')
+                reasons.append(f'{prefix}{sd_key}={sd}')
         leak = rec.get('leak_ratio')
         if leak is not None and float(leak) > 0.08:
             reasons.append(f'{prefix}leak_ratio={round(float(leak), 4)}')

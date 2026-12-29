@@ -391,5 +391,23 @@ Dialogue: 10,0:07:50.37,0:07:50.99,Default,,0,0,0,,Eh?
             self.assertEqual(plan["summary"]["single_candidate"], 1)
             self.assertEqual(plan["summary"]["multi_candidate"], 1)
 
+    def test_triage_detects_overlaps_on_unsorted_en_timestamps(self):
+        # Out-of-order EN cues: cue 0 [1,3] overlaps cue 2 [2,4] despite cue 1 [10,12] in between
+        en_cues = [
+            {"id": 0, "start": 1.0, "end": 3.0, "text": "Early A"},
+            {"id": 1, "start": 10.0, "end": 12.0, "text": "Late B"},
+            {"id": 2, "start": 2.0, "end": 4.0, "text": "Early C"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            in_p = os.path.join(td, "unsorted.json")
+            out_p = os.path.join(td, "plan.json")
+            with open(in_p, "w", encoding="utf-8") as fp:
+                json.dump({"eng_lines": en_cues, "vie_lines": []}, fp)
+            cmd_triage(SimpleNamespace(in_data=in_p, in_candidates=None, chunk_size=10, overlap=1, out_plan=out_p, compact=True))
+            with open(out_p, "r", encoding="utf-8") as fp:
+                plan = json.load(fp)
+            self.assertEqual(plan["summary"]["overlapping_en"], 2)
+            self.assertEqual(plan["summary"]["zero_candidate"], 1)
+
 if __name__ == "__main__":
     unittest.main()
