@@ -71,6 +71,42 @@ class TestMCPLeverage(unittest.TestCase):
         sign3d_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["sign_3d_tracked"]["mcp_steps"]}
         self.assertIn("picks", sign3d_steps["recolor.pickTheme"])
 
+        # Confirm verifier #16 live-schema fixes across recipes
+        roto_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["occlusion_roto"]["mcp_steps"]}
+        self.assertEqual(roto_steps["roto.model.select"]["id"], "sam2.1-hiera-small")
+        self.assertNotIn("model", roto_steps["roto.model.select"])
+        self.assertEqual(roto_steps["roto.stroke"]["kind"], "fg")
+        self.assertNotIn("mode", roto_steps["roto.stroke"])
+
+        subj_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["pc_subject_clip"]["mcp_steps"]}
+        self.assertEqual(subj_steps["select.modify.contract"]["radius"], 1)
+        self.assertNotIn("pixels", subj_steps["select.modify.contract"])
+
+        cp_vec_cmds = [s.get("command") for s in craft_bridge.CRAFT_RECIPES["cleanplate_to_ass_vector"]["mcp_steps"]]
+        cp_vec_map = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["cleanplate_to_ass_vector"]["mcp_steps"]}
+        self.assertEqual(cp_vec_map["select.modify.expand"]["radius"], 3)
+        self.assertEqual(set(cp_vec_map["image.crop"].keys()), {"x", "y", "width", "height"})
+        self.assertIn("edit.copy", cp_vec_cmds)
+        self.assertLess(cp_vec_cmds.index("edit.copy"), cp_vec_cmds.index("clipboard.exportSvg"))
+
+        del_fill_map = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["pc_delete_fill_cleanplate"]["mcp_steps"]}
+        self.assertIn("file.placeEmbedded", del_fill_map)
+        self.assertIn("select.loadLuminosity", del_fill_map)
+        self.assertEqual(del_fill_map["select.modify.expand"]["radius"], 2)
+        self.assertNotIn("document.sampleColor", del_fill_map)
+
+        for rname in ("logo_trace", "cleanplate_to_ass_vector", "vc_clip_offset_ribbon"):
+            cmds = [s.get("command") for s in craft_bridge.CRAFT_RECIPES[rname]["mcp_steps"]]
+            self.assertIn("clipboard.exportSvg", cmds, rname)
+            self.assertIn("edit.copy", cmds, rname)
+            self.assertLess(cmds.index("edit.copy"), cmds.index("clipboard.exportSvg"), rname)
+
+        for rname, rec in craft_bridge.CRAFT_RECIPES.items():
+            for s in rec.get("mcp_steps", []):
+                if s.get("command") in ("select.modify.expand", "select.modify.contract"):
+                    self.assertIn("radius", s.get("args", {}), rname)
+                    self.assertNotIn("pixels", s.get("args", {}), rname)
+
         # Ensure no hardcoded [640,360] placeholder coords remain in any recipe
         for rname, rec in craft_bridge.CRAFT_RECIPES.items():
             blob = json.dumps(rec)
@@ -248,6 +284,26 @@ class TestMCPLeverage(unittest.TestCase):
             out_rot = motion_track.emit_ass_from_track(rep_rot, text="ROT", ass_mode="auto")
             self.assertEqual(out_rot["mode_used"], "fbf")
             self.assertEqual(out_rot["event_count"], 5)
+
+            # Homography Jacobian: projective denominator shifts local scale & rotation away from raw m[:2,:2]
+            rep_persp = {
+                "frame_size": [1000, 1000],
+                "roi": [400, 400, 200, 200],  # anchor center = (500, 500)
+                "frames": [
+                    {
+                        "frame_index_0based": 0,
+                        "pts_ms": 0.0,
+                        "diverged": False,
+                        "matrix_reference_to_frame": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]],
+                    }
+                ],
+            }
+            # At (500,500): u=500, v=500, w=1.5 -> j00=(1*1.5-500*0.001)/2.25=1/2.25=0.44444
+            # j10=(0*1.5-500*0.001)/2.25=-0.5/2.25=-0.22222 -> fscx=49.69, rot_ccw=-atan2(-0.22222, 0.44444)=+26.57
+            persp_out = motion_track.emit_ass_from_track(rep_persp, text="PERSP", ass_mode="fbf")
+            self.assertTrue(persp_out["has_perspective"])
+            self.assertIn("\\fscx49.69", persp_out["ass_text"])  # hypot(1/2.25, -0.5/2.25)*100
+            self.assertIn("\\frz26.57", persp_out["ass_text"])
 
             # Existing behavior unchanged when --emit-ass omitted
             p_plain = subprocess.run(

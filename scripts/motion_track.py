@@ -1108,17 +1108,27 @@ def emit_ass_from_track(
     has_persp = False
     for f in valid:
         m = f['matrix_reference_to_frame']
-        denom = float(m[2][0]) * cx0 + float(m[2][1]) * cy0 + float(m[2][2])
+        h00, h01, h02 = float(m[0][0]), float(m[0][1]), float(m[0][2])
+        h10, h11, h12 = float(m[1][0]), float(m[1][1]), float(m[1][2])
+        h20, h21, h22 = float(m[2][0]), float(m[2][1]), float(m[2][2])
+        u = h00 * cx0 + h01 * cy0 + h02
+        v = h10 * cx0 + h11 * cy0 + h12
+        denom = h20 * cx0 + h21 * cy0 + h22
         if abs(denom) < 1e-10:
             continue
-        if abs(float(m[2][0])) > 1e-6 or abs(float(m[2][1])) > 1e-6:
+        if abs(h20) > 1e-6 or abs(h21) > 1e-6:
             has_persp = True
-        px = (float(m[0][0]) * cx0 + float(m[0][1]) * cy0 + float(m[0][2])) / denom
-        py = (float(m[1][0]) * cx0 + float(m[1][1]) * cy0 + float(m[1][2])) / denom
-        sc_x = math.hypot(float(m[0][0]), float(m[1][0])) * 100.0
-        sc_y = math.hypot(float(m[0][1]), float(m[1][1])) * 100.0
+        px = u / denom
+        py = v / denom
+        inv_w2 = 1.0 / (denom * denom)
+        j00 = (h00 * denom - u * h20) * inv_w2
+        j01 = (h01 * denom - u * h21) * inv_w2
+        j10 = (h10 * denom - v * h20) * inv_w2
+        j11 = (h11 * denom - v * h21) * inv_w2
+        sc_x = math.hypot(j00, j10) * 100.0
+        sc_y = math.hypot(j01, j11) * 100.0
         # Image coords are Y-down (CW positive); ASS \frz is CCW positive.
-        rot_ccw = -math.degrees(math.atan2(float(m[1][0]), float(m[0][0])))
+        rot_ccw = -math.degrees(math.atan2(j10, j00))
         samples.append({
             'frame': int(f['frame_index_0based']),
             'pts_ms': float(f['pts_ms']),
