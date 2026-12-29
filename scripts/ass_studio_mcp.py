@@ -64,7 +64,7 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {
-        "description": "ASS-core motion/clip bridges: craft_recipe (16 verified HikariSub & ArtCraft MCP playbooks — call FIRST), craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare, HikariSub check), object_clip (Anime Lineart-First C(s) & --emit-outline-ribbon), sdf_matcap, surface_warp, shape_ops, and headless fallbacks (probe/fit_curve/compile/quad3d/track — prefer EffectCraft/HikariSub MCP when connected).",
+        "description": "ASS-core motion/clip bridges: craft_recipe (23 verified HikariSub & ArtCraft MCP playbooks — call FIRST), craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare, HikariSub check), object_clip (Anime Lineart-First C(s) & --emit-outline-ribbon), sdf_matcap, surface_warp, shape_ops, and headless fallbacks (probe/fit_curve/compile/quad3d/track — prefer EffectCraft/HikariSub MCP when connected).",
         "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {

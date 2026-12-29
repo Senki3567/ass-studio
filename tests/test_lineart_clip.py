@@ -200,6 +200,13 @@ class TestCraftBridgeRecipesAndHikariSub(unittest.TestCase):
             "hikari_typeset_verify",
             "hikari_karaoke_fx",
             "hikari_timing_qc_mux",
+            "vc_clip_offset_ribbon",
+            "vc_batch_trace_fbf",
+            "pc_direct_vector_clip",
+            "pc_channel_border_isolate",
+            "ec_puppet_warp_rig",
+            "ec_camera_3d_solve",
+            "ec_text_animator_kfx",
         ):
             self.assertIn(expected, tasks)
             p_one = subprocess.run(

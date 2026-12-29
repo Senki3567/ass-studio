@@ -24,7 +24,7 @@ Register `hikarisub` in your agent's MCP config (`mcp_config.json` / `.mcp.json`
 ```
 
 - **MCP Profiles**:
-  - `progressive` (**recommended default**): lazy-loads only needed tool groups without bloating context.
+  - `progressive` (**recommended default — verified 20 compact core tools**): boots with `search_tools`, `document_script`, `search_commands`, `documents_list/get`, `lines_list/get/find`, `styles_list`, `info_list`, `selection_get`, `document_apply`, `video_info`, `video_frame_at_time`, `video_time_of_frame`, `audio_info`, `files_list/read`, `blocks_list`, `read_skill` — call `search_tools` to lazy-load any of the remaining 152 operations on demand (`typeset.*`, `visual.*`, `karaoke.*`, `effects.*`, `mux.*`, `automation.*`) with zero upfront token bloat.
   - `code-mode`: compact code-execution interface for batch scripting.
   - `full`: exposes all 172 operations upfront (use only with `--mcp-groups <groups>`).
 - **Headless CLI (no GUI window required)**:
