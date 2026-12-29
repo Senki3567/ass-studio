@@ -8,8 +8,8 @@ Cross-harness skill (**Claude Code**, **Codex**, **OpenCode v2**, **Antigravity 
 
 | Capability Pillar | Primary Functions |
 |---|---|
-| **1. Sign Typesetting, Motion & DepCtrl Craft** | Motion reverse-engineering from raw footage (`probe`, `fit-curve`), planar tracking with PyrLK + ECC + `--occlusion-guard` + `--color-track` (`motion_track.py`), 3D perspective solving `quad-to-ass3d` ($d=312.5$), curved/spherical/spline/ribbon/depth FBF surface warping (`surface_warp.py`: 3–5 control-point `spline-fbf`, `mesh-track`, `auto-ribbon --export-spline`, `project`, `adhere`, `shade-fbf`), FBF object masking `\clip`/`\iclip` & unified ONNX anime part detection (`object_clip.py`: `discover`/`probe`/`detect`/`segment`/`apply`/`qa`), 11 pure-Python fansub primitives (`depctrl_craft.py`), `\p1` vector ops (`shape_ops.py`: `vtracer`/OpenCV, `skia-pathops`/Shapely/raster boolean, `offset`, `stroke-to-outline`, `feathered-wipe`, `merge-drawings`, `flip-mask`), `cel_font.py`, **VectorCraft** / **EffectCraft** bridge (`craft_bridge.py`), and Colab GPU offload (`colab_bridge.py`, `colab_workers/`). |
-| **2. Karaoke & KFX** | Component/dialect/`\k` clock inventory (`kfx_inspect.py`), Aegisub Automation compatibility (`Templater`, `karaOK`, `The0x539`), `aegisub-cli`, color palette auditing, and lyric layout retargeting. |
+| **1. Sign Typesetting, Motion, Lineart-First Clip & Native MCP Bridges** | Motion reverse-engineering (`probe`, `fit-curve`), 3D perspective solving `quad-to-ass3d` ($d=312.5$), curved/spherical/spline/ribbon/depth FBF surface warping (`surface_warp.py`), **Anime Lineart-First Single-Source `C(s)` clipping & tiled `320×320` shape outline ribbons** (`object_clip.py --lineart-first --recess-px 1.0 --emit-outline-ribbon`, `object_clip_lineart.py`), `\p1` vector ops (`shape_ops.py`), `sdf_matcap.py`, **HikariSub + ArtCraft Suite (VectorCraft / PhotoCraft / EffectCraft)** MCP bridge & **23 verified playbooks** (`craft_bridge.py`), and Colab GPU offload (`colab_bridge.py`). |
+| **2. Karaoke & KFX** | **HikariSub** native karaoke onset snap, WhisperX/MFA forced alignment, 47-node procedural FX & Aegisub Lua Automation (`hikarisub-integration.md`), **EffectCraft** beat-reactive `extract-audio-kfx`, plus standalone `kfx_inspect.py`, Templater/karaOK/The0x539 compatibility, and `aegisub-cli`. |
 | **3. Three Localization Workflows** | **(a) Hardsub OCR** (`ocr_worker.py`), **(b) EN–VI Alignment & JP-verified proofreading** (`alignment/sub_align.py`), **(c) Direct JP Translation** with `trans note`. |
 | **4. Font Intelligence & 2-Tier Vietnamese Localization** | Local `font_intel.sqlite` DB + **FontDNA-V2** (`models/fontdna-v2/manifest.json` with SHA-256 verified lazy-download into local cache), parallel `fonts.typesetting.cc` lookup, `cap_scale` compensation, **Tier 1 M7.1 Vietnamese patching** (11 profiles, `recipe.json`, `\bord4` QA) and **Tier 2 interactive refinement**, plus `font_pack.py` (`font-subset`, `ass2ttf`). |
 | **5. Auditing, Organization, Optimization & Full-Scale Series** | 1-command pipeline (`studio_pipeline.py`: `qc`, `visual-qa`, `series-qc`, `deliver-gate`, `sign-probe`, `organize`) + `--compact` (`agent_io.py`), 6-Mega-Tool MCP server (`ass_studio_mcp.py`), Actor & Aegisub fold standardization (`ass_organize.py`), tag syntax & Vietnamese `\fay` checks (`lint-tags`), `style-torture` & `fbf-audit`, timing (`timing-qc` + `shot_detect.py`), `font-audit`, `scan_layout_overflow.py`, `ass_optimize.py` (5 Dual-Clock guards + `--prune-invisible` + `--coalesce-gradients`), `series_bible.json`, and `subs.typesetting.cc` archive lookup. |
@@ -17,18 +17,25 @@ Cross-harness skill (**Claude Code**, **Codex**, **OpenCode v2**, **Antigravity 
 
 ---
 
-## 2. Installation & 2-Tier Requirements
+## 2. Installation & 3-Tier Setup (Full Guide → [`SETUP.md`](SETUP.md))
 
-### Tier 1 — Core Runtime (Required for All ASS Workflows)
-- **Python 3.10+**: see [`requirements.txt`](requirements.txt). Core scripts (`ass_core.py`, `ass_tools.py`, `studio_pipeline.py`, `depctrl_craft.py`, `kfx_inspect.py`, `studio_check.py`, `alignment/sub_align.py`, `craft_bridge.py`) run on stdlib or pure-Python fallbacks; advanced libraries (`uharfbuzz`, `vtracer`, `svgelements`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`, `onnxruntime`) are optional lazy-imports.
+> **New user? Start with [`SETUP.md`](SETUP.md)** for step-by-step installation, copy-paste `mcp_config.json` templates (Antigravity, Claude Code, OpenCode, Codex), GUI AI toggles, critical `--automation-read-root` traps, and a 3-command verification checklist.
+
+### Tier 1 — Core Runtime (Required Baseline)
+- **Python 3.10+**: see [`requirements.txt`](requirements.txt). Core scripts run on stdlib or pure-Python fallbacks; advanced libraries (`uharfbuzz`, `vtracer`, `svgelements`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`, `onnxruntime`) are optional lazy-imports.
 - **System packages**: `libass9` (`libass.so.9`), `ffmpeg`, `ffprobe`, `mpv` (for `mpv-probe` & burn-in QA), `python3-fontforge` (for M7.1 boolean ops). Optional: `blender`, `aegisub-cli`, `alass`.
 
-### Tier 2 — ArtCraft Production Suite (Recommended / Essential for Advanced Typesetting, 3D, Local Roto & Font Tier-2)
-- **ArtCraft Launcher** (`artcraft-launcher`, unified MCP gateway `craft-ai-mcp --stdio`, shared `craft-font`)
-- **VectorCraft** (`vectorcraft-cli`) — complex `\p1` logos, `imageTrace.make`, `threeD.extrude`, Text-on-Path, `action.batch`, and Font Tier-2 Vietnamese authoring
-- **EffectCraft** (`effectcraft-cli`) — local SAM 2.1 Roto + `layer.autoTrace`, planar corner-pin tracking, `keys.audioToKeyframes`, Rec.709 `scopes.analyze`, and 700ms GPU Dual-Diff
-- **PhotoCraft** (`photocraft-cli`) — foreground alpha `\iclip` masks, `contentAware` cleanplates, and MatCap sampling (configure MCP with `--automation-read-root <projects_dir> --automation-write-root <projects_dir>` **without `--headless`** so both headless I/O and live GUI attachment work)
-- *Graceful fallback*: If Tier 2 is not installed, `ass-studio` remains fully functional via pure-Python CLIs (`shape_ops.py`, `motion_track.py`, `sdf_matcap.py`) and optional Colab GPU offload (`colab_bridge.py`).
+### Tier 2 — Recommended Native MCP Studio Suite (Optimal Production Engine)
+Install these native desktop apps and connect them via MCP (see [`SETUP.md`](SETUP.md#4-mcp-configuration-copy-paste-templates)) so agents use real studio engines instead of pure-Python approximations:
+- **HikariSub** (`hikarisub --mcp --mcp-profile progressive`) — 172 native subtitle ops (20 compact core tools + `search_tools`), live ASS/HSS editing, exact color/bbox/perspective probing, atomic ink render-check (`typeset_check`, `media_burn_clip`), karaoke onset snap & forced align, 47-node FX, Aegisub Lua host, timing/font/QC, and atomic MKV mux (`hikarisub compile/convert/mux`).
+- **VectorCraft** (`vectorcraft-cli mcp` — keep plain without `--automation-read-root` so live GUI attaches) — complex `\p1` logos, `imageTrace.make`, analytical Bézier offset & outline ribbons (`object.path.{offsetPath,outlineStroke}`), 3D Extrude (`effect.apply` `threeD.extrude`), `action.batch`, and Font Tier-2 Vietnamese authoring.
+- **PhotoCraft** (`photocraft-cli mcp` with repeatable `--automation-read-root` + `--automation-write-root`, no `--headless`) — AI subject cutouts (`select.subject` + `refineEdge`) for Anime Lineart-First `C(s)` clipping, direct WorkPath SVG, lineart filters, `contentAwareFill` cleanplates, and MatCap spheres.
+- **EffectCraft** (`effectcraft-cli mcp` with repeatable `--automation-read-root` + `--automation-write-root`, no `--headless`) — local `objectMatte.*` / SAM 2.1 Roto + `layer.autoTrace`, planar & 3D camera tracking, Puppet/Null warp rigs, video `newContentAwareFill`, `keys.audioToKeyframes`, Rec.709 `scopes.analyze`, and 700ms GPU Dual-Diff.
+- **ArtCraft Launcher** *(optional)* — unified `craft-ai-mcp --stdio` gateway + GUI AI-control switch.
+
+### Tier 3 — Optional Domain MCPs & Cloud GPU
+- **`typesetting-subs`** (bundled `scripts/typesetting_subs_mcp.py`), **`anilist`**, **`memory`**, **`huggingface`**, and **`colab-mcp`** (`colab_bridge.py`).
+- *Graceful fallback*: If Tier 2/3 apps are not installed, `ass-studio` remains functional via pure-Python CLIs ([`references/core/fallback-cli.md`](references/core/fallback-cli.md)).
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -65,10 +72,10 @@ See [references/core/harness-compatibility.md](references/core/harness-compatibi
 
 ## 3. Repository Structure & 3-Tier Context Architecture
 
-- **Tier 0 (Default Entry Gate, < 10 KB)**: [`SKILL.md`](SKILL.md) — Core invariants, task routing, quick trap lookup, and subagent delegation rules. Ultra-compact project entry point for Codex/repo discovery in [`AGENTS.md`](AGENTS.md).
+- **Tier 0 (Default Entry Gate, `<= 16 KB`, currently ~11 KB)**: [`SKILL.md`](SKILL.md) — Core invariants, MCP-primary task routing, Anime Lineart-First `C(s)` clipping, quick trap lookup, and subagent delegation rules. Ultra-compact project entry point in [`AGENTS.md`](AGENTS.md); full human onboarding in [`SETUP.md`](SETUP.md).
 - **Tier 1 (Domain Playbooks across 6 groups in `references/`)**:
-  - `references/core/` — Strategy, ASS model, multi-harness compatibility, `scene.json`, multi-agent QC, and the **Full CLI Reference** ([`cli-reference.md`](references/core/cli-reference.md)).
-  - `references/typeset-motion/` — Sign typesetting, tracking, 3D perspective, `\p1` geometry, FX recipes, Agent Motion architecture, non-rigid surface warp, FBF object clip, Colab GPU offload, VectorCraft/EffectCraft, and video/visual reasoning.
+  - `references/core/` — Strategy, ASS model, external MCP routing (`external-mcp-tools.md`), headless fallback CLIs (`fallback-cli.md`), multi-harness compatibility, `scene.json`, multi-agent QC, and the **Full CLI Reference** ([`cli-reference.md`](references/core/cli-reference.md)).
+  - `references/typeset-motion/` — Sign typesetting, tracking, 3D perspective, `\p1` geometry, FX recipes, Agent Motion architecture, non-rigid surface warp, Anime Lineart-First FBF object clip, Colab GPU offload, ArtCraft Suite (`craft-apps-integration.md`), **HikariSub** (`hikarisub-integration.md`), and visual reasoning.
   - `references/fonts/` — Font lookup (`font-selection.md`), reconstruction & M7.1 (`font-reconstruction.md`), and Tier-2 Vietnamese diacritic refinement (`vi-font-refinement.md`).
   - `references/karaoke/` — Karaoke design, Templater/karaOK/The0x539 compatibility, and `aegisub-cli`.
   - `references/localization/` — Hardsub OCR, EN–VI alignment (`alignment/`), direct JP translation, dialogue localization, and subtitle archives.
@@ -90,7 +97,7 @@ See [references/core/harness-compatibility.md](references/core/harness-compatibi
 ```bash
 # Syntax check and zero-external-dependency unit test suite
 python3 -m py_compile scripts/*.py scripts/alignment/*.py scripts/colab_workers/*.py tests/*.py evals/*.py
-python3 -m unittest tests/test_skill_hygiene.py tests/test_delivery_gates.py tests/test_agent_first_contracts.py tests/test_wave_upgrades.py tests/test_ass_tools.py tests/test_ass_optimize.py tests/test_ass_organize.py tests/test_ass_studio_mcp.py tests/test_craft_bridge.py tests/test_kfx_inspect.py tests/test_typesetting_subs.py tests/test_cross_track_integration.py tests/test_sub_align.py
+python3 -m unittest tests/test_skill_hygiene.py tests/test_lineart_clip.py tests/test_delivery_gates.py tests/test_agent_first_contracts.py tests/test_wave_upgrades.py tests/test_ass_tools.py tests/test_ass_optimize.py tests/test_ass_organize.py tests/test_ass_studio_mcp.py tests/test_craft_bridge.py tests/test_kfx_inspect.py tests/test_typesetting_subs.py tests/test_cross_track_integration.py tests/test_sub_align.py
 python3 evals/run_evals.py --compact
 python3 evals/agent_benchmark.py self-test --compact
 
