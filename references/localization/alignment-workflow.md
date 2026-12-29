@@ -25,10 +25,13 @@ Run from the skill directory using the task's actual file paths. Specify `--styl
 python3 scripts/alignment/sub_align.py preflight --en-dir /path/en --vi-dir /path/vi --inspect-styles
 python3 scripts/alignment/sub_align.py sanitize-sync --en-file /path/en.ass --vi-file /path/vi.ass --styles Default,Alt --offset none --out-data /path/work/data.json
 python3 scripts/alignment/sub_align.py cluster --in-data /path/work/data.json --out-candidates /path/work/candidates.json
+python3 scripts/alignment/sub_align.py triage --in-data /path/work/data.json --in-candidates /path/work/candidates.json --chunk-size 50 --overlap 3 --out-plan /path/work/triage.json --compact
 python3 scripts/alignment/sub_align.py review --in-data /path/work/data.json --start-en 0 --count 16
 python3 scripts/alignment/sub_align.py compile-map --in-data /path/work/data.json --in-decisions /path/work/decisions.jsonl --out-map /path/work/map.json
 python3 scripts/alignment/sub_align.py export --en-file /path/en.ass --in-data /path/work/data.json --map-pr-file /path/work/map.json --styles Default,Alt --out-file /path/output.Full.vi.ass
 ```
+
+**Parallel chunked map-reduce (>80 cues)**: avoid 20 sequential `review` batches in one context ($O(N^2)$ token growth). Run `sub_align.py triage` (strictly mechanical timestamp/candidate-count partitioning — zero linguistic heuristics) to emit disjoint 40–60 cue `owned` ranges with read-only `context_before`/`context_after` overlaps, distribute chunks with one compact (~1 KB) voice/glossary sheet to parallel workers, then merge JSONL decisions into `compile-map`.
 
 `--offset none` in the example does not replace an actual offset survey; pass `auto` or a verified second offset when needed. `cluster` and `review` only surface candidates—they never confirm a match. The agent populates each cue's `source_parts` and `reviewed` flag after reading the meaning. `compile-map` / `export` validate schema, source identity, and coverage while preserving EN structural fields; boolean `true` flags are not automatic linguistic sign-off.
 

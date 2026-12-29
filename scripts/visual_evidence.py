@@ -2066,7 +2066,45 @@ def preview_burn(ass_file, video, out=None, font_dir=None, audit_frames=None, cr
         first_d = dict(diag_records[0])
         first_d['per_frame'] = diag_records
         report['diagnostics'] = first_d
+        report['visual_gate'] = _evaluate_visual_gate(diag_records)
     return report
+
+
+def _evaluate_visual_gate(diag_records):
+    """Numeric-first visual gate so agents fix deltas without repeated PNG reads."""
+    if not diag_records:
+        return {
+            'status': 'NEEDS_FIX',
+            'reasons': ['no_diagnostics'],
+            'next_action': 'Run preview-burn/mpv-probe with --diagnose and --roi.',
+        }
+    reasons = []
+    for rec in diag_records:
+        fidx = rec.get('frame_index_0based')
+        prefix = f'f{fidx}:' if fidx is not None else ''
+        if not rec.get('outer_ring_empty', True):
+            sd = rec.get('seam_delta_rgb') or []
+            if sd and max(abs(float(v)) for v in sd) > 6.0:
+                reasons.append(f'{prefix}seam_delta_rgb={sd}')
+        leak = rec.get('leak_ratio')
+        if leak is not None and float(leak) > 0.08:
+            reasons.append(f'{prefix}leak_ratio={round(float(leak), 4)}')
+        ibd = rec.get('ink_bbox_delta')
+        if isinstance(ibd, dict):
+            vals = {k: abs(float(ibd.get(k, 0.0))) for k in ('dx', 'dy', 'dw', 'dh')}
+            if max(vals.values()) > 3.0:
+                reasons.append(f'{prefix}ink_bbox_delta={ibd}')
+    if reasons:
+        return {
+            'status': 'NEEDS_FIX',
+            'reasons': reasons[:12],
+            'next_action': 'Apply numeric deltas first; skip opening PNG until metrics pass.',
+        }
+    return {
+        'status': 'NUMERIC_PASS_SINGLE_CROP',
+        'reasons': [],
+        'next_action': 'Open single qa_2x.png for final aesthetic sign-off.',
+    }
 
 
 def _gradient_mag_luma(rgb_f32):
@@ -2495,7 +2533,8 @@ def mpv_probe(
                 entry['pixel_metrics_status'] = 'UNKNOWN'
                 entry['pixel_metrics_reason'] = 'numpy_or_pillow_missing'
             samples.append(entry)
-    return {
+    mpv_diags = [s['diagnostics'] for s in samples if isinstance(s.get('diagnostics'), dict)]
+    out = {
         'schema': 'ass-studio.mpv-probe.v1',
         'status': 'PASS' if pixel_available else 'UNKNOWN',
         'renderer': 'mpv --no-config --vo=image',
@@ -2504,6 +2543,9 @@ def mpv_probe(
         'roi': list(parsed_roi) if parsed_roi else None,
         'samples': samples,
     }
+    if mpv_diags:
+        out['visual_gate'] = _evaluate_visual_gate(mpv_diags)
+    return out
 
 
 def main(argv=None):

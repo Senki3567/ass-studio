@@ -33,7 +33,7 @@ from ass_parser import (
     SubtitleCue
 )
 from sub_align import calculate_overlap_and_iou
-from sub_align import cmd_cluster
+from sub_align import cmd_cluster, cmd_triage
 from mapping import validate_map, audit_outputs
 
 class TestTextUtils(unittest.TestCase):
@@ -352,6 +352,44 @@ Dialogue: 10,0:07:50.37,0:07:50.99,Default,,0,0,0,,Eh?
         mapping["mappings"]["0"]["effect"] = "split"
         with self.assertRaisesRegex(ValueError, "effect must be"):
             validate_map(mapping, data, self.en_path, self.vi_path)
+
+    def test_triage_disjoint_chunks_and_structural_classes(self):
+        en_cues = [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "One"},
+            {"id": 1, "start": 1.0, "end": 3.0, "text": "Two overlap"},
+            {"id": 2, "start": 10.0, "end": 12.0, "text": "Three zero"},
+            {"id": 3, "start": 20.0, "end": 22.0, "text": "Four single"},
+            {"id": 4, "start": 30.0, "end": 32.0, "text": "Five multi"},
+        ]
+        vi_cues = [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "Một"},
+            {"id": 1, "start": 20.0, "end": 22.0, "text": "Bốn"},
+            {"id": 2, "start": 30.0, "end": 31.0, "text": "Năm A"},
+            {"id": 3, "start": 31.0, "end": 32.5, "text": "Năm B"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            in_p = os.path.join(td, "data.json")
+            out_p = os.path.join(td, "plan.json")
+            with open(in_p, "w", encoding="utf-8") as fp:
+                json.dump({"eng_lines": en_cues, "vie_lines": vi_cues}, fp)
+            cmd_triage(SimpleNamespace(in_data=in_p, in_candidates=None, chunk_size=2, overlap=1, out_plan=out_p, compact=True))
+            with open(out_p, "r", encoding="utf-8") as fp:
+                plan = json.load(fp)
+            self.assertEqual(plan["schema"], "ass-studio.align-triage.v1")
+            self.assertEqual(plan["total_en"], 5)
+            self.assertEqual(plan["chunk_count"], 3)
+            # Disjoint owned ranges cover 0..4 exactly once
+            covered = []
+            for ch in plan["chunks"]:
+                covered.extend(range(ch["owned_start_en"], ch["owned_end_en"]))
+            self.assertEqual(covered, [0, 1, 2, 3, 4])
+            # Context overlap checks
+            self.assertEqual(plan["chunks"][1]["context_before"], [1, 2])
+            self.assertEqual(plan["chunks"][1]["context_after"], [4, 5])
+            self.assertEqual(plan["summary"]["overlapping_en"], 2)
+            self.assertEqual(plan["summary"]["zero_candidate"], 1)
+            self.assertEqual(plan["summary"]["single_candidate"], 1)
+            self.assertEqual(plan["summary"]["multi_candidate"], 1)
 
 if __name__ == "__main__":
     unittest.main()

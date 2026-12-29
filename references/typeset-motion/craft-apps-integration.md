@@ -1,5 +1,7 @@
 # Production Integration: ArtCraft Suite (VectorCraft, EffectCraft, PhotoCraft & `craft-ai-mcp`) with ASS Studio
 
+> **Quick-Start (Read lines 1–45 first — do not dump full 260 KB catalogs)**: Fetch auto-batched MCP command chains + app availability in **1 call** via `python3 scripts/craft_bridge.py recipe <task> --check --compact` (27 recipes). Always execute multi-step chains with `<app>.command_batch` (`{"steps":[{"id":...,"params":...}]}`) instead of firing sequential `command_run` calls.
+
 This document defines the technical architecture and production workflow for combining the **ArtCraft Suite** (**VectorCraft**, **EffectCraft**, **PhotoCraft**, and the unified **`craft-ai-mcp`** gateway) inside `ass-studio`'s **4-Role Cognitive Loop**. Rather than cosmetic wrappers, these Rust-native MCP apps directly resolve bare-metal bottlenecks in sign authoring, vector drawing, foreground masking, cleanplate preparation, perspective tracking, and visual verification.
 
 ---

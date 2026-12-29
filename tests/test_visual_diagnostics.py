@@ -241,6 +241,7 @@ class TestVisualDiagnostics(unittest.TestCase):
             self.assertIn("leak_pixels", d)
             self.assertIn("leak_ratio", d)
             self.assertIn("ink_bbox_delta", d)
+            self.assertEqual(rep["visual_gate"]["status"], "NEEDS_FIX")
             self.assertGreater(d["leak_pixels"], 0)
             self.assertGreater(d["leak_ratio"], 0.1)
             # Cover is only 60px wide vs target_box 120px wide -> dw < -40.
@@ -264,12 +265,14 @@ class TestVisualDiagnostics(unittest.TestCase):
             )
             rep_good = visual_evidence.preview_burn(
                 str(ass_good), str(vid), audit_frames="0",
-                roi="100,60,120,50", diagnose=True, target_box="100,60,120,50",
+                roi="100,60,120,50", diagnose=True,
             )
             dg = rep_good["diagnostics"]
             self.assertEqual(dg["leak_pixels"], 0)
             self.assertEqual(dg["leak_ratio"], 0.0)
             self.assertLessEqual(abs(dg["seam_delta_rgb"][0]), 6.0)
+            self.assertIn("visual_gate", rep_good)
+            self.assertEqual(rep_good["visual_gate"]["status"], "NUMERIC_PASS_SINGLE_CROP")
 
             # Verify mpv-probe auto-enables diagnostics when --roi is passed (bugfix: parse_roi NameError).
             if shutil.which("mpv"):
@@ -379,6 +382,91 @@ class TestVisualDiagnostics(unittest.TestCase):
         self.assertGreater(len(vrep["diacritic_metrics"]), 0)
         for k in required_keys:
             self.assertIn(k, vrep["diacritic_metrics"][0])
+
+    def test_sign_probe_default_no_ruler_and_with_ruler(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            vid = td_p / "sign.mp4"
+            _make_sign_cover_video(vid)
+
+            out_default = td_p / "probe_default"
+            p1 = _run_script(
+                "studio_pipeline.py", "sign-probe",
+                "--video", str(vid), "--frames", "0", "--roi", "80,40,160,90",
+                "--out-dir", str(out_default), "--compact",
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            r1 = json.loads(p1.stdout)
+            self.assertEqual(r1["status"], "PASS")
+            self.assertEqual(len(r1["cover_probes"]), 1)
+            self.assertEqual(r1["ruler_crops"], [])
+            self.assertFalse((out_default / "ruler_f00.png").exists())
+
+            out_ruler = td_p / "probe_ruler"
+            p2 = _run_script(
+                "studio_pipeline.py", "sign-probe",
+                "--video", str(vid), "--frames", "0", "--roi", "80,40,160,90",
+                "--with-ruler", "--out-dir", str(out_ruler), "--compact",
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            r2 = json.loads(p2.stdout)
+            self.assertEqual(len(r2["ruler_crops"]), 1)
+            self.assertTrue((out_ruler / "ruler_f00.png").is_file())
+
+    def test_sign_prepare_one_shot_and_deliver_gate_reuse_qc(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            vid = td_p / "sign.mp4"
+            _make_sign_cover_video(vid)
+            prep_dir = td_p / "prep"
+            p = _run_script(
+                "studio_pipeline.py", "sign-prepare",
+                "--video", str(vid), "--frames", "0", "--roi", "80,40,160,90",
+                "--text", "VIỆT NAM", "--font", "DejaVu Sans",
+                "--out-dir", str(prep_dir), "--compact",
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            rep = json.loads(p.stdout)
+            self.assertEqual(rep["schema"], "ass-studio.sign-prepare.v1")
+            self.assertEqual(rep["status"], "PASS")
+            self.assertTrue(Path(rep["candidate_ass"]).is_file())
+            self.assertTrue(Path(rep["qa_2x_png"]).is_file())
+            self.assertIsNotNone(rep["fit_box"])
+            self.assertIn("diagnostics", rep)
+            self.assertIn(rep["visual_gate"]["status"], ("NUMERIC_PASS_SINGLE_CROP", "NEEDS_FIX"))
+
+            # Run qc once, then reuse in deliver-gate
+            qc_dir = td_p / "qc_out"
+            qc_p = _run_script(
+                "studio_pipeline.py", "qc", rep["candidate_ass"],
+                "--skip-overflow", "--out-dir", str(qc_dir), "--compact",
+            )
+            self.assertEqual(qc_p.returncode, 0, qc_p.stderr)
+            qc_json = td_p / "qc_saved.json"
+            qc_json.write_text(qc_p.stdout, encoding="utf-8")
+
+            dg_ok = _run_script(
+                "studio_pipeline.py", "deliver-gate", rep["candidate_ass"],
+                "--reuse-qc", str(qc_json), "--compact",
+            )
+            self.assertEqual(dg_ok.returncode, 0, dg_ok.stderr)
+            self.assertTrue(json.loads(dg_ok.stdout)["checks"]["qc"]["reused"])
+
+            # Tamper sha256 -> must fall back to fresh run_qc (reused=False)
+            stale = json.loads(qc_json.read_text(encoding="utf-8"))
+            stale["sha256"] = "0" * 64
+            stale_p = td_p / "qc_stale.json"
+            stale_p.write_text(json.dumps(stale), encoding="utf-8")
+            dg_stale = _run_script(
+                "studio_pipeline.py", "deliver-gate", rep["candidate_ass"],
+                "--reuse-qc", str(stale_p), "--compact",
+            )
+            self.assertEqual(dg_stale.returncode, 0, dg_stale.stderr)
+            self.assertFalse(json.loads(dg_stale.stdout)["checks"]["qc"]["reused"])
 
 
 if __name__ == "__main__":

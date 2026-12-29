@@ -2533,7 +2533,76 @@ def font_assist_subcommand(args):
     return 0
 
 
-CRAFT_RECIPES = {
+def _batch_mcp_steps(steps):
+    """Collapse >=2 consecutive same-app *.command_run steps into one *.command_batch call."""
+    out = []
+    i = 0
+    n = len(steps)
+    while i < n:
+        st = steps[i]
+        tool = st.get("tool", "")
+        if tool.endswith(".command_run") and tool.split(".", 1)[0] in ("photocraft", "effectcraft", "vectorcraft"):
+            app = tool.split(".", 1)[0]
+            j = i + 1
+            while j < n and steps[j].get("tool") == tool:
+                j += 1
+            if j - i >= 2:
+                out.append({
+                    "tool": f"{app}.command_batch",
+                    "args": {
+                        "steps": [
+                            {"id": s["command"], "params": dict(s.get("args") or {})}
+                            for s in steps[i:j]
+                        ]
+                    },
+                })
+                i = j
+                continue
+        out.append(st)
+        i += 1
+    return out
+
+
+def _finalize_recipe(recipe):
+    rec = dict(recipe)
+    steps = _batch_mcp_steps(list(rec.get("mcp_steps") or []))
+    search_indices = [idx for idx, s in enumerate(steps) if s.get("tool") == "hikarisub.search_tools"]
+    if len(search_indices) >= 2:
+        new_steps = []
+        for idx, s in enumerate(steps):
+            if s.get("tool") == "hikarisub.search_tools":
+                s = {**s, "parallel": True}
+            new_steps.append(s)
+        steps = new_steps
+        rec.setdefault(
+            "parallel_note",
+            "Fire all hikarisub.search_tools calls in parallel in 1 turn; batch edits via document_script.",
+        )
+    rec["mcp_steps"] = steps
+    return rec
+
+
+def _check_apps_fast(apps):
+    """Fast local availability check (no catalog subprocesses) for recipe --check."""
+    lookup = {
+        "vectorcraft": ("vectorcraft-cli", "/usr/bin/vectorcraft-cli", "/snap/bin/vectorcraft.cli"),
+        "effectcraft": ("effectcraft-cli", "/usr/bin/effectcraft-cli", "/snap/bin/effectcraft.cli"),
+        "photocraft": ("photocraft-cli", "/usr/bin/photocraft-cli", "/snap/bin/photocraft.cli"),
+        "hikarisub": ("hikarisub", "/usr/bin/hikarisub", "~/.local/bin/hikarisub"),
+    }
+    res = {}
+    for app in apps or ():
+        key = str(app).lower()
+        path = _find_binary(*lookup.get(key, (key,)))
+        res[key] = {
+            "installed": bool(path),
+            "path": path,
+            "install_type": ("snap" if (path and "/snap/" in path) else ("native" if path else None)),
+        }
+    return res
+
+
+_RAW_CRAFT_RECIPES = {
     "occlusion_roto": {
         "title": "Local Foreground Occlusion Mask (EffectCraft SAM 2.1 Roto -> ASS \\iclip)",
         "apps": ["effectcraft"],
@@ -2910,17 +2979,25 @@ CRAFT_RECIPES = {
 }
 
 
+CRAFT_RECIPES = {k: _finalize_recipe(v) for k, v in _RAW_CRAFT_RECIPES.items()}
+
+
 def recipe_subcommand(args):
     """Emit structured ArtCraft MCP workflow recipes without loading full app command catalogs."""
     aio = _load_agent_io()
     task = getattr(args, "task", "list")
+    want_check = bool(getattr(args, "check", False))
     if task == "list":
         summary = [
             {"task": k, "title": v["title"], "apps": v["apps"]}
             for k, v in CRAFT_RECIPES.items()
         ]
+        payload = {"status": "OK", "recipes": summary}
+        if want_check:
+            all_apps = sorted({a for v in CRAFT_RECIPES.values() for a in v.get("apps", [])})
+            payload["app_availability"] = _check_apps_fast(all_apps)
         aio.emit_json(
-            {"status": "OK", "recipes": summary},
+            payload,
             compact=bool(getattr(args, "compact", False)),
             max_items=max(50, len(summary)),
         )
@@ -2928,7 +3005,10 @@ def recipe_subcommand(args):
     if task not in CRAFT_RECIPES:
         print(f"Error: unknown recipe {task!r}; valid tasks: {', '.join(CRAFT_RECIPES.keys())}", file=sys.stderr)
         return 1
-    aio.emit_json({"status": "OK", "task": task, **CRAFT_RECIPES[task]}, compact=bool(getattr(args, "compact", False)))
+    payload = {"status": "OK", "task": task, **CRAFT_RECIPES[task]}
+    if want_check:
+        payload["app_availability"] = _check_apps_fast(CRAFT_RECIPES[task].get("apps", []))
+    aio.emit_json(payload, compact=bool(getattr(args, "compact", False)))
     return 0
 
 
@@ -3115,6 +3195,7 @@ def main(argv=None):
     # recipe (Phase 3/4: Low-token ArtCraft MCP workflow recipes)
     p_rec = subparsers.add_parser("recipe", help="Emit exact ArtCraft MCP command sequences & ASS bridge handoffs")
     p_rec.add_argument("task", nargs="?", default="list", choices=["list", *CRAFT_RECIPES.keys()], help="Recipe name or 'list'")
+    p_rec.add_argument("--check", action="store_true", help="Include fast local app availability status in the same response")
 
     # keyframes-to-ass
     p_kf = subparsers.add_parser("keyframes-to-ass", help="Convert keyframe stream to ASS tags")

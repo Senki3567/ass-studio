@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -65,18 +66,26 @@ _PIPELINE_SCHEMAS: dict[str, dict[str, Any]] = {
     "deliver-gate": {
         "schema": "ass-studio.cli-schema.v1",
         "command": "studio_pipeline.py deliver-gate",
-        "description": "Unified pre-delivery gate combining QC, FBF/fold audit, hostile-style independence check, optional mpv-probe color check, and output-profile export (paste-snippet / candidate-file / visual-review).",
+        "description": "Unified pre-delivery gate combining QC (or --reuse-qc when SHA-256 matches), FBF/fold audit, hostile-style independence check, optional mpv-probe color check, and output-profile export.",
         "required_args": ["ass"],
-        "optional_flags": ["--mode", "--output-profile", "--paste-out", "--baseline", "--allowed-fields", "--font-dir", "--video", "--times", "--roi", "--fps", "--pts-json", "--verify-render", "--out-dir", "--strict", "--force", "--compact"],
+        "optional_flags": ["--mode", "--output-profile", "--paste-out", "--baseline", "--allowed-fields", "--reuse-qc", "--font-dir", "--video", "--times", "--roi", "--fps", "--pts-json", "--verify-render", "--out-dir", "--strict", "--force", "--compact"],
         "minimal_example": "python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode sign --output-profile paste-snippet --strict --compact",
     },
     "sign-probe": {
         "schema": "ass-studio.cli-schema.v1",
         "command": "studio_pipeline.py sign-probe",
-        "description": "One-shot pre-typesetting measurement: extract start/mid/end frames + native-coord ruler-crop + ASS color samples (+ optional mpv-probe) before authoring any sign tags.",
+        "description": "One-shot pre-typesetting measurement: extract start/mid/end frames + programmatic sign_cover.probe JSON (+ optional --with-ruler debug crop and mpv-probe).",
         "required_args": ["--video", "--frames", "--out-dir"],
-        "optional_flags": ["--roi", "--zoom", "--grid-step", "--points", "--ass", "--tonemap", "--force", "--compact"],
+        "optional_flags": ["--roi", "--zoom", "--grid-step", "--points", "--with-ruler", "--ass", "--tonemap", "--force", "--compact"],
         "minimal_example": "python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi 400,200,500,300 --out-dir probe/ --compact",
+    },
+    "sign-prepare": {
+        "schema": "ass-studio.cli-schema.v1",
+        "command": "studio_pipeline.py sign-prepare",
+        "description": "One-shot sign authoring pipeline: span-detect + frame extract + sign_cover probe/reconstruct + libass --fit-box + candidate.ass + preview-burn --diagnose + visual_gate.",
+        "required_args": ["--video", "--out-dir"],
+        "optional_flags": ["--start-s", "--end-s", "--frames", "--roi", "--text", "--font", "--style", "--mode", "--play-res", "--font-dir", "--output", "--colors", "--seam-bord", "--pad-px", "--tonemap", "--zoom", "--force", "--compact"],
+        "minimal_example": "python3 scripts/studio_pipeline.py sign-prepare --video v.mkv --start-s 10.0 --end-s 14.0 --roi 400,200,500,300 --text \"BIỂN HIỆU\" --out-dir prep/ --compact",
     },
     "span-detect": {
         "schema": "ass-studio.cli-schema.v1",
@@ -814,6 +823,7 @@ def run_deliver_gate(
     paste_out: str | None = None,
     baseline: str | None = None,
     allowed_fields: list[str] | None = None,
+    reuse_qc: str | None = None,
     font_dirs: list[str] | None = None,
     video_path: str | None = None,
     times_sec: list[float] | None = None,
@@ -838,18 +848,33 @@ def run_deliver_gate(
                 sign_like += 1
         resolved_mode = "sign" if (total_dial > 0 and sign_like >= max(1, total_dial // 2)) else "dialogue"
 
-    qc_summary, _qc_full = run_qc(
-        ass_path,
-        font_dirs=font_dirs,
-        compare_baseline=baseline,
-        allowed_fields=allowed_fields,
-        skip_overflow=(resolved_mode == "sign"),
-        out_dir=out_dir,
-    )
+    qc_reused = False
+    qc_summary: dict[str, Any] | None = None
+    if reuse_qc:
+        rq_p = Path(reuse_qc).resolve()
+        if rq_p.is_file():
+            try:
+                rq_data = json.loads(rq_p.read_text(encoding="utf-8"))
+                rq_sha = rq_data.get("sha256") or rq_data.get("input_sha256")
+                if rq_sha and str(rq_sha) == str(doc.sha256) and "verdict" in rq_data:
+                    qc_summary = rq_data
+                    qc_reused = True
+            except (OSError, json.JSONDecodeError):
+                qc_summary = None
+    if qc_summary is None:
+        qc_summary, _qc_full = run_qc(
+            ass_path,
+            font_dirs=font_dirs,
+            compare_baseline=baseline,
+            allowed_fields=allowed_fields,
+            skip_overflow=(resolved_mode == "sign"),
+            out_dir=out_dir,
+        )
     checks: dict[str, Any] = {
         "qc": {
             "status": qc_summary.get("verdict", "UNKNOWN"),
             "unknown_checks": qc_summary.get("unknown_checks", []),
+            "reused": qc_reused,
         }
     }
     blockers: list[dict[str, Any]] = []
@@ -945,11 +970,12 @@ def run_sign_probe(
     zoom: int = 3,
     grid_step: int = 0,
     points: str | None = None,
+    with_ruler: bool = False,
     ass_path: str | None = None,
     tonemap: str = "auto",
     force: bool = False,
 ) -> dict[str, Any]:
-    """Extract start/mid/end frames + native-coord ruler-crop + optional mpv-probe before authoring signs."""
+    """Extract start/mid/end frames + programmatic sign_cover.probe JSON (+ optional debug ruler-crop / mpv-probe)."""
     out_p = Path(out_dir).resolve()
     frames_dir = out_p / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -966,7 +992,7 @@ def run_sign_probe(
     vf_cmd = [
         sys.executable, str(SCRIPTS_DIR / "video_frames.py"),
         str(vid_p), "--frames", *[str(f) for f in ordered_frames],
-        "--out-dir", str(frames_dir), "--tonemap", tonemap, "--compact",
+        "--output", str(frames_dir), "--tonemap", tonemap, "--compact",
     ]
     if force:
         vf_cmd.append("--force")
@@ -987,8 +1013,11 @@ def run_sign_probe(
         for p_png in sorted(frames_dir.glob("*.png")):
             frame_entries.append({"path": str(p_png)})
 
+    cover_probes = []
     ruler_outputs = []
+    import sign_cover
     import visual_evidence
+    want_ruler = bool(with_ruler or points)
     pick_indices = [0] if len(frame_entries) <= 1 else sorted({0, len(frame_entries) // 2, len(frame_entries) - 1})
     for idx in pick_indices:
         fr = frame_entries[idx]
@@ -1000,15 +1029,21 @@ def run_sign_probe(
             img_p = (frames_dir / img_p).resolve()
         if not img_p.is_file():
             continue
-        rc_out = out_p / f"ruler_f{idx:02d}.png"
         try:
-            rc_rep = visual_evidence.ruler_crop(
-                str(img_p), str(rc_out), roi=roi, zoom=zoom, grid_step=grid_step,
-                sample_points=points, force=force,
-            )
-            ruler_outputs.append({"frame_slot": idx, "ruler_png": str(rc_out), "samples": rc_rep.get("samples", [])})
+            cp_res, _cp_state = sign_cover._probe_image(img_p, roi_str=roi, force=force)
+            cover_probes.append({"frame_slot": idx, "image": str(img_p), **cp_res})
         except Exception as exc:
-            ruler_outputs.append({"frame_slot": idx, "status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"})
+            cover_probes.append({"frame_slot": idx, "status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"})
+        if want_ruler:
+            rc_out = out_p / f"ruler_f{idx:02d}.png"
+            try:
+                rc_rep = visual_evidence.ruler_crop(
+                    str(img_p), str(rc_out), roi=roi, zoom=zoom, grid_step=grid_step,
+                    sample_points=points, force=force,
+                )
+                ruler_outputs.append({"frame_slot": idx, "ruler_png": str(rc_out), "samples": rc_rep.get("samples", [])})
+            except Exception as exc:
+                ruler_outputs.append({"frame_slot": idx, "status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"})
 
     mpv_res = None
     if ass_path and frame_entries:
@@ -1018,14 +1053,264 @@ def run_sign_probe(
             ass_path, str(vid_p), times_sec=[t_sec], roi=roi, out_dir=str(out_p / "mpv"), force=force,
         )
 
+    ok_probe = any("text_bbox" in p for p in cover_probes) or any("ruler_png" in r for r in ruler_outputs)
     return {
         "schema": "ass-studio.sign-probe.v1",
-        "status": "PASS" if ruler_outputs else "UNKNOWN",
+        "status": "PASS" if ok_probe else "UNKNOWN",
         "video": str(vid_p),
         "frames_requested": ordered_frames,
         "manifest": str(manifest_path) if manifest_path.is_file() else None,
+        "cover_probes": cover_probes,
         "ruler_crops": ruler_outputs,
         **({"mpv_probe": mpv_res} if mpv_res is not None else {}),
+    }
+
+
+def _fmt_ass_ts_ms(ms: float) -> str:
+    cs = max(0, int(round(float(ms) / 10.0)))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def run_sign_prepare(
+    video_path: str,
+    out_dir: str,
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    frames: list[int] | None = None,
+    roi: str | None = None,
+    text: str | None = None,
+    font_name: str = "Arial",
+    style_name: str = "Default",
+    mode: str = "auto",
+    play_res: str | None = None,
+    font_dirs: list[str] | None = None,
+    output_ass: str | None = None,
+    colors: int = 8,
+    seam_bord: float = 0.35,
+    pad_px: int = 4,
+    tonemap: str = "auto",
+    zoom: int = 2,
+    force: bool = False,
+) -> dict[str, Any]:
+    """One-shot sign authoring pipeline: span-detect -> frame -> cover probe/reconstruct -> fit-box -> candidate.ass -> preview-burn --diagnose."""
+    vid_p = Path(video_path).resolve()
+    if not vid_p.is_file():
+        raise FileNotFoundError(f"Video file not found: {vid_p}")
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    frames_dir = out_p / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    cand_ass_p = Path(output_ass).resolve() if output_ass else (out_p / "candidate.ass")
+    if cand_ass_p.exists() and not force:
+        raise FileExistsError(f"Candidate ASS already exists: {cand_ass_p} (pass --force to overwrite)")
+
+    span_info: dict[str, Any] | None = None
+    start_ms = 0.0
+    end_ms = 5000.0
+    if start_s is not None and end_s is not None:
+        span_info = run_span_detect(str(vid_p), float(start_s), float(end_s), roi=roi)
+        if span_info.get("appear_ms") is not None:
+            start_ms = float(span_info["appear_ms"])
+        else:
+            start_ms = float(start_s) * 1000.0
+        if span_info.get("disappear_ms") is not None and float(span_info["disappear_ms"]) > start_ms:
+            end_ms = float(span_info["disappear_ms"])
+        else:
+            end_ms = max(start_ms + 100.0, float(end_s) * 1000.0)
+        cand_frame = span_info.get("steady_start_frame")
+        if cand_frame is None:
+            cand_frame = span_info.get("appear_frame")
+        anchor_frame = int(cand_frame) if cand_frame is not None else 0
+    elif frames:
+        ordered = sorted(set(int(f) for f in frames))
+        anchor_frame = ordered[len(ordered) // 2]
+        start_ms = 0.0
+        end_ms = 5000.0
+    else:
+        raise ValueError("sign-prepare requires either --start-s/--end-s or --frames")
+
+    extract_frames = sorted(set(([int(f) for f in frames] if frames else []) + [anchor_frame]))
+    vf_cmd = [
+        sys.executable, str(SCRIPTS_DIR / "video_frames.py"),
+        str(vid_p), "--frames", *[str(f) for f in extract_frames],
+        "--output", str(frames_dir), "--tonemap", tonemap, "--compact",
+    ]
+    if force:
+        vf_cmd.append("--force")
+    vf_proc = subprocess.run(vf_cmd, capture_output=True, text=True)
+    if vf_proc.returncode != 0:
+        return {
+            "schema": "ass-studio.sign-prepare.v1",
+            "status": "UNKNOWN",
+            "reason": "frame_extraction_failed",
+            "stderr": (vf_proc.stderr or vf_proc.stdout)[-400:],
+        }
+
+    manifest_path = frames_dir / "frames.json"
+    anchor_png: Path | None = None
+    if manifest_path.is_file():
+        mf = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for fr in mf.get("frames", []):
+            fi = fr.get("frame_index_0based")
+            fp = fr.get("path") or fr.get("file")
+            if fp:
+                cand_p = Path(fp) if Path(fp).is_absolute() else (frames_dir / fp).resolve()
+                if fi == anchor_frame and cand_p.is_file():
+                    anchor_png = cand_p
+                    break
+                if anchor_png is None and cand_p.is_file():
+                    anchor_png = cand_p
+    if anchor_png is None:
+        pngs = sorted(frames_dir.glob("*.png"))
+        if not pngs:
+            return {"schema": "ass-studio.sign-prepare.v1", "status": "UNKNOWN", "reason": "no_extracted_frames"}
+        anchor_png = pngs[0]
+
+    import sign_cover
+    import libass_render
+    import visual_evidence
+
+    start_str = _fmt_ass_ts_ms(start_ms)
+    end_str = _fmt_ass_ts_ms(max(start_ms + 10.0, end_ms))
+    rec_ns = argparse.Namespace(
+        image=str(anchor_png),
+        roi=roi,
+        mode=mode,
+        cleanplate=None,
+        colors=int(colors),
+        seam_bord=float(seam_bord),
+        play_res=play_res,
+        start=start_str,
+        end=end_str,
+        style=style_name,
+        layer=0,
+        pad_px=int(pad_px),
+        export_cleanplate_crop=None,
+        output=None,
+        force=force,
+    )
+    rec = sign_cover._reconstruct_sign(rec_ns)
+    probe = rec.get("probe", {})
+    pw, ph = probe.get("play_res", [1920, 1080])
+    img_w, img_h = probe.get("image_size", [pw, ph])
+    lines = list(rec.get("lines") or [])
+
+    fit_res: dict[str, Any] | None = None
+    text_bbox = probe.get("text_bbox")
+    typo = probe.get("source_typography") or {}
+    if text and text_bbox and len(text_bbox) == 4 and text_bbox[2] >= 2 and text_bbox[3] >= 2:
+        fit_res = libass_render.fit_text_box(
+            tuple(float(v) for v in text_bbox),
+            text,
+            font_name,
+            an=5,
+            fsp="auto",
+            play_res=(int(pw), int(ph)),
+            font_dirs=tuple(font_dirs or ()),
+        )
+        px, py = fit_res["recommended_pos"]
+        fs = fit_res["recommended_fs"]
+        fsp = fit_res.get("recommended_fsp", 0.0)
+        fill_ass = typo.get("fill_ass") or "&HFFFFFF&"
+        bord_ass = typo.get("border_ass")
+        est_bord = float(typo.get("estimated_bord_px") or 0.0) if bord_ass else 0.0
+        est_blur = float(typo.get("estimated_blur") or 0.0)
+        mar = probe.get("min_area_rect") or {}
+        frz = float(mar.get("frz_deg") or 0.0)
+        tags = [f"\\an5\\pos({px:.1f},{py:.1f})\\fn{font_name}\\fs{fs:.1f}\\fsp{fsp:.2f}\\1c{fill_ass}"]
+        if bord_ass and est_bord > 0.0:
+            tags.append(f"\\3c{bord_ass}\\bord{est_bord:.2f}")
+        else:
+            tags.append("\\bord0")
+        tags.append("\\shad0")
+        if abs(frz) > 0.3:
+            tags.append(f"\\frz{frz:.2f}")
+        if est_blur > 0.0:
+            tags.append(f"\\blur{est_blur:.2f}")
+        lines.append(f"Dialogue: 1,{start_str},{end_str},{style_name},SIGN:text,0,0,0,,{{{''.join(tags)}}}{text}")
+
+    ass_header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {int(pw)}",
+        f"PlayResY: {int(ph)}",
+        f"LayoutResX: {int(pw)}",
+        f"LayoutResY: {int(ph)}",
+        "ScaledBorderAndShadow: yes",
+        "WrapStyle: 2",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: {style_name},{font_name},48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        *lines,
+    ]
+    cand_ass_p.parent.mkdir(parents=True, exist_ok=True)
+    cand_ass_p.write_text("\n".join(ass_header) + "\n", encoding="utf-8")
+
+    qa_png = out_p / "qa_2x.png"
+    burn_roi = roi or (
+        f"{int(max(0, text_bbox[0] - 12))},{int(max(0, text_bbox[1] - 12))},"
+        f"{int(min(img_w - max(0, text_bbox[0] - 12), text_bbox[2] + 24))},"
+        f"{int(min(img_h - max(0, text_bbox[1] - 12), text_bbox[3] + 24))}"
+        if text_bbox and len(text_bbox) == 4 and text_bbox[2] >= 2 and text_bbox[3] >= 2
+        else None
+    )
+    # Note: target_box only meaningful for leak/bbox when text_bbox is in image pixels
+    tb_str = (
+        f"{int(round(text_bbox[0] * (img_w / max(1, pw))))},{int(round(text_bbox[1] * (img_h / max(1, ph))))},"
+        f"{int(round(text_bbox[2] * (img_w / max(1, pw))))},{int(round(text_bbox[3] * (img_h / max(1, ph))))}"
+        if (text and text_bbox and len(text_bbox) == 4 and text_bbox[2] >= 2 and text_bbox[3] >= 2)
+        else None
+    )
+    burn_res = None
+    diagnostics = None
+    visual_gate = None
+    try:
+        burn_res = visual_evidence.preview_burn(
+            str(cand_ass_p),
+            str(vid_p),
+            font_dir=(font_dirs[0] if font_dirs else None),
+            audit_frames=[anchor_frame],
+            crop_out=str(qa_png),
+            tonemap=tonemap,
+            roi=burn_roi,
+            zoom=int(zoom),
+            target_box=tb_str,
+            diagnose=True,
+            force=force,
+        )
+        diagnostics = burn_res.get("diagnostics")
+        visual_gate = burn_res.get("visual_gate")
+    except Exception as exc:
+        visual_gate = {"status": "UNKNOWN", "reasons": [f"{type(exc).__name__}: {exc}"], "next_action": "Inspect candidate ASS and re-run preview-burn."}
+
+    return {
+        "schema": "ass-studio.sign-prepare.v1",
+        "status": "PASS",
+        "video": str(vid_p),
+        "anchor_frame": anchor_frame,
+        "span": span_info,
+        "probe": probe,
+        "reconstruct_summary": {
+            "mode_used": rec.get("mode_used"),
+            "surface_class": rec.get("surface_class"),
+            "cleanplate_source": rec.get("cleanplate_source"),
+            "line_count": rec.get("line_count"),
+            "blur_px": rec.get("blur_px"),
+        },
+        "fit_box": fit_res,
+        "candidate_ass": str(cand_ass_p),
+        "qa_2x_png": str(qa_png) if qa_png.is_file() else None,
+        "diagnostics": diagnostics,
+        "visual_gate": visual_gate,
     }
 
 
@@ -1475,6 +1760,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.add_argument("--paste-out", help="Optional output file path for header-free paste-snippet lines")
     p_gate.add_argument("--baseline", help="Optional baseline .ass for scope/hash comparison")
     p_gate.add_argument("--allowed-fields", nargs="+", help="Allowed changed fields for baseline compare")
+    p_gate.add_argument("--reuse-qc", help="Optional prior qc JSON report; reused when sha256 matches candidate ASS")
     p_gate.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
     p_gate.add_argument("--video", help="Optional source video path for mpv-probe verification")
     p_gate.add_argument("--times", type=float, nargs="+", help="Timestamps in seconds for mpv-probe")
@@ -1488,19 +1774,43 @@ def main(argv: list[str] | None = None) -> int:
     agent_io.add_compact_arg(p_gate)
     agent_io.add_schema_arg(p_gate)
 
-    p_sp = sub.add_parser("sign-probe", help="One-shot pre-typesetting frame extract + ruler-crop + color sampling (+ optional mpv-probe)")
+    p_sp = sub.add_parser("sign-probe", help="One-shot pre-typesetting frame extract + sign_cover probe JSON (+ optional debug --with-ruler / mpv-probe)")
     p_sp.add_argument("--video", help="Source video path")
     p_sp.add_argument("--frames", type=int, nargs="+", help="0-based native frame indices (e.g. start mid end)")
-    p_sp.add_argument("--out-dir", help="Output directory for extracted frames and ruler crops")
-    p_sp.add_argument("--roi", help="Optional ROI X,Y,W,H for ruler-crop and mpv-probe")
+    p_sp.add_argument("--out-dir", help="Output directory for extracted frames and optional ruler crops")
+    p_sp.add_argument("--roi", help="Optional ROI X,Y,W,H for sign_cover probe and mpv-probe")
     p_sp.add_argument("--zoom", type=int, default=3)
     p_sp.add_argument("--grid-step", type=int, default=0)
-    p_sp.add_argument("--points", help="Optional semicolon-separated x,y points to sample ASS &HBBGGRR& colors")
+    p_sp.add_argument("--points", help="Optional semicolon-separated x,y points (enables debug ruler-crop)")
+    p_sp.add_argument("--with-ruler", action="store_true", help="Emit debug ruler-crop PNGs (off by default to save tokens)")
     p_sp.add_argument("--ass", help="Optional existing .ass file for companion mpv-probe measurement")
     p_sp.add_argument("--tonemap", choices=("off", "auto"), default="auto")
     p_sp.add_argument("--force", action="store_true")
     agent_io.add_compact_arg(p_sp)
     agent_io.add_schema_arg(p_sp)
+
+    p_prep = sub.add_parser("sign-prepare", help="One-shot sign pipeline: span-detect -> extract -> cover probe/reconstruct -> fit-box -> candidate.ass -> preview-burn --diagnose")
+    p_prep.add_argument("--video", help="Source video path")
+    p_prep.add_argument("--start-s", type=float, default=None, help="Start timestamp in seconds (runs span-detect)")
+    p_prep.add_argument("--end-s", type=float, default=None, help="End timestamp in seconds (runs span-detect)")
+    p_prep.add_argument("--frames", type=int, nargs="+", help="Optional explicit 0-based frame indices")
+    p_prep.add_argument("--roi", help="Rough ROI X,Y,W,H around the sign")
+    p_prep.add_argument("--text", help="Optional Vietnamese replacement text to auto-fit via libass --fit-box")
+    p_prep.add_argument("--font", default="Arial", help="Font family name for --text (default: Arial)")
+    p_prep.add_argument("--style", default="Default", help="Style name (default: Default)")
+    p_prep.add_argument("--mode", choices=("auto", "flat", "gradient", "vector-patch"), default="auto")
+    p_prep.add_argument("--play-res", help="Optional PlayRes WxH (defaults to video frame size)")
+    p_prep.add_argument("--font-dir", action="append", default=[], help="Font directory (repeatable)")
+    p_prep.add_argument("--out-dir", help="Output directory for candidate.ass, frames, and qa_2x.png")
+    p_prep.add_argument("--output", help="Optional explicit output candidate .ass path")
+    p_prep.add_argument("--colors", type=int, default=8)
+    p_prep.add_argument("--seam-bord", type=float, default=0.35)
+    p_prep.add_argument("--pad-px", type=int, default=4)
+    p_prep.add_argument("--tonemap", choices=("off", "auto"), default="auto")
+    p_prep.add_argument("--zoom", type=int, default=2)
+    p_prep.add_argument("--force", action="store_true")
+    agent_io.add_compact_arg(p_prep)
+    agent_io.add_schema_arg(p_prep)
 
     p_sd = sub.add_parser("span-detect", help="Single-pass O(N) bounded-memory scan for appear/steady/fade-out/disappear frames, flash/cut spikes, and cadence")
     p_sd.add_argument("--video", help="Source video path")
@@ -1720,6 +2030,7 @@ def main(argv: list[str] | None = None) -> int:
                 paste_out=args.paste_out,
                 baseline=args.baseline,
                 allowed_fields=allowed,
+                reuse_qc=args.reuse_qc,
                 font_dirs=args.font_dir,
                 video_path=args.video,
                 times_sec=args.times,
@@ -1752,8 +2063,42 @@ def main(argv: list[str] | None = None) -> int:
                 zoom=args.zoom,
                 grid_step=args.grid_step,
                 points=args.points,
+                with_ruler=args.with_ruler,
                 ass_path=args.ass,
                 tonemap=args.tonemap,
+                force=args.force,
+            )
+            agent_io.emit_json(res, compact=args.compact)
+            return 0
+
+        if args.command == "sign-prepare":
+            if not args.video or not args.out_dir:
+                return agent_io.emit_error(
+                    "missing_required_arguments",
+                    "sign-prepare requires --video and --out-dir",
+                    field_path="$",
+                    hint="Pass --video, --out-dir, and either --start-s/--end-s or --frames.",
+                    schema_cmd="python3 scripts/studio_pipeline.py sign-prepare --schema",
+                )
+            res = run_sign_prepare(
+                args.video,
+                args.out_dir,
+                start_s=args.start_s,
+                end_s=args.end_s,
+                frames=args.frames,
+                roi=args.roi,
+                text=args.text,
+                font_name=args.font,
+                style_name=args.style,
+                mode=args.mode,
+                play_res=args.play_res,
+                font_dirs=args.font_dir,
+                output_ass=args.output,
+                colors=args.colors,
+                seam_bord=args.seam_bord,
+                pad_px=args.pad_px,
+                tonemap=args.tonemap,
+                zoom=args.zoom,
                 force=args.force,
             )
             agent_io.emit_json(res, compact=args.compact)

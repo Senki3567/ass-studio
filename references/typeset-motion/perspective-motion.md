@@ -1,5 +1,7 @@
 # Perspective Tracking: From Evidence to Final Render
 
+> **Quick-Start (Read lines 1–45 first)**: Pull batched recipes via `craft_bridge.py recipe <task> --check --compact`. Do not load the whole file unless debugging perspective drift or re-anchoring.
+
 Read this when text must stick to a surface across camera motion, when the center aligns but size/perspective drifts, when layers slip relative to each other, or when re-anchoring on an approved track. Applies to signboards, paper, screens, walls, and other planes—independent of any specific shot or preset.
 
 This guide complements decision-making in [visual-reasoning.md](visual-reasoning.md) without replacing the measurement pipeline in [typesetting-tracking.md](typesetting-tracking.md). Read only the sections relevant to the current defect; never force a pure-translation sign through a full projective workflow.

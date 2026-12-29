@@ -618,6 +618,105 @@ def cmd_export(args: argparse.Namespace) -> None:
     if dialogue_out and os.path.exists(dialogue_out):
         print(f"  Dialogue-only ASS exported: {dialogue_out}")
 
+def cmd_triage(args: argparse.Namespace) -> None:
+    """Mechanically partition EN cues into disjoint chunks for parallel alignment (zero linguistic heuristics)."""
+    with open(args.in_data, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    eng_lines = data.get("eng_lines", [])
+    vie_lines = data.get("vie_lines", [])
+    cand_map: Dict[int, List[int]] = {}
+    if getattr(args, "in_candidates", None):
+        with open(args.in_candidates, "r", encoding="utf-8") as f:
+            cdata = json.load(f)
+        for k, v in (cdata.get("en_candidates") or {}).items():
+            cand_map[int(k)] = list(v)
+        # Also support group-only candidates JSON emitted by cluster
+        if not cand_map and isinstance(cdata.get("groups"), list):
+            for grp in cdata["groups"]:
+                vs = list(grp.get("vi_ids") or [])
+                for eid in grp.get("en_ids") or []:
+                    cand_map[int(eid)] = vs
+    else:
+        for e_idx, e in enumerate(eng_lines):
+            cand_map[e_idx] = temporal_vi_candidates(e, vie_lines)
+
+    total_en = len(eng_lines)
+    chunk_size = max(1, int(args.chunk_size))
+    overlap = max(0, int(args.overlap))
+
+    # Mechanical EN-EN overlap detection from timestamps only
+    en_overlapping = set()
+    for i in range(total_en):
+        si, ei = float(eng_lines[i]["start"]), float(eng_lines[i]["end"])
+        for j in range(i + 1, total_en):
+            sj, ej = float(eng_lines[j]["start"]), float(eng_lines[j]["end"])
+            if sj >= ei:
+                break
+            if min(ei, ej) - max(si, sj) > 0.05:
+                en_overlapping.add(i)
+                en_overlapping.add(j)
+
+    class_counts = {
+        "single_candidate": 0,
+        "multi_candidate": 0,
+        "zero_candidate": 0,
+        "overlapping_en": 0,
+    }
+    cue_classes: List[str] = []
+    for i in range(total_en):
+        n_c = len(cand_map.get(i, []))
+        if i in en_overlapping:
+            cls = "overlapping_en"
+        elif n_c == 0:
+            cls = "zero_candidate"
+        elif n_c == 1:
+            cls = "single_candidate"
+        else:
+            cls = "multi_candidate"
+        cue_classes.append(cls)
+        class_counts[cls] += 1
+
+    chunks = []
+    for cid, start_en in enumerate(range(0, total_en, chunk_size)):
+        end_en = min(total_en, start_en + chunk_size)
+        ctx_before = [max(0, start_en - overlap), start_en] if overlap > 0 and start_en > 0 else [start_en, start_en]
+        ctx_after = [end_en, min(total_en, end_en + overlap)] if overlap > 0 and end_en < total_en else [end_en, end_en]
+        local_counts = {k: 0 for k in class_counts}
+        for i in range(start_en, end_en):
+            local_counts[cue_classes[i]] += 1
+        anomaly_count = local_counts["zero_candidate"] + local_counts["multi_candidate"] + local_counts["overlapping_en"]
+        chunks.append({
+            "chunk_id": cid,
+            "owned_start_en": start_en,
+            "owned_end_en": end_en,
+            "owned_count": end_en - start_en,
+            "context_before": ctx_before,
+            "context_after": ctx_after,
+            "counts": local_counts,
+            "anomaly_count": anomaly_count,
+            "review_cmd": f"python3 scripts/alignment/sub_align.py review --in-data {args.in_data} --start-en {start_en} --count {end_en - start_en} --compact",
+        })
+
+    plan = {
+        "schema": "ass-studio.align-triage.v1",
+        "total_en": total_en,
+        "total_vi": len(vie_lines),
+        "chunk_size": chunk_size,
+        "overlap": overlap,
+        "chunk_count": len(chunks),
+        "summary": class_counts,
+        "chunks": chunks,
+    }
+    if getattr(args, "out_plan", None):
+        out_dir = os.path.dirname(os.path.abspath(args.out_plan))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.out_plan, "w", encoding="utf-8") as f:
+            json.dump(plan, f, ensure_ascii=False, indent=2)
+    aio = _load_agent_io()
+    aio.emit_json(plan, compact=bool(getattr(args, "compact", False)), max_items=max(24, len(chunks)))
+
+
 def _load_agent_io():
     scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if scripts_dir not in sys.path:
@@ -678,6 +777,13 @@ def main(argv=None):
     p_clus.add_argument("--in-data", required=True, help="Input epXX_data.json path")
     p_clus.add_argument("--out-candidates", required=True, help="Output path for epXX_candidates.json")
 
+    p_tri = subparsers.add_parser("triage", help="Partition EN cues into disjoint parallel chunks with structural timing classes (no linguistic heuristics)")
+    p_tri.add_argument("--in-data", required=True, help="Input epXX_data.json path")
+    p_tri.add_argument("--in-candidates", default=None, help="Optional candidates JSON from cluster")
+    p_tri.add_argument("--chunk-size", type=int, default=50, help="Owned EN cues per parallel chunk (default: 50)")
+    p_tri.add_argument("--overlap", type=int, default=3, help="Read-only context overlap cues before/after each chunk (default: 3)")
+    p_tri.add_argument("--out-plan", default=None, help="Optional output path for triage plan JSON")
+
     p_review = subparsers.add_parser("review", help="Print a compact EN-first batch with nearby VI text")
     p_review.add_argument("--in-data", required=True, help="sanitize-sync data file")
     p_review.add_argument("--start-en", type=int, default=0, help="First EN ID to show")
@@ -717,6 +823,7 @@ def main(argv=None):
             "preflight": "python3 scripts/alignment/sub_align.py preflight --en-dir en_subs --vi-dir vi_subs --compact",
             "sanitize-sync": "python3 scripts/alignment/sub_align.py sanitize-sync --en-file ep01.ass --vi-file ep01.srt --out-data ep01_data.json --compact",
             "cluster": "python3 scripts/alignment/sub_align.py cluster --in-data ep01_data.json --out-candidates ep01_cand.json --compact",
+            "triage": "python3 scripts/alignment/sub_align.py triage --in-data ep01_data.json --chunk-size 50 --overlap 3 --compact",
             "review": "python3 scripts/alignment/sub_align.py review --in-data ep01_data.json --start-en 0 --count 16 --compact",
             "export": "python3 scripts/alignment/sub_align.py export --en-file ep01.ass --in-data ep01_data.json --map-pr-file map.json --out-file ep01_vi.ass --compact",
         },
@@ -729,6 +836,7 @@ def main(argv=None):
         "preflight": cmd_preflight,
         "sanitize-sync": cmd_sanitize_sync,
         "cluster": cmd_cluster,
+        "triage": cmd_triage,
         "review": cmd_review,
         "export": cmd_export,
         "convert-map": cmd_convert_map,

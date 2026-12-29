@@ -60,8 +60,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         ],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, deterministic cover_probe/cover_reconstruct/snap_mask (sign_cover.py), fit_box (in-memory libass binary search), mpv-probe/preview-burn with numeric diagnostics, OKLab readability, seam check, blur_match, and debug fallback ruler-crop (prefer hikarisub MCP visual_sample_frame_color/typeset_check/media_burn_clip after search_tools when connected).",
-        "actions": ["visual_qa", "sign_probe", "cover_probe", "cover_reconstruct", "snap_mask", "fit_box", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
+        "description": "Visual QA pipeline, 1-shot sign_prepare, deterministic cover_probe/cover_reconstruct/snap_mask (sign_cover.py), fit_box (in-memory libass binary search), mpv-probe/preview-burn with numeric diagnostics & visual_gate, OKLab readability, seam check, blur_match, and debug fallback ruler-crop (prefer hikarisub MCP visual_sample_frame_color/typeset_check/media_burn_clip after search_tools when connected).",
+        "actions": ["visual_qa", "sign_probe", "sign_prepare", "cover_probe", "cover_reconstruct", "snap_mask", "fit_box", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {
         "description": "ASS-core motion/clip bridges: craft_recipe (27 verified HikariSub & ArtCraft MCP playbooks — call FIRST), craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare, HikariSub check), object_clip (Anime Lineart-First C(s) & --emit-outline-ribbon), sdf_matcap, surface_warp, shape_ops, and headless fallbacks (probe/fit_curve/compile/quad3d/track with --emit-ass — prefer EffectCraft/HikariSub MCP when connected).",
@@ -664,6 +664,11 @@ def dispatch_ass_visual(
     fit_style: str | None = None,
     fit_an: int | None = None,
     fit_fsp: str | float | None = None,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    text: str | None = None,
+    font_name: str | None = None,
+    with_ruler: bool = False,
     extra_args: list[str] | None = None,
     force: bool = False,
     compact: bool = True,
@@ -761,6 +766,44 @@ def dispatch_ass_visual(
         if force:
             argv.append("--force")
         return _run_cli("visual_evidence.py", argv, compact=compact)
+    if action == "sign_prepare":
+        if not video_path or not out_dir:
+            return _err_json("missing_arg", "video_path and out_dir are required for sign_prepare", field_path="$")
+        argv = ["sign-prepare", "--video", video_path, "--out-dir", out_dir, "--tonemap", tonemap]
+        if start_s is not None:
+            argv.extend(["--start-s", str(start_s)])
+        if end_s is not None:
+            argv.extend(["--end-s", str(end_s)])
+        f_tokens = _coerce_str_tokens(frames)
+        if f_tokens:
+            argv.extend(["--frames", *[str(int(f)) for f in f_tokens]])
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        if text:
+            argv.extend(["--text", text])
+        if font_name:
+            argv.extend(["--font", font_name])
+        if style:
+            argv.extend(["--style", style])
+        if mode:
+            argv.extend(["--mode", mode])
+        if play_res:
+            argv.extend(["--play-res", play_res])
+        for fd in font_dirs or []:
+            argv.extend(["--font-dir", fd])
+        if output_path:
+            argv.extend(["--output", output_path])
+        if colors is not None:
+            argv.extend(["--colors", str(colors)])
+        if seam_bord is not None:
+            argv.extend(["--seam-bord", str(seam_bord)])
+        if pad_px is not None:
+            argv.extend(["--pad-px", str(pad_px)])
+        if zoom is not None:
+            argv.extend(["--zoom", str(zoom)])
+        if force:
+            argv.append("--force")
+        return _run_cli("studio_pipeline.py", argv, compact=compact)
     if action == "cover_probe":
         if not image_path:
             return _err_json("missing_arg", "image_path is required for cover_probe", field_path="$.image_path")
@@ -882,6 +925,8 @@ def dispatch_ass_visual(
             argv.extend(["--grid-step", str(grid_step)])
         if points:
             argv.extend(["--points", points])
+        if with_ruler:
+            argv.append("--with-ruler")
         if ass_path:
             argv.extend(["--ass", ass_path])
         if force:

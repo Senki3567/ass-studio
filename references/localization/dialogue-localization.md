@@ -1,6 +1,6 @@
 # Dialogue, Translation & Cross-Episode Consistency
 
-> **Quick-Start**: Lock the master (cue/timing) vs. meaning source before editing · preserve `{EN cue text}` and provenance in auditable `Full` outputs · check CPS, line breaks, and timing with `studio_pipeline.py qc --compact` and `ass_tools.py compare --compact`.
+> **Quick-Start (Read lines 1–45 first)**: Lock the master (cue/timing) vs. meaning source before editing · preserve `{EN cue text}` and provenance in auditable `Full` outputs · for >80 cues, run `sub_align.py triage --chunk-size 50 --overlap 3 --compact` and parallelize chunks with a ~1 KB glossary · check CPS, line breaks, and timing with `studio_pipeline.py qc --compact` and `ass_tools.py compare --compact`.
 
 ## Define the Source & Output Contract
 

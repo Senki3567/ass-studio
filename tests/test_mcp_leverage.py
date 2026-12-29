@@ -59,8 +59,51 @@ class TestMCPLeverage(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(set(craft_bridge.CRAFT_RECIPES.keys())))
 
+        def _flatten_recipe_steps(rec):
+            flat = []
+            for s in rec.get("mcp_steps", []):
+                tool = s.get("tool", "")
+                if tool.endswith(".command_batch"):
+                    app = tool.split(".", 1)[0]
+                    for sub in (s.get("args") or {}).get("steps", []):
+                        flat.append({"tool": f"{app}.command_run", "command": sub.get("id"), "args": sub.get("params") or {}})
+                else:
+                    flat.append(s)
+            return flat
+
+        # Confirm zero recipes have >=2 consecutive unbatched same-app *.command_run calls
+        for rname, rec in craft_bridge.CRAFT_RECIPES.items():
+            raw_steps = rec.get("mcp_steps", [])
+            for a, b in zip(raw_steps, raw_steps[1:]):
+                t_a, t_b = a.get("tool", ""), b.get("tool", "")
+                if t_a.endswith(".command_run") and t_a == t_b and t_a.split(".", 1)[0] in ("photocraft", "effectcraft", "vectorcraft"):
+                    self.fail(f"{rname}: consecutive unbatched {t_a} steps")
+            for s in raw_steps:
+                if s.get("tool", "").endswith(".command_batch"):
+                    bsteps = (s.get("args") or {}).get("steps", [])
+                    self.assertGreaterEqual(len(bsteps), 2, rname)
+                    for sub in bsteps:
+                        self.assertIsInstance(sub.get("id"), str, rname)
+                        self.assertIsInstance(sub.get("params"), dict, rname)
+
+        # Confirm recipe --check embeds app availability in 1 call
+        rc_proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "craft_bridge.py"), "recipe", "logo_trace", "--check", "--compact"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(rc_proc.returncode, 0, rc_proc.stderr)
+        rc_data = json.loads(rc_proc.stdout)
+        self.assertIn("app_availability", rc_data)
+        self.assertIn("vectorcraft", rc_data["app_availability"])
+        self.assertIn("installed", rc_data["app_availability"]["vectorcraft"])
+
+        # Confirm HikariSub multi-search_tools recipes carry parallel hints
+        self.assertIn("parallel_note", craft_bridge.CRAFT_RECIPES["hikari_auto_typeset"])
+        self.assertTrue(any(s.get("parallel") for s in craft_bridge.CRAFT_RECIPES["hikari_auto_typeset"]["mcp_steps"]))
+
         # Confirm param bug fixes in recipes
-        logo_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["logo_trace"]["mcp_steps"]}
+        logo_flat = _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES["logo_trace"])
+        logo_steps = {s.get("command"): s.get("args", {}) for s in logo_flat}
         self.assertIn("params", logo_steps["imageTrace.make"])
         self.assertEqual(logo_steps["imageTrace.make"]["params"]["palette"], "limited")
         self.assertIn("object.path.cleanUp", logo_steps)
@@ -68,41 +111,42 @@ class TestMCPLeverage(unittest.TestCase):
         self.assertIn("path", logo_steps["document.compare"])
         self.assertNotIn("referencePath", logo_steps["document.compare"])
 
-        sign3d_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["sign_3d_tracked"]["mcp_steps"]}
+        sign3d_steps = {s.get("command"): s.get("args", {}) for s in _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES["sign_3d_tracked"])}
         self.assertIn("picks", sign3d_steps["recolor.pickTheme"])
 
         # Confirm verifier #16 live-schema fixes across recipes
-        roto_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["occlusion_roto"]["mcp_steps"]}
+        roto_steps = {s.get("command"): s.get("args", {}) for s in _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES["occlusion_roto"])}
         self.assertEqual(roto_steps["roto.model.select"]["id"], "sam2.1-hiera-small")
         self.assertNotIn("model", roto_steps["roto.model.select"])
         self.assertEqual(roto_steps["roto.stroke"]["kind"], "fg")
         self.assertNotIn("mode", roto_steps["roto.stroke"])
 
-        subj_steps = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["pc_subject_clip"]["mcp_steps"]}
+        subj_steps = {s.get("command"): s.get("args", {}) for s in _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES["pc_subject_clip"])}
         self.assertEqual(subj_steps["select.modify.contract"]["radius"], 1)
         self.assertNotIn("pixels", subj_steps["select.modify.contract"])
 
-        cp_vec_cmds = [s.get("command") for s in craft_bridge.CRAFT_RECIPES["cleanplate_to_ass_vector"]["mcp_steps"]]
-        cp_vec_map = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["cleanplate_to_ass_vector"]["mcp_steps"]}
+        cp_vec_flat = _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES["cleanplate_to_ass_vector"])
+        cp_vec_cmds = [s.get("command") for s in cp_vec_flat]
+        cp_vec_map = {s.get("command"): s.get("args", {}) for s in cp_vec_flat}
         self.assertEqual(cp_vec_map["select.modify.expand"]["radius"], 3)
         self.assertEqual(set(cp_vec_map["image.crop"].keys()), {"x", "y", "width", "height"})
         self.assertIn("edit.copy", cp_vec_cmds)
         self.assertLess(cp_vec_cmds.index("edit.copy"), cp_vec_cmds.index("clipboard.exportSvg"))
 
-        del_fill_map = {s.get("command"): s.get("args", {}) for s in craft_bridge.CRAFT_RECIPES["pc_delete_fill_cleanplate"]["mcp_steps"]}
+        del_fill_map = {s.get("command"): s.get("args", {}) for s in _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES["pc_delete_fill_cleanplate"])}
         self.assertIn("file.placeEmbedded", del_fill_map)
         self.assertIn("select.loadLuminosity", del_fill_map)
         self.assertEqual(del_fill_map["select.modify.expand"]["radius"], 2)
         self.assertNotIn("document.sampleColor", del_fill_map)
 
         for rname in ("logo_trace", "cleanplate_to_ass_vector", "vc_clip_offset_ribbon"):
-            cmds = [s.get("command") for s in craft_bridge.CRAFT_RECIPES[rname]["mcp_steps"]]
+            cmds = [s.get("command") for s in _flatten_recipe_steps(craft_bridge.CRAFT_RECIPES[rname])]
             self.assertIn("clipboard.exportSvg", cmds, rname)
             self.assertIn("edit.copy", cmds, rname)
             self.assertLess(cmds.index("edit.copy"), cmds.index("clipboard.exportSvg"), rname)
 
         for rname, rec in craft_bridge.CRAFT_RECIPES.items():
-            for s in rec.get("mcp_steps", []):
+            for s in _flatten_recipe_steps(rec):
                 if s.get("command") in ("select.modify.expand", "select.modify.contract"):
                     self.assertIn("radius", s.get("args", {}), rname)
                     self.assertNotIn("pixels", s.get("args", {}), rname)
@@ -142,7 +186,7 @@ class TestMCPLeverage(unittest.TestCase):
             vc_cmds = None
 
         for rname, rec in craft_bridge.CRAFT_RECIPES.items():
-            for step in rec.get("mcp_steps", []):
+            for step in _flatten_recipe_steps(rec):
                 tool = step.get("tool", "")
                 cmd = step.get("command")
                 if not cmd:
@@ -323,7 +367,7 @@ class TestMCPLeverage(unittest.TestCase):
             set(ass_studio_mcp.TOOL_CATALOG.keys()),
             {"ass_qc", "ass_edit", "ass_visual", "ass_motion", "ass_font", "ass_colab"},
         )
-        for act in ("cover_probe", "cover_reconstruct", "snap_mask", "fit_box"):
+        for act in ("sign_prepare", "cover_probe", "cover_reconstruct", "snap_mask", "fit_box"):
             self.assertIn(act, ass_studio_mcp.TOOL_CATALOG["ass_visual"]["actions"])
         self.assertIn("span_detect", ass_studio_mcp.TOOL_CATALOG["ass_qc"]["actions"])
 
@@ -334,6 +378,10 @@ class TestMCPLeverage(unittest.TestCase):
             return json.dumps({"ok": True, "script": script, "argv": argv})
 
         with mock.patch.object(ass_studio_mcp, "_run_cli", side_effect=fake_run):
+            ass_studio_mcp.dispatch_ass_visual(
+                "sign_prepare", video_path="v.mkv", out_dir="prep/",
+                start_s=1.0, end_s=4.0, roi="10,20,100,50", text="VIỆT", font_name="Arial", force=True,
+            )
             ass_studio_mcp.dispatch_ass_visual(
                 "cover_probe", image_path="f.png", roi="10,20,100,50",
                 play_res="1920x1080", pad_px=4, out_mask="m.png", force=True,
@@ -360,28 +408,31 @@ class TestMCPLeverage(unittest.TestCase):
                 roi="10,20,100,50", diff_thresh=2.5, flash_luma_jump=45.0, fps=23.976,
             )
 
-        self.assertEqual(calls[0][0], "sign_cover.py")
-        self.assertEqual(calls[0][1], ["probe", "f.png", "--roi", "10,20,100,50", "--play-res", "1920x1080", "--pad-px", "4", "--out-mask", "m.png", "--force"])
+        self.assertEqual(calls[0][0], "studio_pipeline.py")
+        self.assertEqual(calls[0][1], ["sign-prepare", "--video", "v.mkv", "--out-dir", "prep/", "--tonemap", "auto", "--start-s", "1.0", "--end-s", "4.0", "--roi", "10,20,100,50", "--text", "VIỆT", "--font", "Arial", "--force"])
 
         self.assertEqual(calls[1][0], "sign_cover.py")
-        self.assertIn("reconstruct", calls[1][1])
-        self.assertIn("--cleanplate", calls[1][1])
-        self.assertIn("--export-cleanplate-crop", calls[1][1])
+        self.assertEqual(calls[1][1], ["probe", "f.png", "--roi", "10,20,100,50", "--play-res", "1920x1080", "--pad-px", "4", "--out-mask", "m.png", "--force"])
 
         self.assertEqual(calls[2][0], "sign_cover.py")
-        self.assertIn("snap-mask", calls[2][1])
-        self.assertIn("--side", calls[2][1])
-        self.assertIn("--recess-px", calls[2][1])
+        self.assertIn("reconstruct", calls[2][1])
+        self.assertIn("--cleanplate", calls[2][1])
+        self.assertIn("--export-cleanplate-crop", calls[2][1])
 
-        self.assertEqual(calls[3][0], "libass_render.py")
-        self.assertEqual(calls[3][1], ["--fit-box", "100,100,300,80", "--fit-text", "Tiếng Việt", "--fit-font", "Arial", "--fit-an", "5", "--fit-fsp", "auto", "--play-res", "1920x1080", "--font-dir", "fonts/"])
+        self.assertEqual(calls[3][0], "sign_cover.py")
+        self.assertIn("snap-mask", calls[3][1])
+        self.assertIn("--side", calls[3][1])
+        self.assertIn("--recess-px", calls[3][1])
 
-        self.assertEqual(calls[4][0], "visual_evidence.py")
-        self.assertIn("--target-box", calls[4][1])
-        self.assertIn("--diagnose", calls[4][1])
+        self.assertEqual(calls[4][0], "libass_render.py")
+        self.assertEqual(calls[4][1], ["--fit-box", "100,100,300,80", "--fit-text", "Tiếng Việt", "--fit-font", "Arial", "--fit-an", "5", "--fit-fsp", "auto", "--play-res", "1920x1080", "--font-dir", "fonts/"])
 
-        self.assertEqual(calls[5][0], "studio_pipeline.py")
-        self.assertEqual(calls[5][1], ["span-detect", "--video", "v.mkv", "--start-s", "1.0", "--end-s", "5.0", "--roi", "10,20,100,50", "--diff-thresh", "2.5", "--flash-luma-jump", "45.0", "--fps", "23.976"])
+        self.assertEqual(calls[5][0], "visual_evidence.py")
+        self.assertIn("--target-box", calls[5][1])
+        self.assertIn("--diagnose", calls[5][1])
+
+        self.assertEqual(calls[6][0], "studio_pipeline.py")
+        self.assertEqual(calls[6][1], ["span-detect", "--video", "v.mkv", "--start-s", "1.0", "--end-s", "5.0", "--roi", "10,20,100,50", "--diff-thresh", "2.5", "--flash-luma-jump", "45.0", "--fps", "23.976"])
 
         # Missing required args return structured error
         self.assertFalse(json.loads(ass_studio_mcp.dispatch_ass_visual("cover_probe"))["ok"])

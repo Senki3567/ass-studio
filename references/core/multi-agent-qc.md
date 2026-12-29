@@ -40,9 +40,12 @@ Post-write checks: locked content and fields remain intact; event count increase
   - `judgement` (high CPS, trimming/slowing dialogue, sign overlapping faces): report only for user sign-off. **Decide-line**: identical inputs + parameters → identical output belongs to tools; aesthetic/editorial taste belongs to the human; **never** rewrite or truncate dialogue or OCR text just to "fit the frame" or lower CPS.
 - **`basis` Axis (`requirement` vs. `guidance`)**: `requirement` violation → `FAIL`; `guidance` violation (e.g., default stagger threshold, WCAG 4.5 for dialogue) → `WARN`.
 
-## Standardized Read-Only Subagent Roles (`agents/roles/`)
+## Standardized Read-Only Subagent Roles & Complexity Tiers (`S` / `M` / `L`)
 
-When the harness supports subagents, load the 3 standardized read-only roles directly and batch commands through `scripts/studio_pipeline.py --compact`:
+Use the smallest verification tier matching task risk to avoid unnecessary subagent round-trips:
+- **Tier S** (1–3 static signs, ≤15-line field edit, single-cue fix): run inline `studio_pipeline.py sign-prepare` or `ass_tools.py patch` → `qc` → `deliver-gate --reuse-qc <qc.json>` + 1 final `qa_2x.png` after `visual_gate: NUMERIC_PASS_SINGLE_CROP`. Do **not** spawn all 3 subagents.
+- **Tier M** (single episode edit, moving/occluded signs, font localization): delegate `ass-verifier` + `perceptual-critic` (add `dialogue-auditor` only when dialogue wording changed).
+- **Tier L** (multi-episode series QA, full-episode alignment/JP translation): fan out read-only roles in parallel per episode/chunk:
 - [ass-verifier.md](../../agents/roles/ass-verifier.md) — runs `studio_pipeline.py qc` / `series-qc`, returns JSON verdict + `Decide-line`.
 - [perceptual-critic.md](../../agents/roles/perceptual-critic.md) — critiques real PNGs (`sheet.png` / `sheet_scaffold.png`), keeps `UNKNOWN` when pixels are unavailable.
 - [dialogue-auditor.md](../../agents/roles/dialogue-auditor.md) — audits dialogue, context, glossary, line breaks, and CPS.

@@ -5,13 +5,13 @@ Pure-Python ASS/SSA skill: typesetting, tracking, karaoke, localization, QC.
 ## Quick Start
 
 1. Read [SKILL.md](SKILL.md) (`<= 16 KB`) for invariants & routing (`SETUP.md` for MCP).
-2. **MCP/Probe-First**: `craft_bridge.py check --compact` · `recipe list --compact` (27 recipes); probe before authoring (`sign_cover.py`, `libass_render.py --fit-box`, `studio_pipeline.py span-detect`; `ruler-crop` debug only).
+2. **MCP/Batch/Probe-First**: `craft_bridge.py recipe <task> --check --compact` (27 batched recipes); static signs: `studio_pipeline.py sign-prepare`; Tier S skips 3-subagent fanout (`deliver-gate --reuse-qc`); alignment >80 cues: `sub_align.py triage`.
 3. Flags: [references/core/cli-reference.md](references/core/cli-reference.md) (`--compact` / `ASS_STUDIO_COMPACT=1`):
    - `python3 scripts/studio_pipeline.py qc <file.ass> --out-dir <dir> --compact`
    - `python3 scripts/studio_pipeline.py visual-qa <file.ass> --video <vid> --frames <f...> --out-dir <dir> --compact`
    - `python3 scripts/studio_pipeline.py series-qc <ep*.ass> --out-dir <dir> --compact`
 
-## Read-Only Subagents (`verifier != author`)
+## Read-Only Subagents (Tier M/L, `verifier != author`)
 
 - [agents/roles/ass-verifier.md](agents/roles/ass-verifier.md) — Technical QC (`qc`/`series-qc`), hashes, diffs, linting, fonts.
 - [agents/roles/perceptual-critic.md](agents/roles/perceptual-critic.md) — Visual critique from real PNGs (2× signs / 6×–10× `\iclip`).

@@ -7,9 +7,11 @@
 | Common Task | Minimal Copy-Paste Command (29/29 entry points support `--schema`, `--compact`, `--force`) |
 |---|---|
 | **Single / Multi-Episode QC** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
-| **1-Command Delivery Gate** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --output-profile candidate-file --strict --compact` (or `--output-profile paste-snippet --paste-out paste.txt`) |
+| **1-Command Delivery Gate** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --reuse-qc qc.json --output-profile candidate-file --strict --compact` (or `--output-profile paste-snippet --paste-out paste.txt`) |
+| **1-Shot Sign Prepare (Full Pipeline)** | `python3 scripts/studio_pipeline.py sign-prepare --video v.mkv --start-s 10.0 --end-s 14.0 --roi x,y,w,h --text "BIỂN HIỆU" --font "Arial" --out-dir prep/ --compact` |
 | **1-Shot Sign Cover Probe / Reconstruct / Snap-Mask** | `python3 scripts/sign_cover.py probe f.png --roi x,y,w,h --out-mask m.png --compact` · `reconstruct f.png --roi x,y,w,h --mode auto --output cover.ass --compact` · `snap-mask f.png --roi x,y,w,h --side right --mode iclip --compact` |
-| **1-Command Pre-Typeset Sign & Span Probe** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` · `span-detect --video v.mkv --start-s 10 --end-s 15 --roi x,y,w,h --compact` |
+| **1-Command Pre-Typeset Sign & Span Probe** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` (`--with-ruler` debug only) · `span-detect --video v.mkv --start-s 10 --end-s 15 --roi x,y,w,h --compact` |
+| **Batched MCP Recipe + Fast Check** | `python3 scripts/craft_bridge.py recipe logo_trace --check --compact` (auto-batched `command_batch` + app availability in 1 call) |
 | **Exact Text Fit-Box (`\fs`/`\fsp` Binary Search)** | `python3 scripts/libass_render.py --fit-box x,y,w,h --fit-text "Câu đích" --fit-font "Arial" --fit-an 5 --fit-fsp auto --play-res 1920x1080 --compact` |
 | **Visual QA (Render + 2×)** | `python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 120 145 --out-dir vqa/ --compact` |
 | **Numeric Burn Diagnostics / mpv Probe (`ruler-crop` = debug only)** | `python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi x,y,w,h --target-box x,y,w,h --diagnose --compact` · debug fallback: `ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` |
@@ -73,7 +75,7 @@ python3 scripts/studio_pipeline.py series-qc /path/to/ep01.ass /path/to/ep02.ass
 python3 scripts/studio_pipeline.py organize /path/to/ep.ass \
   --output /path/to/ep.organized.ass --nest-subgroups --lint --compact
 
-# 5. 6-Mega-Tool MCP server (ass_qc [+span_detect], ass_edit, ass_visual [+cover_probe/+cover_reconstruct/+snap_mask/+fit_box/+preview_burn/+mpv_probe], ass_motion [27 recipes], ass_font, ass_colab)
+# 5. 6-Mega-Tool MCP server (ass_qc [+span_detect], ass_edit, ass_visual [+sign_prepare/+cover_probe/+cover_reconstruct/+snap_mask/+fit_box/+preview_burn/+mpv_probe], ass_motion [27 batched recipes], ass_font, ass_colab)
 python3 scripts/ass_studio_mcp.py --list-tools --compact
 
 # 5b. Single-pass bounded-memory span, fade, flash, cut & cadence detection

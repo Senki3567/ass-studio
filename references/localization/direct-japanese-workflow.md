@@ -25,7 +25,7 @@ Per the current Waiting in the Summer project convention, prefix every `Effect` 
 
 ## Token Discipline & Output Verification
 
-Maintain a compact lookup sheet for terminology, relationships, and recurring lines instead of reloading full reference episodes into every batch. Process in dialogue-sized chunks with sufficient context, expanding whenever you hit ambiguous names, callbacks, missing sources, or JP–EN conflicts. Never skip any dialogue cue.
+Maintain a compact (~1 KB) lookup sheet for terminology, relationships, and recurring lines instead of reloading full reference episodes into every batch. For episodes >80 cues, run `sub_align.py triage --in-data data.json --chunk-size 50 --overlap 3 --compact` to partition cues into disjoint ranges and translate chunks in parallel (passing only the compact glossary + 3-cue context overlap) rather than sequentially in one growing context. Never skip any dialogue cue.
 
 Before delivery:
 - Confirm every EN dialogue cue has either a translation or a justified `missing` marker, plus a matching trans note.
