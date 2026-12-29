@@ -1041,6 +1041,208 @@ def track_sequence(
     }
 
 
+def _ms_to_ass_time(ms):
+    """Format milliseconds as ASS H:MM:SS.CC rounded to nearest centisecond."""
+    cs_total = max(0, int(round(float(ms) / 10.0)))
+    cs = cs_total % 100
+    s_total = cs_total // 100
+    s = s_total % 60
+    m_total = s_total // 60
+    m = m_total % 60
+    h = m_total // 60
+    return f'{h}:{m:02d}:{s:02d}.{cs:02d}'
+
+
+def _parse_play_res(play_res):
+    if not play_res:
+        return None
+    m = re.match(r'^\s*(\d+)\s*[xX]\s*(\d+)\s*$', str(play_res))
+    if not m:
+        raise ValueError(f'Invalid --play-res {play_res!r}; expected WxH')
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0:
+        raise ValueError(f'Invalid --play-res dimensions: {w}x{h}')
+    return (w, h)
+
+
+def emit_ass_from_track(
+    report,
+    text='SIGN',
+    style='Sign_Track',
+    ass_mode='auto',
+    play_res=None,
+    start_offset_ms=0,
+    layer=0,
+    extra_tags='',
+    linear_tol_px=1.0,
+    fallback_fps=24000.0 / 1001.0,
+):
+    """Compile ass-studio.motion.v1 planar track into ready-to-use ASS document.
+
+    - `native`: single Dialogue line with \\move (or \\pos if static) + constant/linear \\t scale/rot
+      (never puts \\pos/\\move inside \\t).
+    - `fbf`: CFR midpoint-locked frame-by-frame Dialogue lines.
+    - `auto`: chooses `native` for linear translation-only tracks within `linear_tol_px`, else `fbf`.
+    """
+    if ass_mode not in ('auto', 'native', 'fbf'):
+        raise ValueError(f'Invalid --ass-mode {ass_mode!r}; expected auto, native, or fbf')
+    valid = [
+        f for f in report.get('frames', [])
+        if not f.get('diverged') and f.get('matrix_reference_to_frame') is not None
+    ]
+    if not valid:
+        raise ValueError('No valid non-diverged frames available to emit ASS')
+    valid.sort(key=lambda f: int(f['frame_index_0based']))
+
+    src_size = report.get('frame_size') or [1920, 1080]
+    src_w, src_h = float(src_size[0]), float(src_size[1])
+    pr = _parse_play_res(play_res) or (int(round(src_w)), int(round(src_h)))
+    sx_res = pr[0] / src_w if src_w > 0 else 1.0
+    sy_res = pr[1] / src_h if src_h > 0 else 1.0
+
+    roi = report.get('roi') or [0.0, 0.0, src_w, src_h]
+    cx0 = float(roi[0]) + float(roi[2]) * 0.5
+    cy0 = float(roi[1]) + float(roi[3]) * 0.5
+
+    samples = []
+    has_persp = False
+    for f in valid:
+        m = f['matrix_reference_to_frame']
+        denom = float(m[2][0]) * cx0 + float(m[2][1]) * cy0 + float(m[2][2])
+        if abs(denom) < 1e-10:
+            continue
+        if abs(float(m[2][0])) > 1e-6 or abs(float(m[2][1])) > 1e-6:
+            has_persp = True
+        px = (float(m[0][0]) * cx0 + float(m[0][1]) * cy0 + float(m[0][2])) / denom
+        py = (float(m[1][0]) * cx0 + float(m[1][1]) * cy0 + float(m[1][2])) / denom
+        sc_x = math.hypot(float(m[0][0]), float(m[1][0])) * 100.0
+        sc_y = math.hypot(float(m[0][1]), float(m[1][1])) * 100.0
+        # Image coords are Y-down (CW positive); ASS \frz is CCW positive.
+        rot_ccw = -math.degrees(math.atan2(float(m[1][0]), float(m[0][0])))
+        samples.append({
+            'frame': int(f['frame_index_0based']),
+            'pts_ms': float(f['pts_ms']),
+            'x': px * sx_res,
+            'y': py * sy_res,
+            'fscx': sc_x,
+            'fscy': sc_y,
+            'frz': rot_ccw,
+        })
+
+    if not samples:
+        raise ValueError('No non-singular frames available to emit ASS')
+
+    if len(samples) >= 2:
+        dts = [
+            b['pts_ms'] - a['pts_ms']
+            for a, b in zip(samples, samples[1:])
+            if b['pts_ms'] > a['pts_ms']
+        ]
+        dt_med = sorted(dts)[len(dts) // 2] if dts else (1000.0 / float(fallback_fps))
+    else:
+        dt_med = 1000.0 / float(fallback_fps)
+
+    # Check linearity / rigidness for auto mode.
+    s0, s1 = samples[0], samples[-1]
+    t_span = max(1e-6, s1['pts_ms'] - s0['pts_ms'])
+    max_pos_err = 0.0
+    max_dfrz = 0.0
+    max_dsc = 0.0
+    for s in samples:
+        u = (s['pts_ms'] - s0['pts_ms']) / t_span if len(samples) >= 2 else 0.0
+        lx = s0['x'] + (s1['x'] - s0['x']) * u
+        ly = s0['y'] + (s1['y'] - s0['y']) * u
+        max_pos_err = max(max_pos_err, math.hypot(s['x'] - lx, s['y'] - ly))
+        max_dfrz = max(max_dfrz, abs(s['frz'] - s0['frz']))
+        max_dsc = max(
+            max_dsc,
+            abs(s['fscx'] - s0['fscx']) / max(1.0, abs(s0['fscx'])),
+            abs(s['fscy'] - s0['fscy']) / max(1.0, abs(s0['fscy'])),
+        )
+
+    is_linear_trans = (
+        not has_persp
+        and max_pos_err <= float(linear_tol_px)
+        and max_dfrz <= 0.15
+        and max_dsc <= 0.005
+    )
+    chosen_mode = ('native' if is_linear_trans else 'fbf') if ass_mode == 'auto' else ass_mode
+    extra = extra_tags or ''
+    if extra and not extra.startswith('\\'):
+        extra = '\\' + extra
+
+    events = []
+    if chosen_mode == 'native':
+        t_start = max(0.0, s0['pts_ms'] + float(start_offset_ms))
+        t_end = max(t_start + 10.0, s1['pts_ms'] + dt_med + float(start_offset_ms))
+        dur_ms = int(round(t_end - t_start))
+        if math.hypot(s1['x'] - s0['x'], s1['y'] - s0['y']) > 0.2 and len(samples) >= 2:
+            pos_tag = f"\\move({s0['x']:.2f},{s0['y']:.2f},{s1['x']:.2f},{s1['y']:.2f},0,{dur_ms})"
+        else:
+            pos_tag = f"\\pos({s0['x']:.2f},{s0['y']:.2f})"
+        static_tags = []
+        if abs(s0['fscx'] - 100.0) > 0.2 or abs(s0['fscy'] - 100.0) > 0.2:
+            static_tags.append(f"\\fscx{s0['fscx']:.2f}\\fscy{s0['fscy']:.2f}")
+        if abs(s0['frz']) > 0.05:
+            static_tags.append(f"\\frz{s0['frz']:.2f}")
+        t_parts = []
+        if abs(s1['fscx'] - s0['fscx']) > 0.2:
+            t_parts.append(f"\\fscx{s1['fscx']:.2f}")
+        if abs(s1['fscy'] - s0['fscy']) > 0.2:
+            t_parts.append(f"\\fscy{s1['fscy']:.2f}")
+        if abs(s1['frz'] - s0['frz']) > 0.05:
+            t_parts.append(f"\\frz{s1['frz']:.2f}")
+        t_tag = f"\\t(0,{dur_ms},{''.join(t_parts)})" if t_parts else ''
+        tags = f"{{\\an5{pos_tag}{''.join(static_tags)}{t_tag}{extra}}}"
+        events.append(
+            f'Dialogue: {int(layer)},{_ms_to_ass_time(t_start)},{_ms_to_ass_time(t_end)},{style},,0,0,0,,{tags}{text}'
+        )
+    else:
+        # CFR midpoint frame boundaries so adjacent lines never gap or overlap.
+        bounds = [samples[0]['pts_ms'] - dt_med * 0.5]
+        for a, b in zip(samples, samples[1:]):
+            bounds.append((a['pts_ms'] + b['pts_ms']) * 0.5)
+        bounds.append(samples[-1]['pts_ms'] + dt_med * 0.5)
+        for i, s in enumerate(samples):
+            st_s = _ms_to_ass_time(max(0.0, bounds[i] + float(start_offset_ms)))
+            en_s = _ms_to_ass_time(max(0.0, bounds[i + 1] + float(start_offset_ms)))
+            if st_s == en_s:
+                continue
+            tags = (
+                f"{{\\an5\\pos({s['x']:.2f},{s['y']:.2f})"
+                f"\\fscx{s['fscx']:.2f}\\fscy{s['fscy']:.2f}\\frz{s['frz']:.2f}{extra}}}"
+            )
+            events.append(f'Dialogue: {int(layer)},{st_s},{en_s},{style},,0,0,0,,{tags}{text}')
+
+    doc = '\n'.join([
+        '[Script Info]',
+        'ScriptType: v4.00+',
+        f'PlayResX: {pr[0]}',
+        f'PlayResY: {pr[1]}',
+        'ScaledBorderAndShadow: yes',
+        'YCbCr Matrix: TV.709',
+        '',
+        '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        f'Style: {style},Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,5,10,10,10,1',
+        '',
+        '[Events]',
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+        *events,
+        '',
+    ])
+    return {
+        'ass_text': doc,
+        'mode_used': chosen_mode,
+        'event_count': len(events),
+        'play_res': f'{pr[0]}x{pr[1]}',
+        'max_pos_err_px': round(max_pos_err, 4),
+        'max_rot_delta_deg': round(max_dfrz, 4),
+        'max_scale_delta_ratio': round(max_dsc, 6),
+        'has_perspective': has_persp,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--frames-dir', help='Directory of extracted frames (or frames.json)')
@@ -1093,6 +1295,15 @@ def main(argv=None):
         agent_io = _AgentIOFallback
 
     parser.add_argument('--override-frames', help='Optional JSON patch file mapping frame_index -> override dict (matrix/status/origin_translation_px)')
+    parser.add_argument('--emit-ass', help='Write ready-to-use tracked ASS document directly from planar track')
+    parser.add_argument('--text', default='SIGN', help='Dialogue text for --emit-ass (default: SIGN)')
+    parser.add_argument('--style', default='Sign_Track', help='ASS Style name for --emit-ass (default: Sign_Track)')
+    parser.add_argument('--ass-mode', choices=('auto', 'native', 'fbf'), default='auto', help='ASS emission mode for --emit-ass (default: auto; native \\move/\\t for linear translation, midpoint FBF otherwise)')
+    parser.add_argument('--play-res', help='Target PlayRes WxH for --emit-ass (defaults to video frame_size)')
+    parser.add_argument('--start-offset-ms', type=int, default=0, help='Timestamp offset in ms for --emit-ass (default: 0)')
+    parser.add_argument('--layer', type=int, default=0, help='ASS Layer index for --emit-ass (default: 0)')
+    parser.add_argument('--extra-tags', default='', help='Extra ASS override tags appended in --emit-ass')
+    parser.add_argument('--linear-tol-px', type=float, default=1.0, help='Max linear deviation (px) for --ass-mode auto native \\move (default: 1.0)')
     parser.add_argument('--only-suspects', action='store_true', default=False, help='Emit only suspect_items and summary to stdout')
     parser.add_argument('--max-items', type=int, default=20, help='Max suspect/frame items printed in compact/filtered stdout (default: 20)')
     parser.add_argument('--out', help='Output track.json path (prints full JSON to stdout if omitted)')
@@ -1108,7 +1319,7 @@ def main(argv=None):
         'command': 'motion_track.py',
         'description': 'Hybrid CV planar tracker (PyrLK + ECC + occlusion guard) & ambient color tracker emitting ass-studio.motion.v1 JSON.',
         'required_args': ['--frames-dir', '--roi', '--ref-frame (or --color-track / --extrapolate-json)'],
-        'optional_flags': ['--mode', '--model', '--channel', '--fb-thresh', '--ransac-thresh', '--ecc-iters', '--ecc-eps', '--fps', '--occlusion-guard', '--reanchor-onnx', '--extrapolate-start', '--extrapolate-end', '--extrapolate-degree', '--extrapolate-json', '--color-track', '--ring-px', '--color-tag', '--out', '--force', '--compact'],
+        'optional_flags': ['--mode', '--model', '--channel', '--fb-thresh', '--ransac-thresh', '--ecc-iters', '--ecc-eps', '--fps', '--occlusion-guard', '--reanchor-onnx', '--extrapolate-start', '--extrapolate-end', '--extrapolate-degree', '--extrapolate-json', '--color-track', '--ring-px', '--color-tag', '--emit-ass', '--text', '--style', '--ass-mode', '--play-res', '--start-offset-ms', '--layer', '--extra-tags', '--linear-tol-px', '--out', '--force', '--compact'],
         'minimal_example': 'python3 scripts/motion_track.py --frames-dir frames/ --roi 100,80,400,200 --ref-frame 0 --mode hybrid --model euclidean --out track.json --compact',
     }
     raw_argv = sys.argv[1:] if argv is None else list(argv)
@@ -1139,11 +1350,31 @@ def main(argv=None):
                 end_frames=args.extrapolate_end,
                 max_degree=args.extrapolate_degree,
             )
+            emit_info = None
+            if args.emit_ass:
+                ass_path = Path(args.emit_ass).resolve()
+                if ass_path.exists() and not args.force:
+                    raise ValueError(f'ASS output already exists: {ass_path} (use --force to overwrite)')
+                ass_res = emit_ass_from_track(
+                    report, text=args.text, style=args.style, ass_mode=args.ass_mode,
+                    play_res=args.play_res, start_offset_ms=args.start_offset_ms,
+                    layer=args.layer, extra_tags=args.extra_tags,
+                    linear_tol_px=args.linear_tol_px, fallback_fps=args.fps,
+                )
+                ass_path.parent.mkdir(parents=True, exist_ok=True)
+                ass_path.write_text(ass_res['ass_text'], encoding='utf-8')
+                emit_info = {k: v for k, v in ass_res.items() if k != 'ass_text'}
+                emit_info['path'] = str(ass_path)
             if out_path is not None:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-                agent_io.emit_json({'output': str(out_path), 'extrapolation': report['extrapolation']}, compact=args.compact, report_path=out_path)
+                payload = {'output': str(out_path), 'extrapolation': report['extrapolation']}
+                if emit_info is not None:
+                    payload['emit_ass'] = emit_info
+                agent_io.emit_json(payload, compact=args.compact, report_path=out_path)
             else:
+                if emit_info is not None:
+                    report['emit_ass'] = emit_info
                 agent_io.emit_json(report, compact=args.compact)
             return 0
 
@@ -1200,6 +1431,27 @@ def main(argv=None):
                     if fidx in by_idx:
                         row.update(by_idx[fidx])
                         row['overridden'] = True
+        emit_info = None
+        if args.emit_ass:
+            ass_path = Path(args.emit_ass).resolve()
+            if ass_path.exists() and not args.force:
+                raise ValueError(f'ASS output already exists: {ass_path} (use --force to overwrite)')
+            ass_res = emit_ass_from_track(
+                report,
+                text=args.text,
+                style=args.style,
+                ass_mode=args.ass_mode,
+                play_res=args.play_res,
+                start_offset_ms=args.start_offset_ms,
+                layer=args.layer,
+                extra_tags=args.extra_tags,
+                linear_tol_px=args.linear_tol_px,
+                fallback_fps=args.fps,
+            )
+            ass_path.parent.mkdir(parents=True, exist_ok=True)
+            ass_path.write_text(ass_res['ass_text'], encoding='utf-8')
+            emit_info = {k: v for k, v in ass_res.items() if k != 'ass_text'}
+            emit_info['path'] = str(ass_path)
         max_n = max(1, int(getattr(args, 'max_items', 20)))
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1211,6 +1463,8 @@ def main(argv=None):
                 'suspect_count': len(report.get('suspect_items', [])),
                 'suspect_items': report.get('suspect_items', [])[:max_n],
             }
+            if emit_info is not None:
+                stdout_payload['emit_ass'] = emit_info
             agent_io.emit_json(stdout_payload, compact=args.compact, max_items=max_n, report_path=out_path)
         else:
             if getattr(args, 'only_suspects', False):
@@ -1230,6 +1484,8 @@ def main(argv=None):
                 stdout_payload['suspect_items'] = report.get('suspect_items', [])[:max_n]
             else:
                 stdout_payload = report
+            if emit_info is not None:
+                stdout_payload['emit_ass'] = emit_info
             agent_io.emit_json(stdout_payload, compact=args.compact, max_items=max_n)
         s = report['summary']
         return 3 if (s['diverged'] or s['failed'] or s['needs_review']) else 0

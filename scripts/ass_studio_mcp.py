@@ -47,8 +47,8 @@ _MAX_ERR_OUTPUT_CHARS = 4000
 
 TOOL_CATALOG: dict[str, dict[str, Any]] = {
     "ass_qc": {
-        "description": "Technical QC, unified deliver-gate, series audit, tag lint, timing QC, font audit, hostile-style torture, FBF/fold audit, KFX inspect, diff compare, and environment probe.",
-        "actions": ["qc", "deliver_gate", "series_qc", "lint_tags", "timing_qc", "font_audit", "style_torture", "fbf_audit", "kfx_inspect", "compare", "probe_env"],
+        "description": "Technical QC, unified deliver-gate, series audit, span_detect (single-pass appear/disappear/flash/cadence), tag lint, timing QC, font audit, hostile-style torture, FBF/fold audit, KFX inspect, diff compare, and environment probe.",
+        "actions": ["qc", "deliver_gate", "series_qc", "span_detect", "lint_tags", "timing_qc", "font_audit", "style_torture", "fbf_audit", "kfx_inspect", "compare", "probe_env"],
     },
     "ass_edit": {
         "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, run local audio_timing (SubWave waveform/Lazy retime/smart-split), EN-VI sub_align / ocr_worker, or search/download subtitle archives.",
@@ -60,11 +60,11 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         ],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, mpv-probe true-color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur_match, and headless fallback ruler-crop / preview-burn (prefer hikarisub MCP visual_sample_frame_color/typeset_check/media_burn_clip after search_tools when connected).",
-        "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
+        "description": "Visual QA pipeline, deterministic cover_probe/cover_reconstruct/snap_mask (sign_cover.py), fit_box (in-memory libass binary search), mpv-probe/preview-burn with numeric diagnostics, OKLab readability, seam check, blur_match, and debug fallback ruler-crop (prefer hikarisub MCP visual_sample_frame_color/typeset_check/media_burn_clip after search_tools when connected).",
+        "actions": ["visual_qa", "sign_probe", "cover_probe", "cover_reconstruct", "snap_mask", "fit_box", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {
-        "description": "ASS-core motion/clip bridges: craft_recipe (23 verified HikariSub & ArtCraft MCP playbooks — call FIRST), craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare, HikariSub check), object_clip (Anime Lineart-First C(s) & --emit-outline-ribbon), sdf_matcap, surface_warp, shape_ops, and headless fallbacks (probe/fit_curve/compile/quad3d/track — prefer EffectCraft/HikariSub MCP when connected).",
+        "description": "ASS-core motion/clip bridges: craft_recipe (27 verified HikariSub & ArtCraft MCP playbooks — call FIRST), craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare, HikariSub check), object_clip (Anime Lineart-First C(s) & --emit-outline-ribbon), sdf_matcap, surface_warp, shape_ops, and headless fallbacks (probe/fit_curve/compile/quad3d/track with --emit-ass — prefer EffectCraft/HikariSub MCP when connected).",
         "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {
@@ -245,6 +245,10 @@ def dispatch_ass_qc(
     roi: str | list[int] | None = None,
     fps: float | None = None,
     pts_json: str | None = None,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    diff_thresh: float | None = None,
+    flash_luma_jump: float | None = None,
     verify_render: bool = False,
     force: bool = False,
     compact: bool = True,
@@ -295,6 +299,20 @@ def dispatch_ass_qc(
             argv.append("--with-overflow")
         if strict:
             argv.append("--fail-on-style-conflict")
+        return _run_cli("studio_pipeline.py", argv, compact=compact)
+    if action == "span_detect":
+        if not video_path or start_s is None or end_s is None:
+            return _err_json("missing_arg", "video_path, start_s, and end_s are required for span_detect", field_path="$")
+        argv = ["span-detect", "--video", video_path, "--start-s", str(start_s), "--end-s", str(end_s)]
+        roi_s = _coerce_roi_str(roi)
+        if roi_s:
+            argv.extend(["--roi", roi_s])
+        if diff_thresh is not None:
+            argv.extend(["--diff-thresh", str(diff_thresh)])
+        if flash_luma_jump is not None:
+            argv.extend(["--flash-luma-jump", str(flash_luma_jump)])
+        if fps is not None:
+            argv.extend(["--fps", str(fps)])
         return _run_cli("studio_pipeline.py", argv, compact=compact)
     if action == "lint_tags":
         if not ass_path:
@@ -623,6 +641,29 @@ def dispatch_ass_visual(
     crop_out: str | None = None,
     times_sec: list[float] | None = None,
     expected_color: str | None = None,
+    target_box: str | list[int] | None = None,
+    diagnose: bool = False,
+    pad_px: int | None = None,
+    out_mask: str | None = None,
+    mode: str | None = None,
+    cleanplate_path: str | None = None,
+    colors: int | None = None,
+    seam_bord: float | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    style: str | None = None,
+    layer: int | None = None,
+    export_cleanplate_crop: str | None = None,
+    seed: str | list[float] | None = None,
+    side: str | None = None,
+    recess_px: float | None = None,
+    max_vertices: int | None = None,
+    fit_box: str | list[int] | None = None,
+    fit_text: str | None = None,
+    fit_font: str | None = None,
+    fit_style: str | None = None,
+    fit_an: int | None = None,
+    fit_fsp: str | float | None = None,
     extra_args: list[str] | None = None,
     force: bool = False,
     compact: bool = True,
@@ -720,6 +761,92 @@ def dispatch_ass_visual(
         if force:
             argv.append("--force")
         return _run_cli("visual_evidence.py", argv, compact=compact)
+    if action == "cover_probe":
+        if not image_path:
+            return _err_json("missing_arg", "image_path is required for cover_probe", field_path="$.image_path")
+        argv = ["probe", image_path]
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        if play_res:
+            argv.extend(["--play-res", play_res])
+        if pad_px is not None:
+            argv.extend(["--pad-px", str(pad_px)])
+        if out_mask:
+            argv.extend(["--out-mask", out_mask])
+        if force:
+            argv.append("--force")
+        return _run_cli("sign_cover.py", argv, compact=compact)
+    if action == "cover_reconstruct":
+        if not image_path:
+            return _err_json("missing_arg", "image_path is required for cover_reconstruct", field_path="$.image_path")
+        argv = ["reconstruct", image_path]
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        if mode:
+            argv.extend(["--mode", mode])
+        if cleanplate_path:
+            argv.extend(["--cleanplate", cleanplate_path])
+        if colors is not None:
+            argv.extend(["--colors", str(colors)])
+        if seam_bord is not None:
+            argv.extend(["--seam-bord", str(seam_bord)])
+        if play_res:
+            argv.extend(["--play-res", play_res])
+        if start:
+            argv.extend(["--start", start])
+        if end:
+            argv.extend(["--end", end])
+        if style:
+            argv.extend(["--style", style])
+        if layer is not None:
+            argv.extend(["--layer", str(layer)])
+        if pad_px is not None:
+            argv.extend(["--pad-px", str(pad_px)])
+        if export_cleanplate_crop:
+            argv.extend(["--export-cleanplate-crop", export_cleanplate_crop])
+        if output_path:
+            argv.extend(["--output", output_path])
+        if force:
+            argv.append("--force")
+        return _run_cli("sign_cover.py", argv, compact=compact)
+    if action == "snap_mask":
+        if not image_path:
+            return _err_json("missing_arg", "image_path is required for snap_mask", field_path="$.image_path")
+        argv = ["snap-mask", image_path]
+        if roi_str:
+            argv.extend(["--roi", roi_str])
+        seed_str = _coerce_roi_str(seed)
+        if seed_str:
+            argv.extend(["--seed", seed_str])
+        if side:
+            argv.extend(["--side", side])
+        if mode:
+            argv.extend(["--mode", mode])
+        if recess_px is not None:
+            argv.extend(["--recess-px", str(recess_px)])
+        if max_vertices is not None:
+            argv.extend(["--max-vertices", str(max_vertices)])
+        if play_res:
+            argv.extend(["--play-res", play_res])
+        return _run_cli("sign_cover.py", argv, compact=compact)
+    if action == "fit_box":
+        box_str = _coerce_roi_str(fit_box)
+        if not box_str or not fit_text:
+            return _err_json("missing_arg", "fit_box and fit_text are required for fit_box", field_path="$")
+        argv = ["--fit-box", box_str, "--fit-text", fit_text]
+        if fit_font:
+            argv.extend(["--fit-font", fit_font])
+        if fit_style:
+            argv.extend(["--fit-style", fit_style])
+        if fit_an is not None:
+            argv.extend(["--fit-an", str(fit_an)])
+        if fit_fsp is not None:
+            argv.extend(["--fit-fsp", str(fit_fsp)])
+        if play_res:
+            argv.extend(["--play-res", play_res])
+        for fd in font_dirs or []:
+            argv.extend(["--font-dir", fd])
+        return _run_cli("libass_render.py", argv, compact=compact)
     if action == "mpv_probe":
         if not ass_path or not video_path:
             return _err_json("missing_arg", "ass_path and video_path are required for mpv_probe", field_path="$")
@@ -728,6 +855,11 @@ def dispatch_ass_visual(
             argv.extend(["--times", *[str(t) for t in times_sec]])
         if roi_str:
             argv.extend(["--roi", roi_str])
+        tb_str = _coerce_roi_str(target_box)
+        if tb_str:
+            argv.extend(["--target-box", tb_str])
+        if diagnose:
+            argv.append("--diagnose")
         if out_dir:
             argv.extend(["--out-dir", out_dir])
         if font_dirs:
@@ -774,6 +906,11 @@ def dispatch_ass_visual(
         argv.extend(["--zoom", str(zoom)])
     if grid_step:
         argv.extend(["--grid-step", str(grid_step)])
+    tb_str = _coerce_roi_str(target_box)
+    if tb_str:
+        argv.extend(["--target-box", tb_str])
+    if diagnose:
+        argv.append("--diagnose")
     if force:
         argv.append("--force")
     return _run_cli("visual_evidence.py", argv, compact=compact)
@@ -1151,6 +1288,7 @@ def main(argv: list[str] | None = None) -> int:
                 "required_args": [],
                 "optional_flags": ["--list-tools", "--schema", "--compact"],
                 "tools": sorted(TOOL_CATALOG.keys()),
+                "actions_by_tool": {k: v["actions"] for k, v in TOOL_CATALOG.items()},
                 "minimal_example": "python3 scripts/ass_studio_mcp.py --list-tools --compact",
             },
             compact=args.compact,

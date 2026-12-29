@@ -1189,6 +1189,28 @@ def extract_union_silhouette_drawing(shapes: list[dict], simplify_eps: float = 1
     )
 
 
+def _normalize_clip_tag(raw_clip: str) -> str:
+    """Normalize a raw ASS drawing or \\clip/\\iclip string into a valid \\clip(...) / \\iclip(...) tag."""
+    s = (raw_clip or "").strip()
+    if s.startswith("{") and s.endswith("}"):
+        s = s[1:-1].strip()
+    if not s:
+        raise ValueError("Empty --clip-drawing value")
+    m_wrap = re.match(r"^\\(i?clip)\((.*)\)$", s, re.IGNORECASE | re.DOTALL)
+    if m_wrap:
+        tag_name = m_wrap.group(1).lower()
+        body = m_wrap.group(2).strip()
+    else:
+        tag_name = "clip"
+        body = s
+    if not re.match(r"^m\s+[-+]?(?:\d*\.\d+|\d+)", body, re.IGNORECASE):
+        body = f"m {body}"
+    nums = re.findall(r"[-+]?(?:\d*\.\d+|\d+)", body)
+    if len(nums) < 4:
+        raise ValueError(f"Clip drawing must contain at least 2 points (4 numbers), got: {raw_clip!r}")
+    return f"\\{tag_name}({body})"
+
+
 def convert_svg_to_layered_ass(
     svg_source: str,
     scale_x: float = 1.0,
@@ -1205,6 +1227,7 @@ def convert_svg_to_layered_ass(
     black_floor: tuple[int, int, int] | None = None,
     white_floor: tuple[int, int, int] | None = None,
     emit_silhouette: bool = False,
+    clip_tag: str = "",
     style: str = "Sign_3D",
     layer: int = 0,
     start: str = "0:00:00.00",
@@ -1244,6 +1267,7 @@ def convert_svg_to_layered_ass(
         max_waste_ratio=max_waste_ratio,
     )
 
+    norm_clip = _normalize_clip_tag(clip_tag) if clip_tag else ""
     dialogue_lines = []
     for idx, g in enumerate(groups):
         bgr = _rgb_to_ass_bgr(g["rgb"])
@@ -1254,7 +1278,7 @@ def convert_svg_to_layered_ass(
                 bord_tag += f"\\3a&H{g['alpha']:02X}&"
         else:
             bord_tag = "\\bord0"
-        tags = f"{{\\an7\\pos(0,0)\\1c{bgr}{alpha_tag}{bord_tag}\\shad0\\p1}}"
+        tags = f"{{\\an7\\pos(0,0)\\1c{bgr}{alpha_tag}{bord_tag}\\shad0{norm_clip}\\p1}}"
         drawing = " ".join(g["drawings"])
         dialogue_lines.append(
             f"Dialogue: {layer},{start},{end},{style},facet_{idx:03d},0,0,0,,{tags}{drawing}"
@@ -1280,6 +1304,7 @@ def convert_svg_to_layered_ass(
         "raster_budget_status": raster_budget_status,
         "lines": dialogue_lines,
         "silhouette": silhouette,
+        "clip_tag": norm_clip,
         "warnings": warnings,
     }
 
@@ -1307,8 +1332,34 @@ def _format_ass_document(dialogue_lines: list[str], style: str, play_res: str = 
     return "\n".join(header + dialogue_lines) + "\n"
 
 
+def _resolve_svg_clip_tag(args) -> str:
+    raw_clip = (getattr(args, "clip_drawing", None) or "").strip()
+    clip_mask = (getattr(args, "clip_mask", None) or "").strip()
+    if raw_clip and clip_mask:
+        raise ValueError("Pass only one of --clip-drawing or --clip-mask, not both.")
+    if raw_clip:
+        return _normalize_clip_tag(raw_clip)
+    if clip_mask:
+        mres = convert_mask_to_ass(
+            clip_mask,
+            scale_x=args.scale_x,
+            scale_y=args.scale_y,
+            offset_x=args.offset_x,
+            offset_y=args.offset_y,
+            decimals=args.decimals,
+        )
+        return _normalize_clip_tag(mres["drawing"])
+    return ""
+
+
 def svg_to_ass_subcommand(args):
     """Process SVG, stdin ('-'), or batch directory from VectorCraft into ASS drawing, clip, or layered 3D events."""
+    try:
+        clip_tag = _resolve_svg_clip_tag(args)
+    except (ValueError, ImportError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     batch_dir = getattr(args, "batch_dir", None)
     if batch_dir:
         in_dir = Path(batch_dir)
@@ -1353,6 +1404,7 @@ def svg_to_ass_subcommand(args):
                         black_floor=bf,
                         white_floor=wf,
                         emit_silhouette=bool(getattr(args, "emit_silhouette", False)),
+                        clip_tag=clip_tag,
                         style=args.style,
                         layer=getattr(args, "layer", 0),
                         start=args.start,
@@ -1386,7 +1438,7 @@ def svg_to_ass_subcommand(args):
                         normalize_svg=getattr(args, "normalize_svg", False),
                     )
                     pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
-                    line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{res['drawing']}{{\\p0}}"
+                    line = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}{clip_tag}\\p1}}{res['drawing']}{{\\p0}}"
                     out_ass.write_text(
                         _format_ass_document([line], style=args.style, play_res=getattr(args, "play_res", "1920x1080")),
                         encoding="utf-8",
@@ -1439,6 +1491,7 @@ def svg_to_ass_subcommand(args):
                 black_floor=bf,
                 white_floor=wf,
                 emit_silhouette=bool(getattr(args, "emit_silhouette", False)),
+                clip_tag=clip_tag,
                 style=args.style,
                 layer=getattr(args, "layer", 0),
                 start=args.start,
@@ -1476,6 +1529,7 @@ def svg_to_ass_subcommand(args):
                 "total_bbox_area_px2": res["total_bbox_area_px2"],
                 "raster_budget_status": res["raster_budget_status"],
                 "has_silhouette": bool(res["silhouette"]),
+                "has_clip": bool(res["clip_tag"]),
             }, compact=bool(getattr(args, "compact", False)))
         else:
             if res["silhouette"]:
@@ -1508,7 +1562,7 @@ def svg_to_ass_subcommand(args):
         formatted = f"\\iclip({body})"
     elif args.format == "dialogue":
         pos_tag = f"\\pos({args.offset_x},{args.offset_y})" if args.offset_x or args.offset_y else ""
-        formatted = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}\\p1}}{body}{{\\p0}}"
+        formatted = f"Dialogue: 0,{args.start},{args.end},{args.style},,0,0,0,,{{{pos_tag}{clip_tag}\\p1}}{body}{{\\p0}}"
     else:
         formatted = body
 
@@ -2483,9 +2537,10 @@ CRAFT_RECIPES = {
     "occlusion_roto": {
         "title": "Local Foreground Occlusion Mask (EffectCraft SAM 2.1 Roto -> ASS \\iclip)",
         "apps": ["effectcraft"],
+        "pre_cmd": "python3 scripts/object_clip.py discover --frames-dir frames/ --out-dir discover/ --compact",
         "mcp_steps": [
             {"tool": "effectcraft.command_run", "command": "roto.model.select", "args": {"model": "sam2.1-hiera-small"}},
-            {"tool": "effectcraft.command_run", "command": "roto.stroke", "args": {"layer": "<video_layer>", "mode": "foreground", "points": [[640, 360]]}},
+            {"tool": "effectcraft.command_run", "command": "roto.stroke", "args": {"layer": "<video_layer>", "mode": "foreground", "points": "<seed_points_from_object_clip_discover_or_sign_cover_probe>"}},
             {"tool": "effectcraft.command_run", "command": "roto.propagate", "args": {"direction": "both"}},
             {"tool": "effectcraft.command_run", "command": "layer.autoTrace", "args": {"timeSpan": "workArea", "channel": "alpha", "tolerance": 1.5, "minimumArea": 16}},
         ],
@@ -2508,10 +2563,10 @@ CRAFT_RECIPES = {
         "apps": ["vectorcraft"],
         "mcp_steps": [
             {"tool": "vectorcraft.open_file", "args": {"path": "<crop.png>"}},
-            {"tool": "vectorcraft.command_run", "command": "imageTrace.make", "args": {"method": "overlapping", "palette": "Limited", "colors": 12, "ignoreWhite": True}},
+            {"tool": "vectorcraft.command_run", "command": "imageTrace.make", "args": {"params": {"method": "overlapping", "palette": "limited", "colors": 12, "ignoreWhite": True}}},
             {"tool": "vectorcraft.command_run", "command": "recolor.reduce", "args": {"colors": 12}},
-            {"tool": "vectorcraft.command_run", "command": "select.object.hairlineSlivers", "args": {"delete": True}},
-            {"tool": "vectorcraft.command_run", "command": "document.compare", "args": {"referencePath": "<crop.png>"}},
+            {"tool": "vectorcraft.command_run", "command": "object.path.cleanUp", "args": {"hairlineSlivers": True, "strayPoints": True, "unpaintedObjects": True, "emptyTextPaths": True}},
+            {"tool": "vectorcraft.command_run", "command": "document.compare", "args": {"path": "<crop.png>"}},
             {"tool": "vectorcraft.command_run", "command": "clipboard.exportSvg", "args": {}},
         ],
         "bridge_cmd": "python3 scripts/craft_bridge.py svg-to-ass - --mode layered --coalesce local --seam-bord 0.35 --emit-silhouette --out logo.ass --compact",
@@ -2521,7 +2576,7 @@ CRAFT_RECIPES = {
         "title": "Cross-App 3D Sign with Scene Palette & Tracking (VectorCraft -> EffectCraft -> ASS)",
         "apps": ["vectorcraft", "effectcraft"],
         "mcp_steps": [
-            {"tool": "vectorcraft.command_run", "command": "recolor.pickTheme", "args": {"source": "<frame.png>"}},
+            {"tool": "vectorcraft.command_run", "command": "recolor.pickTheme", "args": {"picks": [{"rect": ["<x0>", "<y0>", "<x1>", "<y1>"]}], "colors": 5}},
             {"tool": "vectorcraft.command_run", "command": "effect.apply", "args": {"effect": "threeD.extrude", "params": {"depth": 50, "render": {"mode": "shaded"}, "expandVisibleOnly": True}}},
             {"tool": "vectorcraft.command_run", "command": "effect.expandAppearance", "args": {}},
             {"tool": "effectcraft.command_run", "command": "edit.pasteSvg", "args": {"svg": "<exported_svg>"}},
@@ -2601,17 +2656,55 @@ CRAFT_RECIPES = {
         "qa_gate": "python3 scripts/visual_evidence.py preview-burn ep_clip.ass --video v.mkv --audit-frames 0,12 --roi x,y,w,h --zoom 6 --crop-out qa_6x.png --force --compact",
     },
     "pc_cleanplate_inpaint": {
-        "title": "PhotoCraft Content-Aware Cleanplate -> Static Ridge Suppression & Floor Match",
+        "title": "PhotoCraft Text-Mask Content-Aware Cleanplate -> Static Ridge Suppression & Floor Match",
         "apps": ["photocraft"],
+        "pre_cmd": "python3 scripts/sign_cover.py probe <frame.png> --roi x,y,w,h --out-mask text_mask.png --compact",
         "mcp_steps": [
             {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
-            {"tool": "photocraft.command_run", "command": "select.object", "args": {}},
+            {"tool": "photocraft.command_run", "command": "file.placeEmbedded", "args": {"path": "<text_mask.png>"}},
+            {"tool": "photocraft.command_run", "command": "select.loadLuminosity", "args": {}},
             {"tool": "photocraft.command_run", "command": "select.modify.expand", "args": {"pixels": 3}},
             {"tool": "photocraft.command_run", "command": "edit.contentAwareFill", "args": {}},
             {"tool": "photocraft.doc_export", "args": {"path": "<cleanplate.png>"}},
         ],
         "bridge_cmd": "python3 scripts/object_clip.py segment --frames-dir frames/ --backend diff --clean-plate <cleanplate.png> --lineart-first --clean-ref <cleanplate.png> --recess-px 1.0 --ass ep.ass --output diff_masks.json --force --compact",
         "qa_gate": "python3 scripts/visual_evidence.py mpv-probe ep_clip.ass --video v.mkv --times 1.0 --roi x,y,w,h --compact",
+    },
+    "cleanplate_to_ass_vector": {
+        "title": "Text-Mask Cleanplate -> VectorCraft Layered SVG -> Clipped ASS Vector Patch",
+        "apps": ["photocraft", "vectorcraft"],
+        "pre_cmd": "python3 scripts/sign_cover.py probe <frame.png> --roi x,y,w,h --out-mask text_mask.png --compact",
+        "mcp_steps": [
+            {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
+            {"tool": "photocraft.command_run", "command": "file.placeEmbedded", "args": {"path": "<text_mask.png>"}},
+            {"tool": "photocraft.command_run", "command": "select.loadLuminosity", "args": {}},
+            {"tool": "photocraft.command_run", "command": "select.modify.expand", "args": {"pixels": 3}},
+            {"tool": "photocraft.command_run", "command": "edit.contentAwareFill", "args": {}},
+            {"tool": "photocraft.command_run", "command": "image.crop", "args": {"roi": "<x,y,w,h_from_probe>"}},
+            {"tool": "photocraft.doc_export", "args": {"path": "<cleanplate_crop.png>"}},
+            {"tool": "vectorcraft.open_file", "args": {"path": "<cleanplate_crop.png>"}},
+            {"tool": "vectorcraft.command_run", "command": "imageTrace.make", "args": {"params": {"method": "overlapping", "palette": "limited", "colors": 8, "ignoreWhite": False}}},
+            {"tool": "vectorcraft.command_run", "command": "recolor.reduce", "args": {"colors": 8}},
+            {"tool": "vectorcraft.command_run", "command": "object.path.cleanUp", "args": {"hairlineSlivers": True, "strayPoints": True, "unpaintedObjects": True, "emptyTextPaths": True}},
+            {"tool": "vectorcraft.command_run", "command": "clipboard.exportSvg", "args": {}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py svg-to-ass - --mode layered --seam-bord 0.35 --clip-drawing '<cover_polygon_from_probe>' --out cleanplate_patch.ass --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py preview-burn cleanplate_patch.ass --video <video.mkv> --audit-frames 0 --roi x,y,w,h --diagnose --force --compact",
+    },
+    "pc_delete_fill_cleanplate": {
+        "title": "PhotoCraft Fast Delete-and-Fill Cleanplate + Native Color Sample",
+        "apps": ["photocraft"],
+        "pre_cmd": "python3 scripts/sign_cover.py probe <frame.png> --roi x,y,w,h --out-mask text_mask.png --compact",
+        "mcp_steps": [
+            {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
+            {"tool": "photocraft.command_run", "command": "document.sampleColor", "args": {"x": "<bg_x_from_probe>", "y": "<bg_y_from_probe>"}},
+            {"tool": "photocraft.command_run", "command": "select.colorRange", "args": {}},
+            {"tool": "photocraft.command_run", "command": "select.modify.expand", "args": {"pixels": 2}},
+            {"tool": "photocraft.command_run", "command": "edit.deleteAndFillSelection", "args": {}},
+            {"tool": "photocraft.doc_export", "args": {"path": "<cleanplate.png>"}},
+        ],
+        "bridge_cmd": "python3 scripts/sign_cover.py reconstruct <frame.png> --roi x,y,w,h --cleanplate <cleanplate.png> --mode auto --output cover.ass --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py preview-burn cover.ass --video <video.mkv> --audit-frames 0 --roi x,y,w,h --diagnose --force --compact",
     },
     "ec_object_matte_clip": {
         "title": "EffectCraft ObjectMatte + AutoTrace -> Lineart-First Anime \\iclip + Outline Ribbon",
@@ -2646,14 +2739,46 @@ CRAFT_RECIPES = {
             {"tool": "hikarisub.search_tools", "args": {"group": "visual"}},
             {"tool": "hikarisub.search_tools", "args": {"group": "typeset"}},
             {"tool": "hikarisub.search_tools", "args": {"group": "media"}},
-            {"tool": "hikarisub.visual_sample_frame_color", "args": {"timeMs": 1000, "x": 640, "y": 360}},
-            {"tool": "hikarisub.visual_solve_perspective", "args": {"corners": [[0, 0], [300, 0], [300, 100], [0, 100]]}},
+            {"tool": "hikarisub.visual_sample_frame_color", "args": {"timeMs": "<time_ms>", "x": "<x_from_probe>", "y": "<y_from_probe>"}},
+            {"tool": "hikarisub.visual_solve_perspective", "args": {"corners": "<corners_from_sign_cover_probe>"}},
             {"tool": "hikarisub.typeset_check", "args": {"line": "<line_id>", "target": "<target_png_or_rect>", "text": "<proposed_ass_text>"}},
             {"tool": "hikarisub.document_script", "args": {"script": "// sandboxed JS/TS (doc, tags, time, log) bulk edit after typeset_check passes", "summary": "Apply verified typeset", "dry_run": True}},
-            {"tool": "hikarisub.media_burn_clip", "args": {"startMs": 0, "endMs": 5000}},
+            {"tool": "hikarisub.media_burn_clip", "args": {"startMs": "<start_ms>", "endMs": "<end_ms>"}},
         ],
         "bridge_cmd": "hikarisub compile <in.hss> -o <out.ass> --json",
         "qa_gate": "python3 scripts/studio_pipeline.py deliver-gate <out.ass> --mode auto --strict --compact",
+    },
+    "hikari_auto_typeset": {
+        "title": "HikariSub Zero-Guess Auto Typeset (Ink/Color/BBox/Perspective -> Check -> Script -> Burn)",
+        "apps": ["hikarisub"],
+        "mcp_steps": [
+            {"tool": "hikarisub.search_tools", "args": {"group": "video"}},
+            {"tool": "hikarisub.search_tools", "args": {"group": "visual"}},
+            {"tool": "hikarisub.search_tools", "args": {"group": "typeset"}},
+            {"tool": "hikarisub.search_tools", "args": {"group": "media"}},
+            {"tool": "hikarisub.video_ink_bounds", "args": {"frame": "<frame_idx>", "line": "<line_id>"}},
+            {"tool": "hikarisub.visual_sample_frame_color", "args": {"frame": "<frame_idx>", "x": "<x_from_probe>", "y": "<y_from_probe>"}},
+            {"tool": "hikarisub.visual_measure_text_bbox", "args": {"frame": "<frame_idx>", "text": "<proposed_text>", "style": "<style_name>"}},
+            {"tool": "hikarisub.visual_solve_perspective", "args": {"corners": "<corners_from_sign_cover_probe>"}},
+            {"tool": "hikarisub.typeset_check", "args": {"line": "<line_id>", "target": "<target_rect>", "text": "<proposed_ass_text>"}},
+            {"tool": "hikarisub.document_script", "args": {"script": "// apply verified tags only after typeset_check passes", "summary": "Apply auto-measured typeset", "dry_run": True}},
+            {"tool": "hikarisub.media_burn_clip", "args": {"startMs": "<start_ms>", "endMs": "<end_ms>"}},
+        ],
+        "bridge_cmd": "hikarisub compile <in.hss> -o <out.ass> --json",
+        "qa_gate": "python3 scripts/studio_pipeline.py deliver-gate <out.ass> --mode auto --strict --compact",
+    },
+    "hikari_node_trace_vector": {
+        "title": "HikariSub Native Image Trace -> ASS Vector Drawing / Node-Effect Graph",
+        "apps": ["hikarisub"],
+        "mcp_steps": [
+            {"tool": "hikarisub.search_tools", "args": {"group": "node"}},
+            {"tool": "hikarisub.search_tools", "args": {"group": "effects"}},
+            {"tool": "hikarisub.node_trace_image", "args": {"path": "<crop.png>", "outputMode": "<drawing_or_graph>", "dryRun": True}},
+            {"tool": "hikarisub.effects_preview", "args": {"line": "<graph_line_id>"}},
+            {"tool": "hikarisub.effects_apply", "args": {"line": "<graph_line_id>"}},
+        ],
+        "bridge_cmd": "hikarisub compile <in.hss> -o <out.ass> --json",
+        "qa_gate": "python3 scripts/libass_render.py <out.ass> --times-ms 1000 --png-dir qa_trace/ --compact",
     },
     "hikari_karaoke_fx": {
         "title": "HikariSub Karaoke Onset Snap, Forced Alignment & 47-Node Procedural FX Graph",
@@ -2859,6 +2984,8 @@ def main(argv=None):
     p_svg.add_argument("--black-floor", help="Clamp darks to plate black floor R,G,B or #RRGGBB")
     p_svg.add_argument("--white-floor", help="Clamp highlights to plate white floor R,G,B or #RRGGBB")
     p_svg.add_argument("--emit-silhouette", action="store_true", help="Emit clean single-winding union silhouette Comment for Ink Clip/Contact Shadow")
+    p_svg.add_argument("--clip-drawing", help="Clip output event(s) to an exact ASS polygon/drawing ('m ...' or '\\clip(m ...)')")
+    p_svg.add_argument("--clip-mask", help="Clip output event(s) to contours traced from a binary/alpha PNG mask")
     p_svg.add_argument("--out", help="Write full .ass document to file (or output directory with --batch-dir)")
     p_svg.add_argument("--force", action="store_true", help="Overwrite existing --out file(s)")
     p_svg.add_argument("--play-res", default="1920x1080", help="PlayRes WIDTHxHEIGHT when writing --out (default: 1920x1080)")
