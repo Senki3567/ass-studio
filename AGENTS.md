@@ -1,14 +1,12 @@
 # ASS Studio — Agent Entry Point
 
-Pure-Python ASS/SSA skill for typesetting, karaoke, motion tracking, localization, and QC (no web UI/Node.js).
+Pure-Python ASS/SSA skill: typesetting, tracking, karaoke, localization, QC.
 
 ## Quick Start
 
-1. Read [SKILL.md](SKILL.md) (`<= 16 KB`) for invariants, MCP routing, and `references/` routes (see repo `SETUP.md` for MCP setup).
-2. **MCP-First**: check connected apps (`hikarisub`, `photocraft`, `effectcraft`, `vectorcraft`):
-   - `python3 scripts/craft_bridge.py check --compact`
-   - `python3 scripts/craft_bridge.py recipe list --compact`
-3. See [references/core/cli-reference.md](references/core/cli-reference.md) for CLI flags; prefer `studio_pipeline.py --compact` (`ASS_STUDIO_COMPACT=1`):
+1. Read [SKILL.md](SKILL.md) (`<= 16 KB`) for invariants & routing (`SETUP.md` for MCP).
+2. **MCP/Probe-First**: `craft_bridge.py check --compact` · `recipe list --compact` (27 recipes); probe before authoring (`sign_cover.py`, `libass_render.py --fit-box`, `studio_pipeline.py span-detect`; `ruler-crop` debug only).
+3. Flags: [references/core/cli-reference.md](references/core/cli-reference.md) (`--compact` / `ASS_STUDIO_COMPACT=1`):
    - `python3 scripts/studio_pipeline.py qc <file.ass> --out-dir <dir> --compact`
    - `python3 scripts/studio_pipeline.py visual-qa <file.ass> --video <vid> --frames <f...> --out-dir <dir> --compact`
    - `python3 scripts/studio_pipeline.py series-qc <ep*.ass> --out-dir <dir> --compact`

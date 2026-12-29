@@ -11,13 +11,14 @@ Standard specification for **Tier 2 — User-Guided Vietnamese Diacritic & Glyph
 | **Core Actions** | `plan --profile auto` → `patch --scope sign --save-recipe` → `verify` | Inspect QA sheets → map feedback to `tweak --profile / --set` (4 levels) or `export-svg` → VectorCraft → `--rebuild --verify-sheet` |
 | **Exit Criteria** | `win_locked=True`, `base_px_diff=0`, `collisions=0`, full glyph coverage | Resolves targeted visual flaws without breaking any of the 4 technical invariants |
 
-> If starting directly from an original font without a `recipe.json`, run a quick Tier-1 bootstrap first:
+> If starting directly from an original font without a `recipe.json`, run a quick Tier-1 bootstrap first (use `typesetting_fonts.py detect frame.png --identify` first if the source font family is unknown):
 > ```bash
 > python3 scripts/font_vi_patch.py patch /path/to/orig.ttf --scope sign --text "Câu đích" --profile auto \
 >   --out-font /path/to/Fonts/Orig_VI.ttf --save-recipe /path/to/Fonts/sign_recipe.json
 > python3 scripts/font_vi_patch.py verify /path/to/orig.ttf /path/to/Fonts/Orig_VI.ttf \
->   --text "Câu đích" --out-sheet /path/to/qa_v0.png --out-bord4 /path/to/qa_v0_bord4.png
+>   --text "Câu đích" --out-sheet /path/to/qa_v0.png --out-bord4 /path/to/qa_v0_bord4.png --compact
 > ```
+> `verify` emits additive **`diacritic_metrics`** (`[{char, base_to_mark_gap_upm, mark_to_tone_gap_upm, mark_vs_stem_stroke_ratio, right_clearance_upm, slant_delta_deg}]`) computed from actual `fontTools` contours / rendered alpha bbox so Level 1–3 `tweak` edits use **exact measured UPM deltas** instead of guessing from screenshots.
 
 ## 2. Hard Technical Invariants (Never Break During `tweak`)
 1. **Locked Vertical Metrics (`OS/2.usWinAscent/Descent`, `hhea`)**: Never expand vertical bounds because `libass` derives `\fs` scaling from `usWinAscent + usWinDescent`.
@@ -26,7 +27,7 @@ Standard specification for **Tier 2 — User-Guided Vietnamese Diacritic & Glyph
 
 ## 3. 4-Level Refinement Loop (`tweak`)
 
-Always open `qa_sheet.png` & `qa_bord4.png` via `read_file` before tweaking, escalating from coarse to fine:
+Always read **`diacritic_metrics`** from `verify --compact` JSON AND open `qa_sheet.png` & `qa_bord4.png` via `read_file` before tweaking (size adjustments from measured `base_to_mark_gap_upm`, `mark_to_tone_gap_upm`, `mark_vs_stem_stroke_ratio`, `right_clearance_upm`, and `slant_delta_deg`, never blind UPM guesses), escalating from coarse to fine:
 
 ### Level 1 — Switch M7.1 Profile or Global Parameters (`--profile`, `--set`)
 List all 11 profiles with `python3 scripts/font_vi_patch.py --list-profiles` (`auto`, `standard_sans`, `high_contrast_serif`, `script_italic`, `condensed_narrow`, `wide_heavy_display`, `hollow_outline`, `distressed_textured`, `allcaps_compact`, `hairline_light`, `angular_pixel_display`).

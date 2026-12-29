@@ -6,16 +6,11 @@ This guide complements decision-making in [visual-reasoning.md](visual-reasoning
 
 ## 0. Native MCP Tracking & Verification Escalation
 
-Match the tracking engine to the shot's true degrees of freedom instead of hand-coding trackers or forcing planar homographies onto every shot (pull exact command sequences via `python3 scripts/craft_bridge.py recipe <task> --compact`):
-
-| Shot Motion Class | Optimal Native MCP Route | Bridge / Verification Handoff |
-|---|---|---|
-| **Static perspective board / simple 2D plane** | **HikariSub** (`hikari_typeset_verify`: `visual_solve_perspective`, `typeset_perspective`) | Atomic `typeset_check` → `document_apply` → `media_burn_clip` (no need to open a compositor). |
-| **Rigid 4-corner planar board under camera motion** | **EffectCraft** (`perspective_track`: `track.motion` / `track.mask` corner-pin) | `craft_bridge.py extract-cornerpin` (or `motion_fit.py` CSV when headless) → inject via **HikariSub** `motion_apply_tracking`. |
-| **3D camera dolly / orbit with depth parallax** | **EffectCraft** (`ec_camera_3d_solve`: `track.camera`) or Blender camera track | `craft_bridge.py extract-keyframes` → verify residual spread across depths before emitting ASS 3D / baked shapes. |
-| **Non-rigid / bending paper / swaying cloth** | **EffectCraft** (`ec_puppet_warp_rig`: `puppet.*` + `paths.pointsFollowNulls`) | Never force a single planar homography when regional residuals bend; use puppet/null rig or `surface_warp.py` ([non-rigid-surface-warp.md](non-rigid-surface-warp.md)). |
-| **Foreground anime character passing over tracked sign** | **EffectCraft** (`ec_object_matte_clip`) or **PhotoCraft** (`pc_subject_clip`) → **Lineart-First `C(s)`** | Keep occluder track completely separate from plane `H`; lock ink centerline via `object_clip.py segment --lineart-first --recess-px 1.0` ([fbf-object-clip.md](fbf-object-clip.md)). |
-| **Pre-batch Photometric & Geometry Lock** | **EffectCraft** (`scopes.analyze` + ~700ms GPU `render_frame`) · **HikariSub** (`typeset_check`) | Run `craft_bridge.py render-compare` (Dual-Diff against `libass`) on start/mid/extrema before batch-emitting FBF lines. |
+Match the tracking engine to the shot's true DOF (fetch command chains via `craft_bridge.py recipe <task> --compact`; full MCP routing lives in [craft-apps-integration.md](craft-apps-integration.md) and [hikarisub-integration.md](hikarisub-integration.md)):
+- **Static / 4-corner planar**: HikariSub `hikari_auto_typeset` (`visual_solve_perspective`) or `sign_cover.py probe` (`quad_corners`) → `motion_studio.py quad-to-ass3d`; moving rigid plane → EffectCraft `perspective_track` (`extract-cornerpin`) or headless `motion_track.py --emit-ass tracked.ass --ass-mode auto`.
+- **3D parallax / non-rigid**: EffectCraft `ec_camera_3d_solve` (`track.camera`) or `ec_puppet_warp_rig` (`puppet.*`) / `surface_warp.py` ([non-rigid-surface-warp.md](non-rigid-surface-warp.md)).
+- **Foreground anime occluder**: keep completely separate from plane `H` → coarse prior + `object_clip.py --lineart-first --recess-px 1.0` ([fbf-object-clip.md](fbf-object-clip.md)).
+- **Pre-batch verification**: EffectCraft `scopes.analyze` + `render-compare` Dual-Diff, plus `preview-burn --diagnose --target-box ...` before emitting FBF.
 
 ## 1. Establish What Must Stay Fixed Relative to What
 

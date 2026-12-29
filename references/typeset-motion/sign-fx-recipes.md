@@ -2,10 +2,10 @@
 
 Read after [typesetting-tracking.md](typesetting-tracking.md) when a sign needs multiple layers, masks, gradients, blur, or deformation. Prototype a short span on raw footage and keep text/font/shape sources editable. [Phos: Blur and Glow](https://phoscity.github.io/Phos-Fansubbing-Guide/Typesetting/Blur%20and%20Glow/) and [Masking](https://phoscity.github.io/Phos-Fansubbing-Guide/Typesetting/Masking/) cover foundational building blocks; layer counts and strengths are per-shot visual choices, never universal presets.
 
-> **Quick Decision Matrix (Agent-First)**:
-> - **Static sign / flat or mild gradient background**: Use `visual_evidence.py ruler-crop --points "..."` to sample exact coordinates and multi-point ASS `&HBBGGRR&` colors, then author 1–4 clean ASS lines (`\p1` soft `\blur` cover patch + text)—**skip** heavy engines.
-> - **Textured background / multi-layer FX / multi-frame repetition**: Combine DepCtrl primitives (`motion_studio.py magic-gradient`, `double-border`, `extrude-3d`, `shape_ops.py`) with Agent aesthetic refinement.
-> - **Mandatory Acceptance Gate**: After every ASS edit, run `visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png --force --compact` to visually verify cover-patch edges, `\blur`, and mid-fade frames.
+> **Quick Decision Matrix (Probe-First & MCP-First)**:
+> - **Static sign / flat, gradient, or textured background**: Run `sign_cover.py probe f.png --roi x,y,w,h --out-mask text_mask.png --compact` (extracts `text_bbox`, `quad_corners`, `source_typography`, `estimated_blur`, OLS `background_model`) → `sign_cover.py reconstruct f.png --roi x,y,w,h --mode auto --output cover.ass --compact` (auto-routes `flat` / `gradient` / `vector-patch`), or `hikarisub` `visual_sample_frame_color` + `video_ink_bounds`. Size text via `libass_render.py --fit-box`, match footage blur via `blur_match.py`, detect font via `typesetting_fonts.py detect`, and match Rec.709 floors via `sdf_matcap.py sample-floor`/`floor-clamp`. Keep `ruler-crop` strictly as a **debug fallback**.
+> - **Textured background / vector cleanplate / multi-layer FX**: Use `craft_bridge.py recipe cleanplate_to_ass_vector --compact` (or `pc_delete_fill_cleanplate` / `hikari_node_trace_vector`), `craft_bridge.py svg-to-ass --clip-drawing "m ..."`, and DepCtrl primitives (`motion_studio.py magic-gradient`, `double-border`, `extrude-3d`, `shape_ops.py`).
+> - **Mandatory Acceptance Gate**: After every ASS edit, run `visual_evidence.py preview-burn ep.ass --video v.mkv --audit-frames ... --roi x,y,w,h --target-box x,y,w,h --diagnose --zoom 2 --crop-out qa_2x.png --force --compact` to verify numeric `seam_delta_rgb`/`leak_pixels`/`ink_bbox_delta` AND visually inspect cover-patch edges, `\blur`, and mid-fade frames.
 
 | Visual Goal | Candidate Structure | Commonly Missed Check |
 |---|---|---|

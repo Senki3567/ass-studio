@@ -3,7 +3,7 @@
 **HikariSub** (`hikarisub`, verified `0.1.0-rc.5`) is a native Rust subtitle IDE with **172 MCP operations**, **47 procedural node-effect nodes**, an integrated **Aegisub Lua/MoonScript Automation host** (`a-mo.Aegisub-Motion`, `Yutils`, `SubInspector`, `gradient-factory`, `BezierToText`, `DependencyControl`), `.hss` (HikariSub Source) authoring, and headless CLI subcommands (`compile`, `convert`, `mux`).
 
 > **Core Rule — Always Use Optimal Native Tools Over Manual Glue**:
-> Whenever `hikarisub` MCP (or `/usr/bin/hikarisub` CLI) is available, leverage its native subtitle engine for live color/bbox/perspective probing, single-line render verification (`typeset.check`), karaoke onset snapping & forced alignment (`karaoke.*`, `align.run`), 47-node procedural FX (`effects.*`), Aegisub Lua macros (`automation.run_macro`), timing/font/QC hygiene, and atomic Matroska muxing (`mux.*`) instead of writing throwaway Python/FFmpeg glue.
+> Whenever `hikarisub` MCP (or `/usr/bin/hikarisub` CLI) is available, leverage its native subtitle engine for live color/bbox/perspective probing (`visual.*`, `video.{colours,ink_bounds}`), single-line render verification (`typeset.check`), vector tracing (`node.trace_image`), karaoke onset snapping & forced alignment (`karaoke.*`, `align.run`), 47-node procedural FX (`effects.*`), Aegisub Lua macros (`automation.{macros,run}`; `run_macro` is plugins-only), timing/font/QC hygiene, and atomic Matroska muxing (`mux.*`) instead of writing throwaway Python/FFmpeg glue.
 
 ---
 
@@ -46,7 +46,7 @@ Register `hikarisub` in your agent's MCP config (`mcp_config.json` / `.mcp.json`
 | **Live Typesetting & Atomic Render-Check** | `typeset.perspective` · `typeset.clip` · `typeset.drawing` · `typeset.shift` · `typeset.hydra` · `typeset.check` · `typeset.apply` · `media.burn_clip` | `typeset.check` renders a proposed line on its exact frame and diffs ink against target *before* committing; `typeset.apply` commits only when all lines pass as one atomic undo step; `media.burn_clip` hardsubs bounded preview clips using HikariSub's exact `libass` stack. |
 | **Motion Tracking & Vector/Node FX** | `motion.inspect` · `motion.apply_tracking` · `node.trace_image` · `effects.graphs` · `effects.edit` · `effects.preview` · `effects.save` · `effects.apply` | Applies 2D & 4-point perspective tracks frame-by-frame; traces workspace images into ASS drawings or 47-node procedural FX graphs (`units.frames`, `units.clip_gradient`, `units.particles`, `units.texture_levels`, `units.highlights`) with dry-run preview before apply. |
 | **Karaoke, Audio & Forced Alignment** | `karaoke.split` · `karaoke.time` · `karaoke.onsets` · `karaoke.snap` · `karaoke.kanji` · `karaoke.furigana` · `karaoke.check` · `karaoke.template_preview` · `karaoke.apply_template` · `karaoke.align` · `align.run` · `audio.peaks` · `audio.silence_segments` · `japanese.tokenize` | Snaps `\k` syllables directly to vocal onsets, runs WhisperX/MFA forced alignment off the UI thread, previews/applies karaoke templates, and validates unclosed tags / duration mismatches in one step. |
-| **Aegisub Lua / MoonScript Macros** | `automation.macros` · `automation.run_macro` · `automation.run` | Executes installed Aegisub scripts (`a-mo.Aegisub-Motion`, `gradient-factory`, `BezierToText`, `fsp-to-pos`, `SubInspector`, `Yutils`) as undoable transactions without needing legacy Aegisub GUI. |
+| **Aegisub Lua / MoonScript Macros** | `automation.macros` · `automation.run` (`automation.run_macro` is plugins-only) | Executes installed Aegisub scripts (`a-mo.Aegisub-Motion`, `gradient-factory`, `BezierToText`, `fsp-to-pos`, `SubInspector`, `Yutils`) as undoable transactions without needing legacy Aegisub GUI. |
 | **Timing Hygiene** | `timing.snap_to_keyframes` · `timing.fix_overlaps` · `timing.apply_lead` · `video.keyframes` · `video.set_keyframes` | Keyframe snapping, overlap resolution, and lead-in/out applied atomically with full undo history. |
 | **Font Management & QC** | `fonts.list` · `fonts.audit` · `fonts.check_coverage` · `fonts.search` · `fonts.collect` · `fonts.attach` · `qc.audit` · `problems.list` · `problems.fix` · `spelling.check` · `grammar.check` | Instant glyph-coverage audit, missing-font report, confined project font collection, and deterministic CPS/CPL/tag/overlap QC. |
 | **Resampling, Diff & Atomic Mux** | `document.resample` · `document.compare` · `document.export` · `hss.inspect` · `hss.check` · `hss.patch` · `mux.plan` · `mux.cut` · `mux.run` | Resamples PlayRes/borders/YCbCr matrix cleanly; `mux.plan` dry-runs `mkvmerge` argv + collected fonts; `mux.cut` cuts lossless preview segments; `mux.run` writes atomic Matroska outputs. |
@@ -56,13 +56,13 @@ Register `hikarisub` in your agent's MCP config (`mcp_config.json` / `.mcp.json`
 ## 3. Verified Recipes (Zero-Token-Bloat Lookup)
 
 Pull exact step-by-step sequences via `craft_bridge.py recipe <task> --compact` (or MCP `ass_motion(action="craft_recipe")`):
+- `hikari_auto_typeset`: `video.ink_bounds` / `visual.sample_frame_color` / `visual.measure_text_bbox` / `visual.solve_perspective` → `typeset.check` → `document.script` → `media.burn_clip` (zero hardcoded coords).
 - `hikari_typeset_verify`: `visual.sample_frame_color` + `visual.solve_perspective` → `typeset.check` → `typeset.apply` → `media.burn_clip` → `deliver-gate`.
+- `hikari_node_trace_vector`: `node.trace_image` → `effects.preview`/`apply` → `typeset.check`.
 - `hikari_karaoke_fx`: `karaoke.split`/`onsets`/`snap` (or `align.run`) → `effects.preview`/`apply` → `karaoke.check` → `kfx_inspect.py`.
 - `hikari_timing_qc_mux`: `timing.snap_to_keyframes`/`fix_overlaps` → `fonts.audit`/`collect` → `qc.audit` → `mux.plan`/`mux.run` → `font_pack.py mux-preflight`.
 
-### Cross-App Synergy (`ArtCraft Suite + HikariSub + ASS Studio`)
-1. **Complex Anime Logo + Character Occlusion**: Design/polish vector logo in **VectorCraft** → cut coarse subject prior in **PhotoCraft** (`select.subject` + `refineEdge`) or **EffectCraft** (`objectMatte.*` / `roto.*`) → lock onto anime ink centerline `C(s)` via `object_clip.py --lineart-first --recess-px 1.0 --emit-outline-ribbon` → verify ink alignment, resample, collect fonts, and hardsub preview clip in **HikariSub** (`typeset.check` + `media.burn_clip` + `mux.plan`).
-2. **Tracked 3D Sign**: Model in **VectorCraft** (`effect.apply` `threeD.extrude`) → track/calibrate in **EffectCraft** (`track.motion`, `scopes.analyze`) → inject & render-verify in **HikariSub** (`motion_apply_tracking` / `typeset_check` after `search_tools`).
+For cross-app synergy playbooks (`VectorCraft` / `PhotoCraft` / `EffectCraft` + `HikariSub` + `Lineart-First C(s)`), see [craft-apps-integration.md](craft-apps-integration.md#cross-app-production-playbooks).
 
 ---
 

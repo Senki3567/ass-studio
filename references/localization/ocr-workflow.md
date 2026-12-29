@@ -4,7 +4,7 @@
 
 | Task Scope | Recommended Strategy | Mandatory Acceptance Check |
 |---|---|---|
-| **1–5 isolated cues/signs or a few `[UNCERTAIN]` frames** | Extract only the target frames (`video_frames.py` + `visual_evidence.py ruler-crop`) and let the Agent read directly from real pixels — do **not** spin up a heavy batch manifest | Verify every character against the raw crop; keep verbatim wording, never infer from EN |
+| **1–5 isolated cues/signs or a few `[UNCERTAIN]` frames** | Extract only the target frames (`video_frames.py`, optional ROI crop via `ruler-crop` for visual inspection only) and let the Agent read verbatim text directly from real pixels — do **not** spin up a heavy batch manifest | Verify every character against the raw crop; keep verbatim wording, never infer from EN |
 | **Full episode / multi-episode long hardsub** | Run `scripts/ocr_worker.py` (`preflight` → `batch-extract` → Gemini OCR/rescue → checkpoint resume) for repetitive hundreds of cues; Agent handles semantic PR and reviews `[UNCERTAIN]` cues in `review_report.json` | Check coverage/provenance + inspect `[UNCERTAIN]` on real frames + `ass_tools.py compare` |
 
 ## 1. Invariants

@@ -2,7 +2,7 @@
 
 ## Quick-Start (First 40 Lines Suffice to Run)
 
-> **Agent-First Rule**: Static or simple occluders (1–3 static hair strands, wall edge) → run `visual_evidence.py ruler-crop --zoom 3` to read coordinates and author a clean 5–15 vertex `\iclip` directly (never vectorize jagged raster masks). **Anime character occluders** → ALWAYS exploit closed anime ink/colored lineart via **Lineart-First Single-Source `C(s)`** (`--lineart-first --recess-px 1.0`, plus `--emit-outline-ribbon` when AA halo or cut overlap needs a color-matched shape outline overlay). Leverage **PhotoCraft** (`select.subject` + `select.refineEdge` + `filter.stylize.findEdges`) or **EffectCraft** (`objectMatte.*` / `roto.*` + `layer.autoTrace`) upstream whenever connected! For detailed flags → `object_clip.py <subcmd> --schema --compact`.
+> **Agent-First Rule**: Static or simple occluders (wall edge, stationary strand) → run `sign_cover.py snap-mask frame.png --roi x,y,w,h --side right --mode iclip --recess-px 0.8 --max-vertices 16 --compact` (or `photocraft` `select.toWorkPath` / `vectorcraft`; keep `ruler-crop` strictly as a debug fallback—never vectorize jagged raster masks). **Anime character occluders** → ALWAYS use **Lineart-First Single-Source `C(s)`** (`--lineart-first --recess-px 1.0 --emit-outline-ribbon`, invariants in `SKILL.md` §3) fed by coarse priors from **PhotoCraft**/**EffectCraft** ([craft-apps-integration.md](craft-apps-integration.md)). For detailed flags → `object_clip.py <subcmd> --schema --compact`.
 
 ```bash
 # 1. Probe local backends + auto-propose subjects (Set-of-Mark M1..Mk):
@@ -30,7 +30,7 @@ python3 scripts/visual_evidence.py preview-burn ep_clip.ass --video v.mkv --audi
 `object_clip.py` is **not a 1-click perfection button**. Scripts automate repetitive, time-consuming work (frame extraction, cadence anti-boiling, multi-frame contour tracking, centisecond FBF injection), while **scene observation, geometric judgment, and method selection remain with the Agent**:
 
 1. **Inspect the Scene Before Choosing a Cut Method**:
-   - **Static or simple anime geometry** (1–3 pointed hair strands, wall edge, doorframe, stationary shoulder): **DO NOT** run coarse raster segmentation and vectorize a jagged 40+ vertex polygon. Run `visual_evidence.py ruler-crop frame.png --roi x,y,w,h --zoom 3 --points "..." --output ruler.png --force --compact` to read exact boundary coordinates and ASS colors, then author a crisp 5–15 command `m/l/b` Bézier `\iclip` directly—razor sharp, lightweight, zero stair-stepping.
+   - **Static or simple anime geometry** (1–3 pointed hair strands, wall edge, doorframe, stationary shoulder): **DO NOT** run coarse raster segmentation and vectorize a jagged 40+ vertex polygon. Run `sign_cover.py snap-mask frame.png --roi x,y,w,h --seed x,y --mode iclip --recess-px 0.8 --max-vertices 16 --compact` (or `photocraft` `select.toWorkPath` / `vectorcraft` Bézier; use `ruler-crop` only to debug a discrepancy).
    - **Moving cel-shaded occluders** (swaying hair, waving hand across many frames): Use the script for FBF repetition, always enabling `--smooth-contour 1.8` (or `2.0–2.5`) + `--vector-backend bezier --p-scale 4` + `--cadence-dedup` to suppress pixel stair-stepping; prefer `color` + `--include-outline` + `--morph-close` over `diff` when 1px background jitter causes black speckles along edges.
 2. **Never Trust `IoU` or `quality_gate = PASS` Blindly**:
    - A mask with `IoU = 0.90+` can still be **jagged, aliased, or leak original text specks** when actually burned by `libass`.
@@ -190,9 +190,7 @@ python3 scripts/object_clip.py qa --masks clip_masks.json --frames-dir frames/ -
 ```
 
 ### Upstream MCP Leverage for Prior Masks & Cleanplates
-- **PhotoCraft MCP** (`craft_bridge.py recipe pc_subject_clip` / `pc_cleanplate_inpaint`): `select.subject` → `select.refineEdge` → `select.modify.contract` for clean keyframe priors; `edit.contentAwareFill` for `--clean-ref` cleanplates.
-- **EffectCraft MCP** (`craft_bridge.py recipe ec_object_matte_clip` / `occlusion_roto`): `objectMatte.apply`/`propagate` or `roto.*` → `layer.autoTrace` for temporal video priors; `layer.newContentAwareFill` for moving-camera cleanplates.
-- **VectorCraft MCP**: polish any stubborn keyframe vector contours cleanly before bridging back via `craft_bridge.py svg-to-ass`.
+See single-source-of-truth recipes in [craft-apps-integration.md](craft-apps-integration.md) (`pc_subject_clip`, `pc_cleanplate_inpaint`, `pc_delete_fill_cleanplate`, `ec_object_matte_clip`, `occlusion_roto`, `cleanplate_to_ass_vector`, `vc_clip_offset_ribbon`).
 
 ---
 

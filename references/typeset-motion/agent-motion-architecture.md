@@ -10,7 +10,7 @@ Do not force every sign or motion through full 4-step RE + `scene.json` + FBF co
 
 | Scene Complexity | Recommended Minimal Strategy | Mandatory Acceptance Gate |
 |---|---|---|
-| **Static / mild linear motion** (stationary sign, `\move`, `\fad`, 1–2 `\t` segments) | Use `visual_evidence.py ruler-crop` to read coordinates/colors → author 1–5 clean ASS lines directly; **do not** build a `motion_graph` or bake FBF | `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
+| **Static / mild linear motion** (stationary sign, `\move`, `\fad`, 1–2 `\t` segments) | Run `sign_cover.py probe`/`reconstruct` + `libass_render.py --fit-box` (or HikariSub `hikari_auto_typeset`); keep `ruler-crop` as debug fallback only — **do not** build a `motion_graph` or bake FBF | `preview-burn --diagnose --target-box ... --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
 | **Clear planar pan/zoom/rotation** (multi-frame trajectory lock) | `motion_track.py` (Layer C) → `motion_studio.py probe`/`compile` for multi-frame repetition; Agent manually refines anchor, paint-over color, and cut boundaries | Inspect `qa_2x.png` at start/mid/end + velocity extrema |
 | **Multi-phase / 3D perspective / non-linear / multi-layer KFX** | Run the full 4-Role Loop + Declarative Motion IR + Coordinate Descent below | `studio_pipeline.py visual-qa` + `preview-burn --roi --zoom 2` across all 5 Perceptual Critic axes |
 

@@ -45,7 +45,7 @@ python3 scripts/surface_warp.py spline-fbf spec.json --override-frames delta.jso
 
 > **Agent-First Balance & Scoped Automation**:
 > - Use deterministic CLI tools (`auto-ribbon`, `mesh-track`) for **repetitive multi-frame mechanics** (`1s/2s/3s` cadence dedup, per-frame ribbon/grid extraction, height regularization, contact-sheet rendering)—**never** treat them as a 1-click black box.
-> - **Agent owns decisions & exceptions**: inspect the scene first with `visual_evidence.py ruler-crop` to pick the simplest model (never force soft-cloth ribbon onto a flat 2D pan/zoom board); choose line breaks (`\N`), textured paint-over colors, `\blur`, and split segments at whip/cut jumps (`whip_jump_frames`); always inspect 2× `libass` burn-in renders instead of trusting `quality_gate = PASS`.
+> - **Agent owns decisions & exceptions**: run `surface_warp.py diagnose` + `sign_cover.py probe` / `studio_pipeline.py span-detect` first to pick the simplest model (keep `ruler-crop` as a debug fallback only; never force soft-cloth ribbon onto a flat 2D pan/zoom board); choose line breaks (`\N`), textured paint-over colors, `\blur`, and split segments at whip/cut jumps (`whip_jump_frames`); always inspect numeric `preview-burn --diagnose` + 2× `libass` burn-in renders instead of trusting `quality_gate = PASS`.
 
 ---
 

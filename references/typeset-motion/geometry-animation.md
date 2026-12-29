@@ -6,7 +6,7 @@ Read this when trimming outlines against clips, converting fonts to drawings, tr
 
 | Geometry / Animation Type | Recommended Minimal Strategy | Mandatory Acceptance Gate |
 |---|---|---|
-| **Static simple frames/patches/cuts** (4–15 vertices: rectangular board, wall corner, static hair strand) | Measure coordinates via `visual_evidence.py ruler-crop` → author clean `\p1`/`\clip`/`\iclip` directly (5–15 `m/l/b` commands); **avoid** rasterizing into jagged contours | `preview-burn --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
+| **Static simple frames/patches/cuts** (rectangular board, wall corner, static hair strand) | Run `sign_cover.py probe` / `reconstruct` (cover) or `sign_cover.py snap-mask --mode iclip` (occluder edge), or native `photocraft` `select.toWorkPath` / `vectorcraft` / `hikarisub` `node.trace_image` (`ruler-crop` = debug fallback only) | `preview-burn --diagnose --audit-frames ... --roi x,y,w,h --zoom 2 --crop-out qa_2x.png` |
 | **Analytical transforms / Booleans on glyphs or SVG** | Use `shape_ops.py` (`boolean`, `offset`, `stroke-to-outline`) or `craft_bridge.py svg-to-ass`; normalize origin to `[0..w]×[0..h]` for `\an5` | Inspect `qa_2x.png` at Vietnamese diacritics, counters, and cut seams |
 | **Multi-phase animations / long FBF** | Compile via `motion_studio.py compile` (absolute PTS clock, CFR midpoint boundaries) instead of copy-pasting `\t`/`\fad` | `seam-check` at phase boundaries + `qa_2x.png` at start/mid/end |
 

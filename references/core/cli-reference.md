@@ -8,11 +8,13 @@
 |---|---|
 | **Single / Multi-Episode QC** | `python3 scripts/studio_pipeline.py qc ep.ass --font-dir Fonts/ --out-dir qc/ --compact` |
 | **1-Command Delivery Gate** | `python3 scripts/studio_pipeline.py deliver-gate sign.ass --mode auto --output-profile candidate-file --strict --compact` (or `--output-profile paste-snippet --paste-out paste.txt`) |
-| **1-Command Pre-Typeset Sign Probe** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` |
+| **1-Shot Sign Cover Probe / Reconstruct / Snap-Mask** | `python3 scripts/sign_cover.py probe f.png --roi x,y,w,h --out-mask m.png --compact` · `reconstruct f.png --roi x,y,w,h --mode auto --output cover.ass --compact` · `snap-mask f.png --roi x,y,w,h --side right --mode iclip --compact` |
+| **1-Command Pre-Typeset Sign & Span Probe** | `python3 scripts/studio_pipeline.py sign-probe --video v.mkv --frames 100 120 140 --roi x,y,w,h --out-dir probe/ --compact` · `span-detect --video v.mkv --start-s 10 --end-s 15 --roi x,y,w,h --compact` |
+| **Exact Text Fit-Box (`\fs`/`\fsp` Binary Search)** | `python3 scripts/libass_render.py --fit-box x,y,w,h --fit-text "Câu đích" --fit-font "Arial" --fit-an 5 --fit-fsp auto --play-res 1920x1080 --compact` |
 | **Visual QA (Render + 2×)** | `python3 scripts/studio_pipeline.py visual-qa ep.ass --video v.mkv --frames 120 145 --out-dir vqa/ --compact` |
-| **Coordinate & ASS Color / mpv Probe** | `python3 scripts/visual_evidence.py ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` · `python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi x,y,w,h --compact` |
+| **Numeric Burn Diagnostics / mpv Probe (`ruler-crop` = debug only)** | `python3 scripts/visual_evidence.py mpv-probe ep.ass --video v.mkv --times 12.5 --roi x,y,w,h --target-box x,y,w,h --diagnose --compact` · debug fallback: `ruler-crop f.png --roi x,y,w,h --zoom 3 --points "x1,y1" --output r.png --force --compact` |
 | **Style Torture & FBF/Fold Audit** | `python3 scripts/ass_tools.py style-torture sign.ass --verify-render --strict --compact` · `python3 scripts/ass_tools.py fbf-audit sign.ass --fps 23.976 --strict --compact` |
-| **Burn QA Tier 1 → Tier 2** | `python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi x,y,w,h --all-unique-sheet qa.png --force --compact` (then 2× zoom on `suspect_frames` only: `--audit-frames 57,102 --zoom 2 --crop-out zoom2x.png`) |
+| **Burn QA Tier 1 → Tier 2 (+ Numeric Diagnostics)** | `python3 scripts/visual_evidence.py preview-burn ep.ass --video v.mkv --roi x,y,w,h --target-box x,y,w,h --diagnose --all-unique-sheet qa.png --force --compact` (then 2× zoom on `suspect_frames` only: `--audit-frames 57,102 --zoom 2 --crop-out zoom2x.png`) |
 | **Hybrid 85/15 Surface Warp** | `surface_warp.py auto-ribbon --export-spline prop.json --select-keyframes` → `surface_warp.py spline-fbf spec.json --output-ass cand.ass --compact` → patch 2–5 frames via `--override-frames delta.json` |
 | **FBF Occlusion Masking (`\iclip`)** | `object_clip.py discover` → `object_clip.py segment --backend auto|onnx|color` → `object_clip.py apply --mode iclip` |
 | **Font Matching & VI Patching** | `font_db.py match-font orig.ttf --text "Câu đích"` · `font_vi_patch.py patch base.ttf --out patched.ttf` |
@@ -31,7 +33,7 @@
 | Layer | Role for the Agent | Primary Entry-Point Scripts |
 |---|---|---|
 | **Layer D — Orchestrators & Bridges** | 1-shot high-level gates (prefer first) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
-| **Layer A — Visual & Measurement Primitives** | Fast *view, coordinate/color probe, blur match, 2× burn-in / all-unique-sheet* inspection | `video_frames.py`, `visual_evidence.py`, `blur_match.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
+| **Layer A — Visual & Measurement Primitives** | Deterministic *cover probe/reconstruct/snap-mask, fit-box, blur match, numeric burn diagnostics, 2× burn-in / all-unique-sheet* inspection | `sign_cover.py`, `video_frames.py`, `visual_evidence.py`, `blur_match.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
 | **Layer B — ASS & Geometry Core Primitives** | Hash-locked `.ass` structure ops & pure vector math | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py`, `sdf_matcap.py` |
 | **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `audio_timing.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
 
@@ -71,8 +73,11 @@ python3 scripts/studio_pipeline.py series-qc /path/to/ep01.ass /path/to/ep02.ass
 python3 scripts/studio_pipeline.py organize /path/to/ep.ass \
   --output /path/to/ep.organized.ass --nest-subgroups --lint --compact
 
-# 5. 6-Mega-Tool MCP server (ass_qc, ass_edit, ass_visual [+ruler_crop/+preview_burn 2x/+mpv_probe/+sign_probe], ass_motion, ass_font, ass_colab)
+# 5. 6-Mega-Tool MCP server (ass_qc [+span_detect], ass_edit, ass_visual [+cover_probe/+cover_reconstruct/+snap_mask/+fit_box/+preview_burn/+mpv_probe], ass_motion [27 recipes], ass_font, ass_colab)
 python3 scripts/ass_studio_mcp.py --list-tools --compact
+
+# 5b. Single-pass bounded-memory span, fade, flash, cut & cadence detection
+python3 scripts/studio_pipeline.py span-detect --video /path/to/video.mkv --start-s 10.0 --end-s 15.0 --roi 100,80,400,200 --diff-thresh 2.5 --flash-luma-jump 45.0 --compact
 
 # 6. Quota-controlled Colab GPU offload
 python3 scripts/colab_bridge.py status --usage --compact
@@ -90,13 +95,18 @@ python3 scripts/studio_check.py --probe --compact
 # Exact 0-based frame extraction + frames.json manifest (auto HDR tone-mapping with --tonemap auto)
 python3 scripts/video_frames.py /path/to/video.mkv --frames 0 24 48 --tonemap auto --output /path/to/frames --compact
 
-# [Agent-First] Zoomed ROI + native coordinate grid + ASS &HBBGGRR& color sampling for direct clean vector/ASS authoring
+# [Primary] 1-shot deterministic sign cover probe (text bbox, quad_corners, fill/border/blur, background OLS model & optional mask PNG)
+python3 scripts/sign_cover.py probe /path/to/frames/frame_000000.png --roi 1475,0,175,270 --play-res 1920x1080 --pad-px 4 --out-mask /path/to/text_mask.png --force --compact
+python3 scripts/sign_cover.py reconstruct /path/to/frames/frame_000000.png --roi 1475,0,175,270 --mode auto --colors 8 --seam-bord 0.35 --play-res 1920x1080 --output /path/to/cover.ass --force --compact
+python3 scripts/sign_cover.py snap-mask /path/to/frames/frame_000000.png --roi 1475,0,175,270 --side right --mode iclip --recess-px 0.8 --max-vertices 16 --play-res 1920x1080 --compact
+
+# [Debug Fallback Only] Zoomed ROI + coordinate grid for inspecting discrepancies (never primary coordinate entry)
 python3 scripts/visual_evidence.py ruler-crop /path/to/frames/frame_000000.png \
   --roi 1475,0,175,270 --zoom 3 --points "1610,20;1750,20" --output /path/to/ruler.png --force --compact
 
-# [1-Command Visual Acceptance Gate] Real libass burn + 2× ROI crop (raw | burned | diff 8x), no MP4 needed for PNG inspection
+# [1-Command Visual Acceptance Gate + Numeric Diagnostics] Real libass burn + 2× ROI crop (raw | burned | diff 8x) + seam_delta_rgb/leak_pixels/ink_bbox_delta
 python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
-  --video /path/to/video.mkv --audit-frames 0,24 --roi 1400,60,260,180 --zoom 2 \
+  --video /path/to/video.mkv --audit-frames 0,24 --roi 1400,60,260,180 --target-box 1410,70,240,120 --diagnose --zoom 2 \
   --crop-out /path/to/qa_2x.png --font-dir /path/to/Fonts --matrix auto --tonemap auto --force --compact
 
 # [100% Unique-Frame FBF Audit] Auto cadence dedup + ROI crop + 1–3 [RAW | BURN] contact sheets
@@ -112,6 +122,7 @@ python3 scripts/visual_evidence.py preview-burn /path/to/ep.ass \
 python3 scripts/shot_detect.py detect /path/to/video.mkv --output /path/to/cuts.json --compact
 python3 scripts/shot_detect.py sync-alass /path/to/ref.mkv /path/to/in.ass /path/to/out.ass --compact
 python3 scripts/libass_render.py /path/to/ep.ass --font-dir /path/to/Fonts --size 1920x1080 --times-ms 1000 2000 --png-dir /path/to/rgba --report /path/to/render.json --summary-stats --fail-on-font-fallback --compact
+python3 scripts/libass_render.py --fit-box 100,80,400,120 --fit-text "Câu đích" --fit-font "Arial" --fit-an 5 --fit-fsp auto --play-res 1920x1080 --font-dir /path/to/Fonts --compact
 python3 scripts/visual_evidence.py times /path/to/frames/frames.json --compact
 python3 scripts/visual_evidence.py sheet /path/to/frames/frames.json --render-report /path/to/render.json --ruler-grid 100 --som-marks /path/to/marks.json --output /path/to/evidence --compact
 python3 scripts/visual_evidence.py compare /path/to/before.png /path/to/after.png --auto-roi --ruler-grid 100 --overlay-bbox 100,80,400,200 --hf-grain --native-crop /path/to/crop.png --output /path/to/diff --compact
@@ -158,8 +169,10 @@ python3 scripts/shape_ops.py feathered-wipe --angle 0 --pos 500 --width 120 --ba
 python3 scripts/shape_ops.py boolean --op difference --backend auto --a "m 0 0 l 100 0 100 100 0 100" --b "m 20 20 l 80 20 80 80 20 80" --fallback-raster
 python3 scripts/craft_bridge.py check
 python3 scripts/craft_bridge.py recipe list --compact
-python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --parser auto --normalize-svg --format clip
-python3 scripts/craft_bridge.py svg-to-ass --batch-dir /path/to/svgs --mode layered --out /path/to/ass_dir --compact
+python3 scripts/craft_bridge.py svg-to-ass /path/to/mask.svg --parser auto --normalize-svg --format clip --clip-drawing "m 0 0 l 100 0 100 50 0 50"
+python3 scripts/craft_bridge.py svg-to-ass --batch-dir /path/to/svgs --mode layered --clip-mask /path/to/cover_mask.png --out /path/to/ass_dir --compact
+python3 scripts/sdf_matcap.py sample-floor /path/to/frame.png --roi 100,80,400,200 --compact
+python3 scripts/sdf_matcap.py floor-clamp /path/to/sign.ass --black-floor 12,16,24 --white-floor 238,240,242 --out /path/to/clamped.ass --compact
 python3 scripts/craft_bridge.py mask-to-ass /path/to/occluder.png --format iclip --compact
 python3 scripts/craft_bridge.py extract-masks --masks-json /path/to/masks.json --format iclip --dedupe-tol 0.5 --out /path/to/occ.ass --compact
 python3 scripts/craft_bridge.py extract-cornerpin --pins-json /path/to/pins.json --ref-size 300 120 --out /path/to/track3d.ass --compact
@@ -177,8 +190,9 @@ python3 scripts/craft_bridge.py render-compare /path/to/candidate.ass --time-s 1
 ### C.1 Tracking, Motion IR, 3D & 11 DepCtrl Craft Primitives
 
 ```bash
-# CV planar tracking (PyrLK + ECC + occlusion guard + color tracking) & CSV landmark fit
+# CV planar tracking (PyrLK + ECC + occlusion guard + color tracking + direct ASS emit) & CSV landmark fit
 python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --ref-frame 0 --mode hybrid --model euclidean --occlusion-guard --only-suspects --max-items 20 --out /path/to/track.json --compact
+python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --ref-frame 0 --mode hybrid --emit-ass /path/to/tracked.ass --ass-mode auto --style Default --text "Biển hiệu" --play-res 1920x1080 --compact
 python3 scripts/motion_track.py --frames-dir /path/to/frames --roi 100,80,400,200 --color-track --ring-px 6 --out /path/to/color_track.json --compact
 python3 scripts/motion_fit.py /path/to/points.csv --model similarity --threshold-px 1.5 --output /path/to/track.json
 
