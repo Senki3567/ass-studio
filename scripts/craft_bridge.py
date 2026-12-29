@@ -98,6 +98,27 @@ def check_subcommand(args):
         "artcraft_launcher": launcher_path,
     }
 
+    hikari_path = _find_binary("hikarisub", "/usr/bin/hikarisub", "/opt/hikarisub/hikarisub", "/usr/local/bin/hikarisub")
+    if hikari_path:
+        h_info = {
+            "status": "OK",
+            "path": hikari_path,
+            "mcp_args": ["--mcp", "--mcp-profile", "progressive"],
+            "cli_subcommands": ["compile", "convert", "mux"],
+        }
+        try:
+            ver = subprocess.check_output(
+                [hikari_path, "--version"],
+                stderr=subprocess.STDOUT, text=True, timeout=5,
+            ).strip()
+            h_info["version"] = ver.splitlines()[0] if ver else ""
+        except Exception as e:
+            h_info["status"] = "WARN"
+            h_info["error"] = str(e)
+        results["HikariSub"] = h_info
+    else:
+        results["HikariSub"] = {"status": "MISSING", "path": None}
+
     print(json.dumps(results, indent=2))
     return 0
 
@@ -2553,6 +2574,113 @@ CRAFT_RECIPES = {
         "bridge_cmd": "python3 scripts/craft_bridge.py svg-to-ass --batch-dir <svgs_dir> --mode layered --out <ass_dir> --compact",
         "qa_gate": "python3 scripts/studio_pipeline.py series-qc <ass_dir>/*.ass --compact",
     },
+    "pc_subject_clip": {
+        "title": "PhotoCraft Subject Cutout + Refine Edge -> Lineart-First ASS \\iclip",
+        "apps": ["photocraft"],
+        "mcp_steps": [
+            {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
+            {"tool": "photocraft.command_run", "command": "select.subject", "args": {}},
+            {"tool": "photocraft.command_run", "command": "select.refineEdge", "args": {"smooth": 2, "contrast": 20}},
+            {"tool": "photocraft.command_run", "command": "select.modify.contract", "args": {"pixels": 1}},
+            {"tool": "photocraft.doc_export", "args": {"path": "<subject_alpha.png>"}},
+        ],
+        "bridge_cmd": "python3 scripts/object_clip.py segment --frames-dir frames/ --backend masks --masks-dir masks/ --lineart-first --recess-px 1.0 --emit-outline-ribbon --vector-backend bezier --p-scale 4 --ass ep.ass --output clip_masks.json --force --compact",
+        "qa_gate": "python3 scripts/object_clip.py qa --masks clip_masks.json --frames-dir frames/ --out-dir qa_clip/ --force --compact",
+    },
+    "pc_lineart_extract": {
+        "title": "PhotoCraft Anime Lineart Ridge Extraction -> Single-Source C(s) Clip",
+        "apps": ["photocraft"],
+        "mcp_steps": [
+            {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
+            {"tool": "photocraft.command_run", "command": "layer.duplicate", "args": {}},
+            {"tool": "photocraft.command_run", "command": "filter.stylize.findEdges", "args": {}},
+            {"tool": "photocraft.command_run", "command": "image.adjustments.levels", "args": {}},
+            {"tool": "photocraft.doc_export", "args": {"path": "<lineart_ridge.png>"}},
+        ],
+        "bridge_cmd": "python3 scripts/object_clip.py segment --frames-dir frames/ --backend masks --masks-dir prior_masks/ --lineart-first --recess-px 1.0 --colored-ink-weight 0.65 --emit-outline-ribbon --ass ep.ass --output lineart_masks.json --force --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py preview-burn ep_clip.ass --video v.mkv --audit-frames 0,12 --roi x,y,w,h --zoom 6 --crop-out qa_6x.png --force --compact",
+    },
+    "pc_cleanplate_inpaint": {
+        "title": "PhotoCraft Content-Aware Cleanplate -> Static Ridge Suppression & Floor Match",
+        "apps": ["photocraft"],
+        "mcp_steps": [
+            {"tool": "photocraft.doc_open", "args": {"path": "<frame.png>"}},
+            {"tool": "photocraft.command_run", "command": "select.object", "args": {}},
+            {"tool": "photocraft.command_run", "command": "select.modify.expand", "args": {"pixels": 3}},
+            {"tool": "photocraft.command_run", "command": "edit.contentAwareFill", "args": {}},
+            {"tool": "photocraft.doc_export", "args": {"path": "<cleanplate.png>"}},
+        ],
+        "bridge_cmd": "python3 scripts/object_clip.py segment --frames-dir frames/ --backend diff --clean-plate <cleanplate.png> --lineart-first --clean-ref <cleanplate.png> --recess-px 1.0 --ass ep.ass --output diff_masks.json --force --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py mpv-probe ep_clip.ass --video v.mkv --times 1.0 --roi x,y,w,h --compact",
+    },
+    "ec_object_matte_clip": {
+        "title": "EffectCraft ObjectMatte + AutoTrace -> Lineart-First Anime \\iclip + Outline Ribbon",
+        "apps": ["effectcraft"],
+        "mcp_steps": [
+            {"tool": "effectcraft.command_run", "command": "file.import", "args": {"path": "<clip.mkv>"}},
+            {"tool": "effectcraft.command_run", "command": "objectMatte.apply", "args": {"layer": "<video_layer>"}},
+            {"tool": "effectcraft.command_run", "command": "objectMatte.propagate", "args": {}},
+            {"tool": "effectcraft.command_run", "command": "objectMatte.freeze", "args": {}},
+            {"tool": "effectcraft.command_run", "command": "layer.autoTrace", "args": {"timeSpan": "workArea", "channel": "alpha", "tolerance": 1.2, "minimumArea": 16}},
+        ],
+        "bridge_cmd": "python3 scripts/craft_bridge.py extract-masks --project <comp.ecproj> --layer <video_layer> --start-s 0 --end-s 3 --fps 23.976 --format iclip --dedupe-tol 0.5 --out occ_ec.ass --compact",
+        "qa_gate": "python3 scripts/craft_bridge.py render-compare occ_ec.ass --time-s 1.0 --project <comp.ecproj> --roi x,y,w,h --output diff_occ/ --compact",
+    },
+    "ec_video_cleanplate": {
+        "title": "EffectCraft Tracked Mask + Temporal Video Content-Aware Fill + Rec.709 Scopes",
+        "apps": ["effectcraft"],
+        "mcp_steps": [
+            {"tool": "effectcraft.command_run", "command": "file.import", "args": {"path": "<clip.mkv>"}},
+            {"tool": "effectcraft.command_run", "command": "mask.new", "args": {"layer": "<video_layer>"}},
+            {"tool": "effectcraft.command_run", "command": "track.mask", "args": {"layer": "<video_layer>"}},
+            {"tool": "effectcraft.command_run", "command": "layer.newContentAwareFill", "args": {"layer": "<video_layer>"}},
+            {"tool": "effectcraft.command_run", "command": "scopes.analyze", "args": {"scope": "waveformLuma", "standard": "rec709"}},
+        ],
+        "bridge_cmd": "python3 scripts/sdf_matcap.py floor-clamp sign.ass --black-floor R,G,B --white-floor R,G,B --out sign_clean.ass --compact",
+        "qa_gate": "python3 scripts/visual_evidence.py mpv-probe sign_clean.ass --video <clip.mkv> --times 1.0 --roi x,y,w,h --compact",
+    },
+    "hikari_typeset_verify": {
+        "title": "HikariSub Live Typesetting, Color/Perspective Probe & Atomic Render-Check",
+        "apps": ["hikarisub"],
+        "mcp_steps": [
+            {"tool": "hikarisub.visual.sample_frame_color", "args": {"time_ms": 1000, "x": 640, "y": 360}},
+            {"tool": "hikarisub.visual.solve_perspective", "args": {"quad": [[0, 0], [300, 0], [300, 100], [0, 100]]}},
+            {"tool": "hikarisub.typeset.check", "args": {"line_id": "<line_id>", "text": "<proposed_ass_text>"}},
+            {"tool": "hikarisub.typeset.apply", "args": {"edits": ["<verified_edits>"]}},
+            {"tool": "hikarisub.media.burn_clip", "args": {"start_ms": 0, "end_ms": 5000}},
+        ],
+        "bridge_cmd": "hikarisub compile <in.hss> -o <out.ass> --json",
+        "qa_gate": "python3 scripts/studio_pipeline.py deliver-gate <out.ass> --mode auto --strict --compact",
+    },
+    "hikari_karaoke_fx": {
+        "title": "HikariSub Karaoke Onset Snap, Forced Alignment & 47-Node Procedural FX Graph",
+        "apps": ["hikarisub"],
+        "mcp_steps": [
+            {"tool": "hikarisub.karaoke.split", "args": {"line_ids": ["<ids>"]}},
+            {"tool": "hikarisub.karaoke.onsets", "args": {"start_ms": 0, "end_ms": 90000}},
+            {"tool": "hikarisub.karaoke.snap", "args": {"line_ids": ["<ids>"], "window_ms": 80}},
+            {"tool": "hikarisub.effects.preview", "args": {"graph_line_id": "<graph_id>"}},
+            {"tool": "hikarisub.effects.apply", "args": {"graph_line_id": "<graph_id>"}},
+            {"tool": "hikarisub.karaoke.check", "args": {}},
+        ],
+        "bridge_cmd": "hikarisub compile <kfx.hss> -o <kfx.ass> --include-sources --json",
+        "qa_gate": "python3 scripts/kfx_inspect.py <kfx.ass> --compact",
+    },
+    "hikari_timing_qc_mux": {
+        "title": "HikariSub Keyframe Snap, Overlap Fix, Font Audit/Collect, QC & Atomic MKV Mux",
+        "apps": ["hikarisub"],
+        "mcp_steps": [
+            {"tool": "hikarisub.timing.snap_to_keyframes", "args": {"lead_in_ms": 50, "lead_out_ms": 50}},
+            {"tool": "hikarisub.timing.fix_overlaps", "args": {}},
+            {"tool": "hikarisub.fonts.audit", "args": {}},
+            {"tool": "hikarisub.fonts.collect", "args": {"dest_dir": "Fonts/"}},
+            {"tool": "hikarisub.qc.audit", "args": {}},
+            {"tool": "hikarisub.mux.plan", "args": {"video": "<ep.mkv>"}},
+            {"tool": "hikarisub.mux.run", "args": {"output": "<ep_muxed.mkv>"}},
+        ],
+        "bridge_cmd": "hikarisub mux <ep.ass> --video <ep.mkv> -o <ep_muxed.mkv> --dry-run",
+        "qa_gate": "python3 scripts/font_pack.py mux-preflight <ep.ass> --font-dir Fonts/ --compact",
+    },
 }
 
 
@@ -2565,7 +2693,11 @@ def recipe_subcommand(args):
             {"task": k, "title": v["title"], "apps": v["apps"]}
             for k, v in CRAFT_RECIPES.items()
         ]
-        aio.emit_json({"status": "OK", "recipes": summary}, compact=bool(getattr(args, "compact", False)))
+        aio.emit_json(
+            {"status": "OK", "recipes": summary},
+            compact=bool(getattr(args, "compact", False)),
+            max_items=max(50, len(summary)),
+        )
         return 0
     if task not in CRAFT_RECIPES:
         print(f"Error: unknown recipe {task!r}; valid tasks: {', '.join(CRAFT_RECIPES.keys())}", file=sys.stderr)
@@ -2814,7 +2946,8 @@ def main(argv=None):
         "keyframes-to-ass": keyframes_to_ass_subcommand,
         "render-compare": render_compare_subcommand,
     }
-    return int(aio.run_with_compact_stdout(lambda: dispatch[args.subcommand](args), compact=args.compact) or 0)
+    max_items = max(50, len(CRAFT_RECIPES)) if args.subcommand == "recipe" else 12
+    return int(aio.run_with_compact_stdout(lambda: dispatch[args.subcommand](args), compact=args.compact, max_items=max_items) or 0)
 
 
 if __name__ == "__main__":

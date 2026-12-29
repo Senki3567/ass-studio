@@ -135,7 +135,7 @@ def inspect_environment(probe=False):
     onnx_model_ok = bool(fontdna_info['available'])
 
     commands = {name: {'path': shutil.which(name)} for name in
-                ['ffmpeg', 'ffprobe', 'mpv', 'blender', 'aegisub-cli', 'alass', 'alass-cli', 'claude', 'opencode', 'agy']}
+                ['ffmpeg', 'ffprobe', 'mpv', 'blender', 'aegisub-cli', 'hikarisub', 'alass', 'alass-cli', 'claude', 'opencode', 'agy']}
     def _which_any(*cands):
         for c in cands:
             p = shutil.which(c)
@@ -151,11 +151,13 @@ def inspect_environment(probe=False):
         'photocraft': _which_any('photocraft-cli', '/usr/bin/photocraft-cli', '/snap/bin/photocraft.cli', 'photocraft.cli'),
         'craft_ai_mcp': _which_any('craft-ai-mcp', '/usr/bin/craft-ai-mcp', '/usr/local/bin/craft-ai-mcp'),
         'artcraft_launcher': _which_any('artcraft-launcher', '/usr/bin/artcraft-launcher', 'craft-launcher'),
+        'hikarisub': _which_any('hikarisub', '/usr/bin/hikarisub', '/opt/hikarisub/hikarisub'),
     }
     artcraft_ready = all(artcraft_suite[k] for k in ('vectorcraft', 'effectcraft', 'photocraft'))
+    hikarisub_ready = bool(artcraft_suite['hikarisub'])
     if probe:
         # Probe only documented version switches, never initialize a harness/session.
-        for name, switch in [('ffmpeg', '-version'), ('ffprobe', '-version'), ('blender', '--version')]:
+        for name, switch in [('ffmpeg', '-version'), ('ffprobe', '-version'), ('blender', '--version'), ('hikarisub', '--version')]:
             if not commands[name]['path']:
                 continue
             try:
@@ -203,6 +205,7 @@ def inspect_environment(probe=False):
             'frame_extraction': all(commands[n]['path'] for n in ['ffmpeg', 'ffprobe']),
             'mpv_true_color_probe': bool(commands['mpv']['path']),
             'artcraft_production_suite_ready': artcraft_ready,
+            'hikarisub_ready': hikarisub_ready,
             'evidence_images': modules['PIL']['available'],
             'landmark_fitting': modules['numpy']['available'],
             'motion_reverse_and_compile': bool(modules['PIL']['available'] and modules['numpy']['available']),

@@ -60,11 +60,11 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         ],
     },
     "ass_visual": {
-        "description": "Visual QA pipeline, pre-typesetting sign-probe, mpv-probe true-color measurement, ruler-crop coordinate/color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur calibration, video-driven blur_match, and 1-shot preview burn + 2x ROI crop.",
+        "description": "Visual QA pipeline, mpv-probe true-color measurement, quantitative image compare + Set-of-Mark, OKLab readability, seam check, blur_match, and headless fallback ruler-crop / preview-burn (prefer hikarisub MCP visual.*/typeset.check/media.burn_clip when connected).",
         "actions": ["visual_qa", "sign_probe", "mpv_probe", "ruler_crop", "compare", "readability", "seam_check", "blur_calib", "blur_match", "preview_burn"],
     },
     "ass_motion": {
-        "description": "Motion probe, curve fit, IR compile, 3D quad solve, CV track, shape_ops, envelope-warp, tps-warp, per-char-warp, fold-shading, surface_warp, object_clip, craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare), craft_recipe (ArtCraft MCP playbooks), and sdf_matcap (SDF bevel + MatCap materials & scene floor clamp).",
+        "description": "ASS-core motion/clip bridges: craft_recipe (16 verified HikariSub & ArtCraft MCP playbooks — call FIRST), craft_bridge (VectorCraft SVG/font-assist, PhotoCraft mask->ASS, EffectCraft keyframes/masks/cornerpin/audio-kfx/render-compare, HikariSub check), object_clip (Anime Lineart-First C(s) & --emit-outline-ribbon), sdf_matcap, surface_warp, shape_ops, and headless fallbacks (probe/fit_curve/compile/quad3d/track — prefer EffectCraft/HikariSub MCP when connected).",
         "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {

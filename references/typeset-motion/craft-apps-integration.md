@@ -81,38 +81,39 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
    python3 scripts/craft_bridge.py svg-to-ass work/sign3d.svg --mode layered --emit-silhouette --out sign3d.ass --compact
    ```
 
-### Step 2: Raster Masking, Cleanplates & MatCap Sampling (`photocraft` MCP)
-1. Open the extracted video frame in **PhotoCraft** (via `photocraft` MCP or `craft-ai-mcp`).
+### Step 2: Raster Masking, Lineart Extraction, Cleanplates & MatCap Sampling (`photocraft` MCP — 961 Commands)
+1. Open the extracted video frame in **PhotoCraft** (via `photocraft` MCP or `craft-ai-mcp`). Pull verified sequences via `craft_bridge.py recipe pc_subject_clip` / `pc_lineart_extract` / `pc_cleanplate_inpaint`.
 2. Keep input/output images inside PhotoCraft's configured `--automation-read-root` / `--automation-write-root` (or `~/snap/photocraft/current/ass_studio_work/` on Snap builds; never `/tmp/` or `~/.gemini/`).
-3. **Foreground Occluder Alpha Mask → `\iclip(...)`**:
-   - Isolate foreground hair, hands, or sleeves on a transparent layer and export PNG with alpha (`occluder.png`).
-   - Trace directly into clean `nonzero`-winding ASS contours (auto-detects alpha vs. luma, filters noise specks via `--min-area`):
+3. **Foreground Subject Cutout & Refine Edge → Lineart-First `\iclip(...)`**:
+   - Use native AI selection & edge tools instead of hand-coding OpenCV thresholds: `select.subject` (or `select.object` / `select.colorRange` / `select.magicWand`) → `select.refineEdge` → `select.modify.contract` / `select.modify.smooth` → export alpha PNG (`occluder.png`) or convert directly via `select.toWorkPath` / `select.convertToShape`.
+   - For **anime characters**, feed the exported prior PNG into `object_clip.py segment --backend masks --lineart-first --recess-px 1.0 --emit-outline-ribbon` so the final contour locks 100% onto anime ink centerlines `C(s)`. For non-lined objects, trace directly:
      ```bash
      python3 scripts/craft_bridge.py mask-to-ass work/occluder.png \
          --format iclip --simplify-eps 1.2 --min-area 12 --compact
      ```
-4. **MatCap Sphere Extraction → `sdf_matcap.py`**:
-   - Sample or paint a square metallic/ceramic lighting sphere from the scene's original sign highlights (`matcap.png`), then feed it to `sdf_matcap.py render --matcap file:matcap.png` (or `ass_motion` action `sdf_matcap`, `subcmd: "render"`).
-5. **Complex Textured Cleanplate Reference**:
-   - Use PhotoCraft layers/inpainting/adjustments to inspect true underlying background tones and grain before building ASS surface masks or sampling `black_floor`/`white_floor` via `sdf_matcap.py sample-floor`.
+4. **Lineart Ridge Assist & Halo Removal**:
+   - Use `filter.stylize.findEdges`, `filter.stylize.traceContour`, `filter.other.highPass`, and `filter.other.colorToAlpha` to isolate anime ink strokes or strip colored bleed halos before feeding into `object_clip_lineart.py`.
+5. **Content-Aware Cleanplates & MatCap Spheres**:
+   - Run `select.object` → `select.modify.expand` → `edit.contentAwareFill` (or `edit.fill` `contentAware`) → `doc_export` to generate textured cleanplates (used both for `--clean-ref` static ridge suppression and `sdf_matcap.py sample-floor`).
+   - Sample or paint a square metallic/ceramic lighting sphere (`matcap.png`) and feed to `sdf_matcap.py render --matcap file:matcap.png`.
 
-### Step 3: Motion Modeling & Keyframe Sampling (`effectcraft` MCP)
-1. Build the motion comp in **EffectCraft via MCP** (no commercial After Effects required):
-   - Discover commands via `effectcraft.command_list`; create comp & layers via `effectcraft.command_run` / `effectcraft.command_batch` (`comp.new`, `layer.newText`, `layer.newSolid`).
-   - Animate transforms & effects with `effectcraft.set_property`, `effectcraft.add_keyframe`, `effectcraft.add_effect`; inspect exact property paths via `effectcraft.get_comp`, `effectcraft.get_layer`, `effectcraft.get_property`.
-   - For AE expressions (spring overshoot, wiggle, inertia, parent-child Null rigs), execute ExtendScript via `effectcraft.run_script` (CLI fallback: `/snap/bin/effectcraft.cli script --eval '...'`).
-   - Preview via `effectcraft.render_preview` and save via `effectcraft.save_project` to `~/snap/effectcraft/current/ass_studio_work/sign.ecproj`.
+### Step 3: Temporal Roto/ObjectMatte, Tracking, Expressions & Video Cleanplates (`effectcraft` MCP)
+1. Build the motion/roto comp in **EffectCraft via MCP** (no commercial After Effects required; pull recipes via `craft_bridge.py recipe ec_object_matte_clip` / `occlusion_roto` / `perspective_track` / `ec_video_cleanplate` / `audio_kfx`):
+   - **Temporal Foreground Occlusion**: `objectMatte.apply` → `objectMatte.propagate` → `objectMatte.freeze` (or `roto.model.select` → `roto.stroke` → `roto.propagate`) → `layer.autoTrace` (or `track.mask` + `mask.interpolate`) → `craft_bridge.py extract-masks --format iclip` (or export alpha masks into `object_clip.py --lineart-first`).
+   - **Motion, Perspective, Camera & Face Tracking**: `track.motion` (`perspective` / `transform`), `track.camera`, `track.warpStabilizer`, `track.extractFaceMeasurements`, and `ec.distort.ccpowerpin` → `craft_bridge.py extract-cornerpin`.
+   - **Temporal Video Cleanplate & Rec.709 Calibration**: `mask.new` → `track.mask` → `layer.newContentAwareFill` → `scopes.analyze` (`waveformLuma`, `rec709`).
+   - **Expressions, Null Rigs & Physics**: animate with `set_property` / `add_keyframe` / `keys.wiggle` / `keys.smooth` / `prop.setExpression` → bake with `prop.convertExpressionToKeyframes` (or `effectcraft.run_script`) → preview via `render_preview` and save via `save_project`.
 2. Sample exact position/scale/rotation/opacity at video PTS frames via `craft_bridge.py` (`subcmd: "extract-keyframes"`):
    ```bash
    python3 scripts/craft_bridge.py extract-keyframes \
-       --project ~/snap/effectcraft/current/ass_studio_work/sign.ecproj \
+       --project work/sign.ecproj \
        --layer "SignText" --start-s 1.250 --end-s 3.500 --fps 23.976 \
-       --output ~/snap/effectcraft/current/ass_studio_work/track_data.json --compact
+       --output work/track_data.json --compact
    ```
 3. Compile into chained `\t(...)` (smooth trajectories) or cadence-locked FBF (camera shake / curved paths):
    ```bash
    python3 scripts/craft_bridge.py keyframes-to-ass \
-       ~/snap/effectcraft/current/ass_studio_work/track_data.json \
+       work/track_data.json \
        --mode t --style Sign_Kanji --text "日本語看板" --compact
    ```
 
@@ -131,18 +132,19 @@ Instead of guessing raw command names across apps, follow the 4-step lazy discov
 | **VectorCraft** | **Font Tier-2 Vietnamese Patching** (`importFontOutlines` → `fontCoverage` → `suggestKerning` → `exportFont`) | Visual diacritic craft + optical kerning instead of blind FontForge composition | `craft_bridge.py font-assist MyFont.ttf` → `font_vi_qa.py` |
 | **VectorCraft** | **Batch Episodic Signs** (`action.batch` via `datasets`) | 100% consistent title cards / recurring signs across 12–24 episodes | `craft_bridge.py svg-to-ass --batch-dir svgs/ --mode layered --out ass_dir/` |
 | **VectorCraft** | **`threeD.extrude` (shaded) + `recolor.pickTheme`** | True 3D depth with scene-matched palette & Vietnamese diacritics intact (use `sdf_matcap.py` for metallic chrome) | `craft_bridge.py svg-to-ass ext3d.svg --mode layered --emit-silhouette` |
-| **PhotoCraft** | **Foreground Alpha Occluder Mask** & **`edit.fill` (`contentAware`) Cleanplate** | Tight hair/hand cutouts + textured cleanplates for Rec.709 floor sampling | `craft_bridge.py mask-to-ass occluder.png --format iclip` |
-| **EffectCraft** | **Local SAM 2.1 Roto + `layer.autoTrace`** (`roto.model.select` → `roto.stroke` → `roto.propagate` → `layer.autoTrace`) | 100% local animated Bézier occlusion masks (no Colab SAM 2.1 roundtrip) | `craft_bridge.py extract-masks --project comp.ecproj --format iclip --dedupe-tol 0.5` |
-| **EffectCraft** | **Planar Perspective Track** (`track.motion` `perspective` / `ec.distort.ccpowerpin`) | 4-corner perspective lock converted directly to native ASS 3D perspective tags | `craft_bridge.py extract-cornerpin --project comp.ecproj --ref-size 300 120` |
-| **EffectCraft** | **Beat-Reactive Karaoke / KFX** (`keys.audioToKeyframes`) | Automatic beat-synced `\fscx`/`\fscy`/`\blur` pulses from OP/ED audio | `craft_bridge.py extract-audio-kfx --project comp.ecproj --target both --mode t` |
-| **EffectCraft** | **Broadcast Scopes & Parent-Child Null Rigs** (`scopes.analyze` `rec709`, `edit.pasteSvg`, `file.import`) | Exact Rec.709 black/white floor verification + multi-layer sign rigging | `craft_bridge.py extract-keyframes --layer <Child>` |
+| **PhotoCraft** | **AI Subject Cutout + Refine Edge + Lineart Filter + Content-Aware Fill** (`select.subject`, `select.refineEdge`, `select.toWorkPath`, `filter.stylize.findEdges`, `edit.contentAwareFill`) | Native subject priors, lineart extraction, and textured cleanplates without ad-hoc OpenCV scripts | `craft_bridge.py recipe pc_subject_clip` · `object_clip.py --lineart-first` · `mask-to-ass` |
+| **EffectCraft** | **Local `objectMatte.*` / SAM 2.1 Roto + `layer.autoTrace` + `track.mask`** | 100% local temporal foreground masks & animated Bézier clips (no Colab roundtrip) | `craft_bridge.py recipe ec_object_matte_clip` · `extract-masks --format iclip` |
+| **EffectCraft** | **Planar / Camera Track & Video Cleanplate** (`track.motion`, `track.camera`, `layer.newContentAwareFill`, `scopes.analyze` `rec709`) | 4-corner perspective lock, temporal cleanplates, and broadcast Rec.709 floor verification | `craft_bridge.py recipe ec_video_cleanplate` · `extract-cornerpin` |
+| **EffectCraft** | **Beat-Reactive Karaoke / KFX & Expressions** (`keys.audioToKeyframes`, `prop.convertExpressionToKeyframes`, `keys.wiggle`) | Automatic beat-synced `\fscx`/`\fscy`/`\blur` pulses and expression-driven sign rigs | `craft_bridge.py extract-audio-kfx` · `extract-keyframes` |
+| **HikariSub** | **Live Typeset/Render-Check, Karaoke/Align, 47-Node FX, Aegisub Lua & Atomic Mux** (`hikarisub --mcp`) | Direct ASS/HSS editing, ink verification, vocal onset snap, Lua macros & font-collected MKV mux — see [hikarisub-integration.md](hikarisub-integration.md) | `craft_bridge.py recipe hikari_typeset_verify` · `hikari_karaoke_fx` · `hikari_timing_qc_mux` |
 
-> **Zero-Token-Bloat Recipe Lookup**: Never dump 260 KB of `command_list` into agent context. Call `python3 scripts/craft_bridge.py recipe list --compact` (or MCP `ass_motion(action="craft_recipe", subcmd="<task>")`) for exact verified MCP command sequences (`occlusion_roto`, `perspective_track`, `logo_trace`, `sign_3d_tracked`, `cleanplate_scopes`, `font_vi_tier2`, `audio_kfx`, `batch_episodic_signs`).
+> **Zero-Token-Bloat Recipe Lookup**: Never dump 260 KB of `command_list` into agent context. Call `python3 scripts/craft_bridge.py recipe list --compact` (or MCP `ass_motion(action="craft_recipe", subcmd="<task>")`) for all **16 verified MCP playbooks** (`occlusion_roto`, `perspective_track`, `logo_trace`, `sign_3d_tracked`, `cleanplate_scopes`, `font_vi_tier2`, `audio_kfx`, `batch_episodic_signs`, `pc_subject_clip`, `pc_lineart_extract`, `pc_cleanplate_inpaint`, `ec_object_matte_clip`, `ec_video_cleanplate`, `hikari_typeset_verify`, `hikari_karaoke_fx`, `hikari_timing_qc_mux`).
 
 ### Cross-App Production Playbooks
-1. **3D/Logo Sign Tracked (`VectorCraft → EffectCraft → ASS`)**: `recolor.pickTheme` + `threeD.extrude` / `imageTrace.make` in VectorCraft → `edit.pasteSvg` into EffectCraft + `track.motion` → `craft_bridge.py svg-to-ass` + `extract-keyframes`.
-2. **Cleanplate + Rec.709 Floor Match (`PhotoCraft → EffectCraft → ASS`)**: `edit.fill` (`contentAware`) in PhotoCraft → `file.import` into EffectCraft + `scopes.analyze` (`waveformLuma`, `rec709`) → `sdf_matcap.py floor-clamp` + `visual_evidence.py mpv-probe`.
-3. **Font Tier-2 Pipeline (`craft_bridge font-assist → VectorCraft → font_vi_qa → font_pack`)**: Audit missing 134 Vietnamese diacritics → refine & kern in VectorCraft → verify in `libass` via `font_vi_qa.py`.
+1. **Anime Character Occlusion (`PhotoCraft / EffectCraft → Lineart-First C(s) → VectorCraft → HikariSub`)**: Cut coarse prior (`photocraft.select.subject` or `effectcraft.objectMatte.*`) + cleanplate (`edit.contentAwareFill`) → lock onto ink centerline `C(s)` via `object_clip.py --lineart-first --recess-px 1.0 --emit-outline-ribbon` → polish stubborn vectors in VectorCraft if needed → verify & burn preview clip in HikariSub (`typeset.check` + `media.burn_clip`).
+2. **3D/Logo Sign Tracked (`VectorCraft → EffectCraft → HikariSub / ASS`)**: `recolor.pickTheme` + `threeD.extrude` / `imageTrace.make` in VectorCraft → `edit.pasteSvg` into EffectCraft + `track.motion` → `craft_bridge.py svg-to-ass` + `extract-keyframes` → `hikarisub.typeset.check`.
+3. **Cleanplate + Rec.709 Floor Match (`PhotoCraft → EffectCraft → ASS`)**: `edit.contentAwareFill` in PhotoCraft → `file.import` into EffectCraft + `scopes.analyze` (`waveformLuma`, `rec709`) → `sdf_matcap.py floor-clamp` + `visual_evidence.py mpv-probe`.
+4. **Font Tier-2 Pipeline (`craft_bridge font-assist → VectorCraft → font_vi_qa → HikariSub fonts.collect / mux`)**: Audit missing 134 Vietnamese diacritics → refine & kern in VectorCraft → verify in `libass` via `font_vi_qa.py` → `hikarisub.fonts.collect` + `mux.run`.
 
 ---
 

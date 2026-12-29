@@ -2,7 +2,7 @@
 
 ## Quick-Start (First 40 Lines Suffice to Run)
 
-> **Agent-First Rule**: Static or simple occluders (1–3 static hair strands, wall edge) → run `visual_evidence.py ruler-crop --zoom 3` to read coordinates and author a clean 5–15 vertex `\iclip` directly (never vectorize jagged raster masks). Multi-frame moving occluders → run the 4-command chain below using the unified `scripts/object_clip.py` (integrates ONNX `BiRefNet-ToonOut`/`ISNet-IS` & YOLO `detect`). For detailed flags → `object_clip.py <subcmd> --schema --compact`.
+> **Agent-First Rule**: Static or simple occluders (1–3 static hair strands, wall edge) → run `visual_evidence.py ruler-crop --zoom 3` to read coordinates and author a clean 5–15 vertex `\iclip` directly (never vectorize jagged raster masks). **Anime character occluders** → ALWAYS exploit closed anime ink/colored lineart via **Lineart-First Single-Source `C(s)`** (`--lineart-first --recess-px 1.0`, plus `--emit-outline-ribbon` when AA halo or cut overlap needs a color-matched shape outline overlay). Leverage **PhotoCraft** (`select.subject` + `select.refineEdge` + `filter.stylize.findEdges`) or **EffectCraft** (`objectMatte.*` / `roto.*` + `layer.autoTrace`) upstream whenever connected! For detailed flags → `object_clip.py <subcmd> --schema --compact`.
 
 ```bash
 # 1. Probe local backends + auto-propose subjects (Set-of-Mark M1..Mk):
@@ -152,7 +152,51 @@ python3 scripts/ass_tools.py compare ep.ass ep_clipped.ass --compact
 
 ---
 
-## 4. Common Traps & Fixes
+## 4. Anime Character Lineart-First Protocol & Shape Outline Overlay (Mandatory for Anime Characters)
+
+Most foreground occluders in anime typesetting are **2D cel-shaded anime characters**, which almost always have **distinctive closed ink or colored lineart** (black ink or Studio Bind-style brown/purple/pink outlines). Treating them like photorealistic matting targets fails systematically:
+
+### Why Matting-First Fails (Empirical Root Causes)
+1. **Non-uniform boundary drift (`±1–3 px`)**: Soft mattes (`BiRefNet`, `SAM`, `MatAnyone`, GenAI) predict alpha blobs, not ink centerlines. Some segments land outside the ink (leaking old background/JP logo halo), while others bite inside thin hair tips or fingers.
+2. **Blind dilate/erode cannot fix uneven distance**: Shifting an uneven mask uniformly fixes one spot while creating bleed-through or jagged bites elsewhere.
+3. **Double-line splitting**: Painting an outline ribbon over a drifted mask splits the character's original ink stroke into **two thin parallel lines**.
+
+### The Correct Architecture: Lineart-First Single-Source `C(s)`
+1. **Lock onto the lineart centerline `C(s)` FIRST** (`scripts/object_clip_lineart.py` via `object_clip.py segment --lineart-first`):
+   - Extract lineart ridge map $L(x,y)$ fusing luminance dark-stroke blackhat + Scharr edges + CIELAB `(a*, b*)` chromatic gradients (`--colored-ink-weight 0.65`, handles colored anime lineart). Pass `--clean-ref cleanplate.png` when a static background/JP logo sits behind the character so static ridges are suppressed without breaking crossing character ink.
+   - Close micro-gaps (`--gap-close-px 2`) and partition flat cel interiors strictly inside lineart barriers.
+   - Use any coarse subject prior (PhotoCraft `select.subject`, EffectCraft `objectMatte.*`/`roto.*`, ONNX `BiRefNet-ToonOut`, Colab `SAM 2.1`) **strictly to score cel region INTERIORS** — **never copy the prior's drifted edges**.
+   - Assign barrier pixels by medial-axis distance between selected character interiors and background interiors → the outer boundary locks **100% onto the exact ink centerline `C(s)`**, which simultaneously defines the exact subject mask.
+2. **Derive BOTH Outputs from the Exact Same `C(s)`**:
+   - **Uniformly recessed `\iclip`** (`--recess-px 1.0`, subpixel Euclidean SDF): shifts `C(s)` inward by an identical distance everywhere (`0.8–1.2 px`), stripping original AA halo/old-BG bleed cleanly with zero thick/thin jitter.
+   - **Optional Shape Outline Overlay (`--emit-outline-ribbon`)**: when the recessed cut eats visibly into character lineart or bright/dark AA fringe still leaks, enable `--emit-outline-ribbon` in both `segment` and `apply`. This generates a **single-source `Layer +6` `\p` vector ribbon** spanning `[-outer_px, +inner_px]` (default `-0.8..+1.1 px`) centered **strictly on the same `C(s)`**, sampling original raw ink colors (K-clustered `--ribbon-colors 8`), matched `\blur` (`--ribbon-blur 0.55`), and **spatially tiled (`--ribbon-tile-px 320`)** so `libass` bitmap cache never bloats. Because both `\iclip` and the outline ribbon share `C(s)`, double-line splitting is mathematically eliminated.
+
+```bash
+# Lineart-First single-source C(s) from PhotoCraft/EffectCraft/Colab coarse prior masks:
+python3 scripts/object_clip.py segment \
+  --frames-dir frames/ --backend masks --masks-dir prior_masks/ \
+  --lineart-first --clean-ref cleanplate.png --recess-px 1.0 --colored-ink-weight 0.65 \
+  --emit-outline-ribbon --ribbon-outer-px 0.8 --ribbon-inner-px 1.1 --ribbon-colors 8 --ribbon-tile-px 320 \
+  --cadence-dedup --vector-backend bezier --p-scale 4 --ass ep.ass \
+  --output clip_masks.json --force --compact
+
+# Inject recessed \iclip + tiled Layer 6 outline ribbon (auto-deduped per span):
+python3 scripts/object_clip.py apply \
+  --ass ep.ass --masks clip_masks.json --mode iclip --emit-outline-ribbon \
+  --slug char_clip --fold --output ep_clip.ass --force --compact
+
+# Verify uniformity (offset_std_px <= 0.85) + mandatory 6x-10x burn-in audit:
+python3 scripts/object_clip.py qa --masks clip_masks.json --frames-dir frames/ --out-dir clip_qa/ --force --compact
+```
+
+### Upstream MCP Leverage for Prior Masks & Cleanplates
+- **PhotoCraft MCP** (`craft_bridge.py recipe pc_subject_clip` / `pc_cleanplate_inpaint`): `select.subject` → `select.refineEdge` → `select.modify.contract` for clean keyframe priors; `edit.contentAwareFill` for `--clean-ref` cleanplates.
+- **EffectCraft MCP** (`craft_bridge.py recipe ec_object_matte_clip` / `occlusion_roto`): `objectMatte.apply`/`propagate` or `roto.*` → `layer.autoTrace` for temporal video priors; `layer.newContentAwareFill` for moving-camera cleanplates.
+- **VectorCraft MCP**: polish any stubborn keyframe vector contours cleanly before bridging back via `craft_bridge.py svg-to-ass`.
+
+---
+
+## 5. Common Traps & Fixes
 
 1. **Line boiling on 2s/3s anime**: enable `--cadence-dedup` (groups held cel frames to share one mask & vector), combined with `--vector-backend bezier --p-scale 2`.
 2. **Character passes *behind* the sign but still triggers `\iclip`**: supply `--depth-dir` (Depth Anything V2 / Metric3D) + `--occlusion-gate auto` to verify depth ordering before emitting contours.
