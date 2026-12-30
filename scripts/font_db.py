@@ -4381,11 +4381,14 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         where_clauses.append("vi_craft_score >= ?")
         params.append(float(args.min_vi_craft))
 
+    has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
     opt_select = []
     if has_fr_col:
         opt_select.append("fontrec_emb_latin")
     if has_craft_col:
         opt_select.append("vi_craft_score")
+    if has_craft_flaws_col:
+        opt_select.append("vi_craft_flaws_json")
     if has_cluster_col:
         opt_select.extend(["style_cluster_id", "is_canonical_in_cluster"])
     opt_sql = (", " + ", ".join(opt_select)) if opt_select else ""
@@ -4624,6 +4627,7 @@ def cmd_match_font(args: argparse.Namespace) -> int:
                 "fontrec_sim": round(float(fr_sims[idx]), 4) if np.isfinite(fr_sims[idx]) else None,
                 "dino_sim": round(float(dino_sims[idx]), 4) if np.isfinite(dino_sims[idx]) else None,
                 "vi_craft_score": r.get("vi_craft_score"),
+                "vi_craft_flaws": _safe_json_list(r.get("vi_craft_flaws_json")) if r.get("vi_craft_flaws_json") else [],
                 "style_cluster_id": r.get("style_cluster_id"),
                 "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
                 "recommended_ass_fn": ass_fn,
@@ -5120,11 +5124,14 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         where.append("vi_craft_score >= ?")
         params.append(float(args.min_vi_craft))
 
+    has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
     opt_cols = []
     if has_fr_col:
         opt_cols.append(fr_col)
     if has_craft_col:
         opt_cols.append("vi_craft_score")
+    if has_craft_flaws_col:
+        opt_cols.append("vi_craft_flaws_json")
     if has_cluster_col:
         opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
     opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
@@ -5162,16 +5169,17 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     fr_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
     q_img_fr = None
     min_pool = max(10, len(rows) // 4)
+    min_pool_fr = 1 if script != "latin" else min_pool
     if not no_fontrec and has_fr_col:
         v_fr_idx = [i for i, r in enumerate(rows) if r.get(fr_col)]
-        if len(v_fr_idx) >= min_pool:
+        if len(v_fr_idx) >= min_pool_fr:
             q_img_fr = _embed_image_fontrec(Path(args.image), variant=variant)
             if q_img_fr is not None:
                 Ef = np.vstack([np.frombuffer(rows[i][fr_col], dtype=np.float16).astype(np.float32) for i in v_fr_idx])
                 Ef = Ef / np.maximum(1e-6, np.linalg.norm(Ef, axis=1, keepdims=True))
                 fr_sims_img[v_fr_idx] = Ef @ q_img_fr
 
-    use_fontrec = bool(q_img_fr is not None and np.isfinite(fr_sims_img).sum() >= min_pool)
+    use_fontrec = bool(q_img_fr is not None and np.isfinite(fr_sims_img).sum() >= min_pool_fr)
 
     q_img_dna = None
     dna_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
@@ -5229,52 +5237,70 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         eff_dist = base_dist
         order = np.argsort(base_dist)
 
-    results = []
-    seen = set()
-    for idx in order:
-        r = rows[int(idx)]
-        key = ((r["family_id1"] or "").casefold(), r["weight_bucket"])
-        if key in seen:
-            continue
-        seen.add(key)
-        ass_fn, warn = _safe_ass_fn(r, cmap)
-        cfid = r.get("cc_family_id")
-        results.append({
-            "face_uid": r["face_uid"],
-            "distance": round(float(eff_dist[idx]), 4),
-            "morph_distance": round(float(morph_dist[idx]), 4),
-            "fontrec_sim": round(float(fr_sims_img[idx]), 4) if np.isfinite(fr_sims_img[idx]) else None,
-            "dna_sim": round(float(dna_sims_img[idx]), 4) if np.isfinite(dna_sims_img[idx]) else None,
-            "vi_craft_score": r.get("vi_craft_score"),
-            "style_cluster_id": r.get("style_cluster_id"),
-            "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
-            "remote_family_hit": bool(cfid is not None and int(cfid) in remote_fid_rank),
-            "recommended_ass_fn": ass_fn,
-            "collision_warning": warn,
-            "family_id1": r["family_id1"],
-            "subfamily_id2": r["subfamily_id2"],
-            "primary_path": r["primary_path"],
-            "face_idx": r["face_idx"],
-            "style_primary": r["style_primary"],
-            "weight_bucket": r["weight_bucket"],
-            "slant_deg": r["slant_deg"],
-            "anatomy": json.loads(r["anatomy_json"]) if r.get("anatomy_json") else {},
-            "use_case_roles": json.loads(r["use_case_roles_json"]) if r.get("use_case_roles_json") else [],
-            "cap_scale": r.get("cap_scale"),
-            "avg_advance_em": r.get("avg_advance_em"),
-            "diacritic_quality": r.get("diacritic_quality"),
-            "visual_class": r.get("visual_class"),
-            "visual_subclass": r.get("visual_subclass"),
-            "visual_tags": json.loads(r["visual_tags_json"]) if r.get("visual_tags_json") else [],
-            "visual_moods": json.loads(r["visual_moods_json"]) if r.get("visual_moods_json") else [],
-            "visual_description": r.get("visual_description"),
-            "visual_source": r.get("visual_source"),
-            "summary_text": r.get("summary_text"),
-            "vi_count": r["vi_count"],
-            "case_behavior": r["case_behavior"],
-        })
-        if len(results) >= args.top:
-            break
+    def _collect_img(allow_partial: bool) -> list[dict[str, Any]]:
+        out_res: list[dict[str, Any]] = []
+        seen: set[tuple[str, Any]] = set()
+        for idx in order:
+            r = rows[int(idx)]
+            if script != "latin" and use_fontrec and not np.isfinite(fr_sims_img[idx]):
+                continue
+            missing_txt = _check_text_in_tt(r["primary_path"], r["face_idx"], args.text) if args.text else []
+            if args.text and missing_txt and not allow_partial:
+                continue
+            key = ((r["family_id1"] or "").casefold(), r["weight_bucket"])
+            if key in seen:
+                continue
+            seen.add(key)
+            ass_fn, warn = _safe_ass_fn(r, cmap)
+            cfid = r.get("cc_family_id")
+            out_res.append({
+                "face_uid": r["face_uid"],
+                "distance": round(float(eff_dist[idx]), 4),
+                "morph_distance": round(float(morph_dist[idx]), 4),
+                "fontrec_sim": round(float(fr_sims_img[idx]), 4) if np.isfinite(fr_sims_img[idx]) else None,
+                "dna_sim": round(float(dna_sims_img[idx]), 4) if np.isfinite(dna_sims_img[idx]) else None,
+                "vi_craft_score": r.get("vi_craft_score"),
+                "vi_craft_flaws": _safe_json_list(r.get("vi_craft_flaws_json")) if r.get("vi_craft_flaws_json") else [],
+                "style_cluster_id": r.get("style_cluster_id"),
+                "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
+                "remote_family_hit": bool(cfid is not None and int(cfid) in remote_fid_rank),
+                "recommended_ass_fn": ass_fn,
+                "collision_warning": warn,
+                "family_id1": r["family_id1"],
+                "subfamily_id2": r["subfamily_id2"],
+                "primary_path": r["primary_path"],
+                "face_idx": r["face_idx"],
+                "style_primary": r["style_primary"],
+                "weight_bucket": r["weight_bucket"],
+                "slant_deg": r["slant_deg"],
+                "anatomy": json.loads(r["anatomy_json"]) if r.get("anatomy_json") else {},
+                "use_case_roles": json.loads(r["use_case_roles_json"]) if r.get("use_case_roles_json") else [],
+                "cap_scale": r.get("cap_scale"),
+                "avg_advance_em": r.get("avg_advance_em"),
+                "diacritic_quality": r.get("diacritic_quality"),
+                "missing_text_chars": missing_txt,
+                "visual_class": r.get("visual_class"),
+                "visual_subclass": r.get("visual_subclass"),
+                "visual_tags": json.loads(r["visual_tags_json"]) if r.get("visual_tags_json") else [],
+                "visual_moods": json.loads(r["visual_moods_json"]) if r.get("visual_moods_json") else [],
+                "visual_description": r.get("visual_description"),
+                "visual_source": r.get("visual_source"),
+                "summary_text": r.get("summary_text"),
+                "vi_count": r["vi_count"],
+                "case_behavior": r["case_behavior"],
+            })
+            if len(out_res) >= args.top:
+                break
+        return out_res
+
+    results = _collect_img(allow_partial=False)
+    if len(results) < args.top and args.text:
+        seen_uids = {it["face_uid"] for it in results}
+        for it in _collect_img(allow_partial=True):
+            if it["face_uid"] not in seen_uids:
+                results.append(it)
+                if len(results) >= args.top:
+                    break
 
     libass_reports = []
     if args.contact_sheet and results:
@@ -5359,6 +5385,7 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
         where.append("vi_craft_score >= ?")
         params.append(float(args.min_vi_craft))
 
+    has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
     opt_cols = []
     if has_attr_col:
         opt_cols.append("attr_vec_blob")
@@ -5366,6 +5393,8 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
         opt_cols.append("anime_roles_json")
     if has_craft_col:
         opt_cols.append("vi_craft_score")
+    if has_craft_flaws_col:
+        opt_cols.append("vi_craft_flaws_json")
     if has_cluster_col:
         opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
     opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
@@ -5441,6 +5470,7 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
             "case_behavior": r["case_behavior"],
             "vi_count": r["vi_count"],
             "vi_craft_score": r.get("vi_craft_score"),
+            "vi_craft_flaws": _safe_json_list(r.get("vi_craft_flaws_json")) if r.get("vi_craft_flaws_json") else [],
             "anime_roles": _safe_json_list(r.get("anime_roles_json")) if r.get("anime_roles_json") else [],
             "style_cluster_id": r.get("style_cluster_id"),
             "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,

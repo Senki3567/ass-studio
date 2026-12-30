@@ -945,6 +945,122 @@ class TestFontDbV2(unittest.TestCase):
         self.assertIn("available", env["font_assets"]["fontrec_onnx"])
         self.assertIn("manifest_available", env["font_assets"]["fontrec_onnx"])
 
+    def test_audit_fixes_ja_pool_text_filter_flaws_and_notebook_parity(self):
+        # 1. Notebook embedded worker parity check
+        nb_p = ROOT / "scripts" / "colab_workers" / "ass_studio_font_db_v2.ipynb"
+        nb = json.loads(nb_p.read_text(encoding="utf-8"))
+        vlm_disk = (SCRIPTS / "colab_workers" / "font_vlm_enrich_worker.py").read_text(encoding="utf-8")
+        emb_disk = (SCRIPTS / "colab_embed_worker.py").read_text(encoding="utf-8")
+        checked = set()
+        for c in nb["cells"]:
+            if c["cell_type"] == "code":
+                src = "".join(c["source"])
+                if src.startswith("%%writefile /content/font_vlm_enrich_worker.py\n"):
+                    self.assertEqual(src.split("\n", 1)[1], vlm_disk)
+                    checked.add("vlm")
+                elif src.startswith("%%writefile /content/colab_embed_worker.py\n"):
+                    self.assertEqual(src.split("\n", 1)[1], emb_disk)
+                    checked.add("embed")
+        self.assertEqual(checked, {"vlm", "embed"})
+
+        # 2. Sparse --script ja fontrec pool (<25% of rows), --text filter, and vi_craft_flaws exposure
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "sparse_ja.sqlite"
+            conn = sqlite3.connect(str(db_p))
+            font_db.init_db(conn)
+            q_ja = np.zeros(512, dtype=np.float32)
+            q_ja[7] = 1.0
+            other_ja = np.zeros(512, dtype=np.float32)
+            other_ja[9] = 1.0
+            for i in range(24):
+                _insert_synthetic_face(
+                    conn,
+                    f"lat_{i}:0",
+                    family=f"LatinFont{i}",
+                    primary_path=f"/fake/lat_{i}.ttf",
+                    fontrec_emb_latin=_make_unit_vec(512, 100 + i).astype(np.float16).tobytes(),
+                    vi_craft_score=80.0,
+                )
+            _insert_synthetic_face(
+                conn,
+                "ja_target:0",
+                family="JaTargetFont",
+                primary_path="/fake/ja_target.ttf",
+                fontrec_emb_ja=q_ja.astype(np.float16).tobytes(),
+                vi_craft_score=88.0,
+            )
+            _insert_synthetic_face(
+                conn,
+                "ja_other:0",
+                family="JaOtherFont",
+                primary_path="/fake/ja_other.ttf",
+                fontrec_emb_ja=other_ja.astype(np.float16).tobytes(),
+                vi_craft_score=88.0,
+            )
+            conn.execute(
+                "UPDATE faces SET vi_craft_flaws_json=? WHERE face_uid=?",
+                (json.dumps(["demo_stamp_test"]), "ja_target:0"),
+            )
+            conn.commit()
+            font_db._refresh_feature_stats(conn)
+            conn.close()
+
+            probe_img = td_p / "ja_probe.png"
+            im = Image.new("RGB", (320, 96), (255, 255, 255))
+            ImageDraw.Draw(im).rectangle([20, 20, 300, 76], fill=(20, 20, 20))
+            im.save(probe_img)
+
+            args_ja = argparse.Namespace(
+                image=str(probe_img), db=str(db_p), invert=False, vi_only=True,
+                no_allcaps=False, style=None, top=5, text=None, contact_sheet=None,
+                verify_libass=False, remote=False, script="ja", variant="fp16",
+                canonical_only=False, min_vi_craft=None, no_fontrec=False,
+            )
+            buf = io.StringIO()
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=q_ja), \
+                 contextlib.redirect_stdout(buf):
+                rc = font_db.cmd_match_image(args_ja)
+            self.assertEqual(rc, 0)
+            out_ja = json.loads(buf.getvalue())
+            self.assertEqual(out_ja["scoring_mode"], "fontrec_morph")
+            self.assertEqual(len(out_ja["candidates"]), 2)
+            self.assertEqual(out_ja["candidates"][0]["face_uid"], "ja_target:0")
+            self.assertEqual(out_ja["candidates"][0]["vi_craft_flaws"], ["demo_stamp_test"])
+
+            # --text filtering on match-image skips missing glyph font first
+            args_txt = argparse.Namespace(
+                image=str(probe_img), db=str(db_p), invert=False, vi_only=True,
+                no_allcaps=False, style=None, top=1, text="Đêm — thử", contact_sheet=None,
+                verify_libass=False, remote=False, script="ja", variant="fp16",
+                canonical_only=False, min_vi_craft=None, no_fontrec=False,
+            )
+            def _fake_check(path_str, face_idx, text):
+                return ["—"] if "ja_target" in path_str else []
+
+            buf2 = io.StringIO()
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=q_ja), \
+                 mock.patch.object(font_db, "_check_text_in_tt", side_effect=_fake_check), \
+                 contextlib.redirect_stdout(buf2):
+                rc2 = font_db.cmd_match_image(args_txt)
+            self.assertEqual(rc2, 0)
+            out_txt = json.loads(buf2.getvalue())
+            self.assertEqual(out_txt["candidates"][0]["face_uid"], "ja_other:0")
+            self.assertEqual(out_txt["candidates"][0]["missing_text_chars"], [])
+
+            # match-attrs also exposes vi_craft_flaws
+            args_ma = argparse.Namespace(
+                attrs='{"weight_visual": 50}', preset=None, db=str(db_p), vi_only=True,
+                no_allcaps=False, canonical_only=False, min_vi_craft=None,
+                text=None, top=5, contact_sheet=None, verify_libass=False,
+            )
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                rc3 = font_db.cmd_match_attrs(args_ma)
+            self.assertEqual(rc3, 0)
+            out_ma = json.loads(buf3.getvalue())
+            self.assertTrue(all("vi_craft_flaws" in c for c in out_ma["candidates"]))
+
 
 if __name__ == "__main__":
     unittest.main()
