@@ -328,10 +328,11 @@ class TestFontDbV2(unittest.TestCase):
         self.assertEqual(wins_s[0].dtype, np.uint8)
         # Right padded area should match border mean (~210)
         self.assertGreater(float(wins_s[0][:, 400:].mean()), 200.0)
-        # Worker parity
+        # Worker parity (font_db uses pure-PIL LANCZOS/BICUBIC for zero-cv2; worker uses cv2)
         w_short = embed_mod._fontrec_windows(Image.fromarray(short, mode="RGB"))
         self.assertEqual(len(w_short), 1)
-        np.testing.assert_array_equal(wins_s[0], w_short[0])
+        self.assertEqual(wins_s[0].shape, w_short[0].shape)
+        self.assertLess(float(np.abs(wins_s[0].astype(np.float32) - w_short[0].astype(np.float32)).mean()), 2.0)
 
         # 2. Wide image -> multiple overlapping 512px windows
         wide = np.full((128, 1200, 3), 255, dtype=np.uint8)
@@ -343,7 +344,7 @@ class TestFontDbV2(unittest.TestCase):
             self.assertEqual(win.shape, (128, 512, 3))
         w_wide = embed_mod._fontrec_windows(Image.fromarray(wide, mode="RGB"))
         self.assertEqual(len(wins_w), len(w_wide))
-        np.testing.assert_array_equal(wins_w[-1], w_wide[-1])
+        self.assertLess(float(np.abs(wins_w[-1].astype(np.float32) - w_wide[-1].astype(np.float32)).mean()), 2.0)
 
         # 3. Tall vertical image (h > 1.4*w) -> rotated 90 deg CCW before scaling
         tall = np.full((240, 80, 3), 240, dtype=np.uint8)
@@ -355,7 +356,8 @@ class TestFontDbV2(unittest.TestCase):
         self.assertLess(float(wins_t[0][:, :40].mean()), 60.0)
         self.assertGreater(float(wins_t[0][:, 200:300].mean()), 200.0)
         w_tall = embed_mod._fontrec_windows(Image.fromarray(tall, mode="RGB"))
-        np.testing.assert_array_equal(wins_t[0], w_tall[0])
+        self.assertEqual(wins_t[0].shape, w_tall[0].shape)
+        self.assertLess(float(np.abs(wins_t[0].astype(np.float32) - w_tall[0].astype(np.float32)).mean()), 2.0)
 
         # 4. 2D grayscale & RGBA accepted cleanly
         gray2d = np.full((64, 120), 180, dtype=np.uint8)
@@ -1381,6 +1383,352 @@ class TestFontDbV2(unittest.TestCase):
             self.assertEqual(res["candidates"][0]["family_id1"], "DejaSansTarget")
             self.assertEqual(res["candidates"][0]["ass_fontname"], "DejaSansTarget")
             self.assertGreater(res["candidates"][0]["iou"], 0.70)
+
+    def test_preprocess_fontrec_image_crop_rotate_color_threshold_invert(self):
+        # 1. Crop (tuple + string + safe clamping)
+        base = np.full((100, 200, 3), 220, dtype=np.uint8)
+        base[20:60, 40:120] = (10, 20, 30)
+        c1 = font_db._preprocess_fontrec_image(base, crop=(40, 20, 80, 40))
+        self.assertEqual(c1.shape, (40, 80, 3))
+        self.assertEqual(tuple(c1[0, 0]), (10, 20, 30))
+        c2 = font_db._preprocess_fontrec_image(base, crop="-10, 90, 500, 500")
+        self.assertEqual(c2.shape, (10, 200, 3))
+        with self.assertRaises(ValueError):
+            font_db._preprocess_fontrec_image(base, crop="10,10,0,20")
+
+        # 2. Rotation (expand=True, border-mean fill, safe huge-canvas guard)
+        bar = np.full((40, 120, 3), 200, dtype=np.uint8)
+        bar[15:25, 10:110] = 20
+        rot = font_db._preprocess_fontrec_image(bar, rotate_deg=90.0)
+        self.assertEqual(rot.shape[:2], (120, 40))
+        # Border fill stays ~200
+        rot45 = font_db._preprocess_fontrec_image(bar, rotate_deg=45.0)
+        self.assertGreater(rot45.shape[0], 40)
+        self.assertGreater(float(rot45[0, 0, 0]), 180.0)
+        # Absurdly huge rotated canvas rejected safely
+        huge = np.zeros((7000, 7000, 3), dtype=np.uint8)
+        with self.assertRaises(ValueError):
+            font_db._preprocess_fontrec_image(huge, rotate_deg=45.0)
+
+        # 3. Color-key isolation: exact Euclidean RGB distance sqrt((dr^2+dg^2+db^2)/3) <= color_range
+        # Target #FF0000 = (255, 0, 0), range=35.0
+        # Pixel A (255, 30, 30) -> sqrt((0 + 900 + 900)/3) = sqrt(600) = 24.49 <= 35 -> black 0
+        # Pixel B (200, 50, 50) -> sqrt((3025 + 2500 + 2500)/3) = 51.72 > 35 -> white 255
+        img_col = np.full((20, 20, 3), (200, 50, 50), dtype=np.uint8)
+        img_col[5:15, 5:15] = (255, 30, 30)
+        iso = font_db._preprocess_fontrec_image(img_col, color_hex="#FF0000", color_range=35.0)
+        self.assertEqual(tuple(iso[10, 10]), (0, 0, 0))
+        self.assertEqual(tuple(iso[0, 0]), (255, 255, 255))
+        # Also supports no-# hex
+        iso2 = font_db._preprocess_fontrec_image(img_col, color_hex="ff0000", color_range=35.0)
+        np.testing.assert_array_equal(iso, iso2)
+
+        # 4. Threshold (luminance < T -> black 0, else white 255)
+        grad = np.zeros((10, 20, 3), dtype=np.uint8)
+        grad[:, :10] = 60
+        grad[:, 10:] = 200
+        thr = font_db._preprocess_fontrec_image(grad, threshold=128)
+        self.assertEqual(int(thr[5, 2, 0]), 0)
+        self.assertEqual(int(thr[5, 15, 0]), 255)
+        with self.assertRaises(ValueError):
+            font_db._preprocess_fontrec_image(grad, threshold=300)
+
+        # 5. Invert applied cleanly to RGB before _fontrec_windows
+        inv = font_db._preprocess_fontrec_image(grad, invert=True)
+        self.assertEqual(int(inv[5, 2, 0]), 195)
+        self.assertEqual(int(inv[5, 15, 0]), 55)
+
+        # Verify _embed_image_fontrec forwards invert=True before _fontrec_windows
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dark.png"
+            Image.fromarray(np.full((40, 100, 3), 20, dtype=np.uint8), mode="RGB").save(p)
+            seen_means: list[float] = []
+
+            class _CaptureSess:
+                def get_inputs(self):
+                    return [argparse.Namespace(name="x")]
+
+                def get_outputs(self):
+                    return [argparse.Namespace(name="y")]
+
+                def run(self, _outs, feed):
+                    batch = feed["x"]
+                    seen_means.append(float(batch.mean()))
+                    v = np.zeros((batch.shape[0], 512), dtype=np.float32)
+                    v[:, 0] = 1.0
+                    return [v]
+
+            font_db._embed_image_fontrec(p, sess=_CaptureSess(), invert=False)
+            font_db._embed_image_fontrec(p, sess=_CaptureSess(), invert=True)
+            self.assertLess(seen_means[0], 30.0)
+            self.assertGreater(seen_means[1], 225.0)
+
+    def test_zero_cv2_fontrec_windows_and_pure_fontrec_match_image(self):
+        with mock.patch.object(font_db, "cv2", None):
+            # _fontrec_windows works with cv2=None (both downscale & upscale)
+            big = np.full((256, 400, 3), 230, dtype=np.uint8)
+            big[40:200, 50:350] = 15
+            small = np.full((64, 120, 3), 230, dtype=np.uint8)
+            small[10:50, 20:100] = 15
+            self.assertEqual(font_db._fontrec_windows(big)[0].shape, (128, 512, 3))
+            self.assertEqual(font_db._fontrec_windows(small)[0].shape, (128, 512, 3))
+
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                db_p = td_p / "pure_fr.sqlite"
+                conn = _make_base_db(db_p)
+                q_vec = np.zeros(512, dtype=np.float32)
+                q_vec[0] = 1.0
+                other_vec = np.zeros(512, dtype=np.float32)
+                other_vec[1] = 1.0
+                # Insert two faces (deliberately give BestFont bad morph features to verify no morph contamination)
+                _insert_synthetic_face(
+                    conn, "best:0", family="BestFont", primary_path=str(DEJAVU_SANS),
+                    fontrec_emb_latin=q_vec.astype(np.float16).tobytes(),
+                    stroke_ratio=0.99, edge_roughness=4.9,
+                )
+                _insert_synthetic_face(
+                    conn, "worst:0", family="WorstFont", primary_path=str(DEJAVU_SERIF),
+                    fontrec_emb_latin=other_vec.astype(np.float16).tobytes(),
+                    stroke_ratio=0.12, edge_roughness=1.0,
+                )
+                conn.commit()
+                conn.close()
+
+                probe = td_p / "probe.png"
+                Image.new("RGB", (180, 60), (255, 255, 255)).save(probe)
+
+                for mode in ("auto", "fontrec"):
+                    args = argparse.Namespace(
+                        db=str(db_p), image=str(probe), crop=None, rotate=0.0,
+                        color=None, color_range=35.0, threshold=None, invert=False,
+                        mode=mode, script="auto", variant="fp16", no_fontrec=False,
+                        vi_only=True, no_allcaps=False, canonical_only=False,
+                        min_vi_craft=None, source_root=None, license=None,
+                        available_only=False, style=None, remote=False, text=None,
+                        top=5, contact_sheet=None, verify_libass=False,
+                    )
+                    with mock.patch.object(font_db, "_embed_image_fontrec", return_value=q_vec):
+                        rc, out = _capture_call(font_db.cmd_match_image, args)
+                    self.assertEqual(rc, 0)
+                    res = json.loads(out)
+                    self.assertEqual(res["scoring_mode"], "fontrec_only")
+                    self.assertEqual(res["candidates"][0]["family_id1"], "BestFont")
+                    self.assertIsNone(res["candidates"][0]["morph_distance"])
+                    self.assertEqual(res["candidates"][0]["matched_script_key"], "latin")
+                    self.assertGreater(res["candidates"][0]["fontrec_sim"], 0.99)
+
+    def test_multikey_max_pooling_beats_averaged_centroid_and_schema_compat(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "multikey.sqlite"
+            conn = _make_base_db(db_p)
+
+            # Verify faces_fts stays 9 columns and face_fontrec_keys + index exist
+            fts_cols = [r[1] for r in conn.execute("PRAGMA table_info(faces_fts)").fetchall()]
+            self.assertEqual(len(fts_cols), 9)
+            idx_names = {r[1] for r in conn.execute("PRAGMA index_list(face_fontrec_keys)").fetchall()}
+            self.assertIn("idx_face_fontrec_keys_script", idx_names)
+
+            e0 = np.zeros(512, dtype=np.float32); e0[0] = 1.0  # pure "vi" direction
+            e1 = np.zeros(512, dtype=np.float32); e1[1] = 1.0  # pure "latin" direction
+            avg = (e0 + e1) / np.linalg.norm(e0 + e1)  # blurred centroid (~0.7071 cosine to e0)
+
+            _insert_synthetic_face(conn, "multi:0", family="MultiKeyFont", primary_path=str(DEJAVU_SANS))
+            _insert_synthetic_face(
+                conn, "avg:0", family="BlurredCentroidFont", primary_path=str(DEJAVU_SERIF),
+                fontrec_emb_latin=avg.astype(np.float16).tobytes(),
+            )
+            _insert_synthetic_face(
+                conn, "legacy:0", family="LegacyLatinOnly", primary_path=str(DEJAVU_SANS),
+                fontrec_emb_latin=(0.6 * e0 + 0.8 * e1).astype(np.float16).tobytes(),
+            )
+            conn.execute(
+                "INSERT INTO face_fontrec_keys (face_uid, script_key, emb, model_tag, updated_at) VALUES (?, ?, ?, ?, ?)",
+                ("multi:0", "vi", e0.astype(np.float16).tobytes(), "test", "2026-01-01T00:00:01Z"),
+            )
+            conn.execute(
+                "INSERT INTO face_fontrec_keys (face_uid, script_key, emb, model_tag, updated_at) VALUES (?, ?, ?, ?, ?)",
+                ("multi:0", "latin", e1.astype(np.float16).tobytes(), "test", "2026-01-01T00:00:02Z"),
+            )
+            conn.commit()
+            conn.close()
+
+            probe = td_p / "q.png"
+            Image.new("RGB", (160, 50), (255, 255, 255)).save(probe)
+
+            # Query along e0 with --script auto: MultiKeyFont max-pools to ~1.0 ("vi"), beating BlurredCentroidFont (~0.707)
+            args = argparse.Namespace(
+                db=str(db_p), image=str(probe), crop=None, rotate=0.0,
+                color=None, color_range=35.0, threshold=None, invert=False,
+                mode="fontrec", script="auto", variant="fp16", no_fontrec=False,
+                vi_only=True, no_allcaps=False, canonical_only=False,
+                min_vi_craft=None, source_root=None, license=None,
+                available_only=False, style=None, remote=False, text=None,
+                top=5, contact_sheet=None, verify_libass=False,
+            )
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=e0):
+                rc, out = _capture_call(font_db.cmd_match_image, args)
+            self.assertEqual(rc, 0)
+            res = json.loads(out)
+            self.assertEqual(res["candidates"][0]["family_id1"], "MultiKeyFont")
+            self.assertEqual(res["candidates"][0]["matched_script_key"], "vi")
+            self.assertGreater(res["candidates"][0]["fontrec_sim"], 0.99)
+            self.assertEqual(res["candidates"][1]["family_id1"], "BlurredCentroidFont")
+            self.assertAlmostEqual(res["candidates"][1]["fontrec_sim"], 0.7071, places=2)
+            self.assertEqual(res["candidates"][1]["matched_script_key"], "latin")
+
+            # Filtering to --script latin excludes "vi" key -> BlurredCentroidFont (~0.707) beats MultiKeyFont (0.0)
+            args.script = "latin"
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=e0):
+                rc2, out2 = _capture_call(font_db.cmd_match_image, args)
+            self.assertEqual(rc2, 0)
+            res2 = json.loads(out2)
+            self.assertEqual(res2["candidates"][0]["family_id1"], "BlurredCentroidFont")
+            self.assertEqual(res2["candidates"][0]["matched_script_key"], "latin")
+
+            # Verify cmd_embed_fontrec --scripts vi,latin populates face_fontrec_keys + legacy fontrec_emb_latin
+            conn2 = sqlite3.connect(str(db_p))
+            _insert_synthetic_face(conn2, "emb_t:0", family="EmbedTarget", primary_path=str(DEJAVU_SANS))
+            conn2.commit()
+            conn2.close()
+
+            class _FakeSess:
+                def get_inputs(self):
+                    return [argparse.Namespace(name="x")]
+
+                def get_outputs(self):
+                    return [argparse.Namespace(name="y")]
+
+                def run(self, _outs, feed):
+                    n = feed["x"].shape[0]
+                    v = np.zeros((n, 512), dtype=np.float32)
+                    v[:, 3] = 1.0
+                    return [v]
+
+            emb_args = argparse.Namespace(
+                db=str(db_p), model=None, variant="fp16", download_model=False,
+                threads=1, script="both", scripts="vi,latin", vi_only=True,
+                limit=10, force=False,
+            )
+            with mock.patch.object(font_db, "_get_fontrec_session", return_value=_FakeSess()):
+                rc_e, out_e = _capture_call(font_db.cmd_embed_fontrec, emb_args)
+            self.assertEqual(rc_e, 0)
+            res_e = json.loads(out_e)
+            self.assertGreaterEqual(res_e["keys_embedded"]["vi"], 1)
+            self.assertGreaterEqual(res_e["keys_embedded"]["latin"], 1)
+            conn3 = sqlite3.connect(str(db_p))
+            ks = {r[0] for r in conn3.execute("SELECT script_key FROM face_fontrec_keys WHERE face_uid='emb_t:0'").fetchall()}
+            self.assertEqual(ks, {"vi", "latin"})
+            leg_lat = conn3.execute("SELECT fontrec_emb_latin FROM faces WHERE face_uid='emb_t:0'").fetchone()[0]
+            self.assertIsNotNone(leg_lat)
+            conn3.close()
+
+    def test_render_fontrec_line_x_height_normalization(self):
+        if not DEJAVU_SANS.is_file():
+            self.skipTest("DejaVuSans.ttf not found")
+        # target_x_height=100 should normalize 'x' ink height to ~100px regardless of size arg
+        im_a = font_db._render_fontrec_line(str(DEJAVU_SANS), 0, "xxx", size=48, target_x_height=100)
+        im_b = font_db._render_fontrec_line(str(DEJAVU_SANS), 0, "xxx", size=96, target_x_height=100)
+        self.assertIsNotNone(im_a)
+        self.assertIsNotNone(im_b)
+        # Ink height = image height minus 16px (8px top + 8px bottom margin)
+        h_a = im_a.size[1] - 16
+        h_b = im_b.size[1] - 16
+        self.assertEqual(h_a, h_b)
+        self.assertAlmostEqual(h_a, 100, delta=6)
+
+        # target_x_height=50 -> roughly half height
+        im_50 = font_db._render_fontrec_line(str(DEJAVU_SANS), 0, "xxx", size=96, target_x_height=50)
+        self.assertIsNotNone(im_50)
+        h_50 = im_50.size[1] - 16
+        self.assertAlmostEqual(h_50, 50, delta=5)
+
+        # target_x_height=None preserves backwards-compatible raw size scaling
+        im_raw_48 = font_db._render_fontrec_line(str(DEJAVU_SANS), 0, "xxx", size=48, target_x_height=None)
+        im_raw_96 = font_db._render_fontrec_line(str(DEJAVU_SANS), 0, "xxx", size=96, target_x_height=None)
+        self.assertIsNotNone(im_raw_48)
+        self.assertIsNotNone(im_raw_96)
+        self.assertLess(im_raw_48.size[1], im_raw_96.size[1])
+
+    def test_fontrec_fp16_sidecar_cache_build_invalidation_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "cache_test.sqlite"
+            conn = _make_base_db(db_p)
+            v1 = np.zeros(512, dtype=np.float32); v1[0] = 1.0
+            v2 = np.zeros(512, dtype=np.float32); v2[1] = 1.0
+            _insert_synthetic_face(
+                conn, "c1:0", family="CacheOne", primary_path=str(DEJAVU_SANS),
+                fontrec_emb_latin=v1.astype(np.float16).tobytes(),
+            )
+            conn.commit()
+
+            # 1. First load builds sidecar files
+            mat1, uids1, keys1, hit1 = font_db._load_or_build_fontrec_cache(conn, db_p)
+            self.assertFalse(hit1)
+            self.assertEqual(mat1.dtype, np.float16)
+            self.assertEqual(mat1.shape, (1, 512))
+            self.assertEqual(uids1, ["c1:0"])
+            self.assertEqual(keys1, ["latin"])
+            npy_p, meta_p = font_db._fontrec_cache_paths(db_p)
+            self.assertTrue(npy_p.is_file())
+            self.assertTrue(meta_p.is_file())
+
+            # 2. Second load hits cache
+            mat2, uids2, keys2, hit2 = font_db._load_or_build_fontrec_cache(conn, db_p)
+            self.assertTrue(hit2)
+            np.testing.assert_array_equal(mat1, mat2)
+
+            # 3. Adding a key in face_fontrec_keys invalidates cache via fingerprint
+            conn.execute(
+                "INSERT INTO face_fontrec_keys (face_uid, script_key, emb, model_tag, updated_at) VALUES (?, ?, ?, ?, ?)",
+                ("c1:0", "vi", v2.astype(np.float16).tobytes(), "test", "2026-01-01T00:00:05.123456+00:00"),
+            )
+            conn.commit()
+            mat3, uids3, keys3, hit3 = font_db._load_or_build_fontrec_cache(conn, db_p)
+            self.assertFalse(hit3)
+            self.assertEqual(mat3.shape, (2, 512))
+            self.assertEqual(set(keys3), {"vi", "latin"})
+
+            # 4. Subsequent load hits updated cache
+            _, _, _, hit4 = font_db._load_or_build_fontrec_cache(conn, db_p)
+            self.assertTrue(hit4)
+            conn.close()
+
+            # 5. Graceful fallback on :memory: DB (no files written)
+            mem = sqlite3.connect(":memory:")
+            font_db.init_db(mem)
+            _insert_synthetic_face(
+                mem, "m1:0", family="MemFace", primary_path=str(DEJAVU_SANS),
+                fontrec_emb_latin=v1.astype(np.float16).tobytes(),
+            )
+            mem.commit()
+            mat_m, uids_m, keys_m, hit_m = font_db._load_or_build_fontrec_cache(mem, ":memory:")
+            self.assertFalse(hit_m)
+            self.assertEqual(mat_m.shape, (1, 512))
+            self.assertEqual(uids_m, ["m1:0"])
+            mem.close()
+
+            # 6. Graceful fallback on read-only directory
+            ro_dir = td_p / "ro_dir"
+            ro_dir.mkdir()
+            ro_db = ro_dir / "ro.sqlite"
+            conn_ro = _make_base_db(ro_db)
+            _insert_synthetic_face(
+                conn_ro, "r1:0", family="ReadOnlyFace", primary_path=str(DEJAVU_SANS),
+                fontrec_emb_latin=v1.astype(np.float16).tobytes(),
+            )
+            conn_ro.commit()
+            try:
+                os.chmod(ro_dir, 0o555)
+                mat_ro, uids_ro, keys_ro, hit_ro = font_db._load_or_build_fontrec_cache(conn_ro, ro_db)
+                self.assertFalse(hit_ro)
+                self.assertEqual(mat_ro.shape, (1, 512))
+                self.assertEqual(uids_ro, ["r1:0"])
+            finally:
+                os.chmod(ro_dir, 0o755)
+                conn_ro.close()
 
 
 if __name__ == "__main__":
