@@ -264,11 +264,54 @@ def _run_fontrec_embeddings(
 
     print(f"FontRec backend ready: {used_backend}", flush=True)
 
-    # Embed a flat list of (face_idx, image_idx, window_arr) -> normalized per-face arrays
+    # Stream windows per batch so peak RAM stays bounded (< ~200 MB even for 5k+ faces).
     def _embed_group(key: str, target: Any, fallback_card: bool) -> dict[str, int]:
         stats = {"faces_primary": 0, "faces_card_fallback": 0, "faces_missing": 0, "images": 0, "windows": 0, "bad_images": 0}
-        # Map (face_idx, local_img_idx) -> windows
-        win_items: list[tuple[int, int, Any]] = []
+        img_sums: dict[tuple[int, int], Any] = {}
+        buf: list[tuple[int, int, Any]] = []
+
+        if torch_model is not None:
+            import torch
+
+            bs = max(1, int(batch_size))
+
+            def _flush(chunk: list[tuple[int, int, Any]]) -> None:
+                if not chunk:
+                    return
+                batch_np = np.stack([it[2] for it in chunk], axis=0)
+                with torch.inference_mode():
+                    inp_t = torch.from_numpy(batch_np).to(torch_device)
+                    with torch.autocast(torch_device, dtype=torch.float16, enabled=(torch_device == "cuda")):
+                        out_t = torch_model(inp_t)
+                    out_np = out_t.float().cpu().numpy()
+                for j, (fidx, img_i, _) in enumerate(chunk):
+                    ik = (fidx, img_i)
+                    if ik in img_sums:
+                        img_sums[ik] += out_np[j]
+                    else:
+                        img_sums[ik] = out_np[j].astype(np.float32, copy=True)
+
+        else:
+            assert onnx_meta is not None
+            sess, in_name, out_name, fixed_bs = onnx_meta
+            bs = fixed_bs if fixed_bs is not None else max(1, int(batch_size))
+            in_type = sess.get_inputs()[0].type
+            cast_f32 = "float" in str(in_type).lower()
+
+            def _flush(chunk: list[tuple[int, int, Any]]) -> None:
+                if not chunk:
+                    return
+                batch_np = np.stack([it[2] for it in chunk], axis=0)
+                if cast_f32:
+                    batch_np = batch_np.astype(np.float32)
+                out_np = sess.run([out_name], {in_name: batch_np})[0]
+                for j, (fidx, img_i, _) in enumerate(chunk):
+                    ik = (fidx, img_i)
+                    if ik in img_sums:
+                        img_sums[ik] += out_np[j]
+                    else:
+                        img_sums[ik] = out_np[j].astype(np.float32, copy=True)
+
         for fidx, m in enumerate(manifest):
             raw_paths = m.get(key) or []
             if isinstance(raw_paths, str):
@@ -301,7 +344,10 @@ def _run_fontrec_embeddings(
                 stats["images"] += 1
                 stats["windows"] += len(wins)
                 for w_arr in wins:
-                    win_items.append((fidx, img_i, w_arr))
+                    buf.append((fidx, img_i, w_arr))
+                    if len(buf) >= bs:
+                        _flush(buf)
+                        buf.clear()
             if face_imgs > 0:
                 if used_fb:
                     stats["faces_card_fallback"] += 1
@@ -310,46 +356,12 @@ def _run_fontrec_embeddings(
             else:
                 stats["faces_missing"] += 1
 
-        if not win_items:
+        if buf:
+            _flush(buf)
+            buf.clear()
+
+        if not img_sums:
             return stats
-
-        img_sums: dict[tuple[int, int], Any] = {}
-        if torch_model is not None:
-            import torch
-
-            bs = max(1, int(batch_size))
-            with torch.inference_mode():
-                for s in range(0, len(win_items), bs):
-                    chunk = win_items[s : s + bs]
-                    batch_np = np.stack([it[2] for it in chunk], axis=0)
-                    inp_t = torch.from_numpy(batch_np).to(torch_device)
-                    with torch.autocast(torch_device, dtype=torch.float16, enabled=(torch_device == "cuda")):
-                        out_t = torch_model(inp_t)
-                    out_np = out_t.float().cpu().numpy()
-                    for j, (fidx, img_i, _) in enumerate(chunk):
-                        ik = (fidx, img_i)
-                        if ik in img_sums:
-                            img_sums[ik] += out_np[j]
-                        else:
-                            img_sums[ik] = out_np[j].astype(np.float32, copy=True)
-        else:
-            assert onnx_meta is not None
-            sess, in_name, out_name, fixed_bs = onnx_meta
-            bs = fixed_bs if fixed_bs is not None else max(1, int(batch_size))
-            in_type = sess.get_inputs()[0].type
-            cast_f32 = "float" in str(in_type).lower()
-            for s in range(0, len(win_items), bs):
-                chunk = win_items[s : s + bs]
-                batch_np = np.stack([it[2] for it in chunk], axis=0)
-                if cast_f32:
-                    batch_np = batch_np.astype(np.float32)
-                out_np = sess.run([out_name], {in_name: batch_np})[0]
-                for j, (fidx, img_i, _) in enumerate(chunk):
-                    ik = (fidx, img_i)
-                    if ik in img_sums:
-                        img_sums[ik] += out_np[j]
-                    else:
-                        img_sums[ik] = out_np[j].astype(np.float32, copy=True)
 
         # Average normalized per-image vectors per face, then L2-normalize to float16
         face_sums: dict[int, Any] = {}
