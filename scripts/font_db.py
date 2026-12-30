@@ -4828,23 +4828,42 @@ def cmd_match_font(args: argparse.Namespace) -> int:
     use_dino = bool(q_dino is not None and np.isfinite(dino_sims).sum() >= min_pool)
     use_neural = use_dna or use_fr
     if use_neural:
-        dna_d = np.where(np.isfinite(dna_sims), 1.0 - dna_sims, 0.55)
-        fr_d = np.where(np.isfinite(fr_sims), 1.0 - fr_sims, 0.55)
-        dino_d = np.where(np.isfinite(dino_sims), 1.0 - dino_sims, dna_d if use_dna else fr_d)
+        valid_dna = np.isfinite(dna_sims)
+        valid_fr = np.isfinite(fr_sims)
+        valid_dino = np.isfinite(dino_sims)
+        miss_dna = max(0.88, float(1.0 - np.nanpercentile(dna_sims, 10))) if valid_dna.any() else 0.90
+        miss_fr = max(0.88, float(1.0 - np.nanpercentile(fr_sims, 10))) if valid_fr.any() else 0.90
+        miss_dino = max(0.88, float(1.0 - np.nanpercentile(dino_sims, 10))) if valid_dino.any() else 0.90
+        dna_d = np.where(valid_dna, 1.0 - dna_sims, miss_dna)
+        fr_d = np.where(valid_fr, 1.0 - fr_sims, miss_fr)
+        dino_d = np.where(valid_dino, 1.0 - dino_sims, miss_dino)
+        # Per-candidate weighted average over AVAILABLE neural modalities so vault fonts
+        # with fontrec (but no dna_emb) are NEVER penalized for missing dna_emb.
+        num = np.zeros(len(rows), dtype=np.float32)
+        den = np.zeros(len(rows), dtype=np.float32)
+        if use_dna:
+            w_d = 0.45 if (use_fr and use_dino) else (0.55 if use_fr else (0.62 if use_dino else 1.0))
+            num += np.where(valid_dna, w_d * dna_d, 0.0)
+            den += np.where(valid_dna, w_d, 0.0)
+        if use_fr:
+            w_f = 0.35 if (use_dna and use_dino) else (0.45 if use_dna else 1.0)
+            num += np.where(valid_fr, w_f * fr_d, 0.0)
+            den += np.where(valid_fr, w_f, 0.0)
+        if use_dino:
+            w_i = 0.20 if (use_dna and use_fr) else 0.38
+            num += np.where(valid_dino, w_i * dino_d, 0.0)
+            den += np.where(valid_dino, w_i, 0.0)
+        miss_any = max(miss_dna if use_dna else 0.88, miss_fr if use_fr else 0.88)
+        neural_d = np.where(den > 1e-6, num / np.maximum(den, 1e-6), miss_any)
         if use_dna and use_fr and use_dino:
-            neural_d = 0.45 * dna_d + 0.35 * fr_d + 0.20 * dino_d
             scoring_mode = "neural_dna_fontrec_dino"
         elif use_dna and use_fr:
-            neural_d = 0.55 * dna_d + 0.45 * fr_d
             scoring_mode = "neural_dna_fontrec"
         elif use_fr:
-            neural_d = fr_d
             scoring_mode = "neural_fontrec"
         elif use_dna and use_dino:
-            neural_d = 0.62 * dna_d + 0.38 * dino_d
             scoring_mode = "neural_dna_dino"
         else:
-            neural_d = dna_d
             scoring_mode = "neural_dna"
         dist = np.maximum(0.0, 0.62 * neural_d + 0.25 * phys_dist + 0.13 * v_dists + 0.60 * v_pens - r_boosts - craft_bonus)
     else:
@@ -5581,11 +5600,14 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             if cv is not None:
                 craft_bonus[i] = 0.02 * ((float(cv) - 70.0) / 100.0)
 
+    morph_bounded = np.minimum(morph_dist, 2.5) / 2.5
     if use_fontrec:
-        base_dist = np.maximum(0.0, (0.82 * np.where(np.isfinite(fr_sims_img), 1.0 - fr_sims_img, 0.65) + 0.18 * morph_dist).astype(np.float64) - craft_bonus)
+        miss_fr_img = max(0.92, float(1.0 - np.nanpercentile(fr_sims_img, 10)))
+        base_dist = np.maximum(0.0, (0.86 * np.where(np.isfinite(fr_sims_img), 1.0 - fr_sims_img, miss_fr_img) + 0.14 * morph_bounded).astype(np.float64) - craft_bonus)
         scoring_mode = "fontrec_morph"
     elif q_img_dna is not None and np.isfinite(dna_sims_img).sum() >= min_pool:
-        base_dist = np.maximum(0.0, (0.65 * np.where(np.isfinite(dna_sims_img), 1.0 - dna_sims_img, 0.6) + 0.35 * morph_dist).astype(np.float64) - craft_bonus)
+        miss_dna_img = max(0.92, float(1.0 - np.nanpercentile(dna_sims_img, 10)))
+        base_dist = np.maximum(0.0, (0.72 * np.where(np.isfinite(dna_sims_img), 1.0 - dna_sims_img, miss_dna_img) + 0.28 * morph_bounded).astype(np.float64) - craft_bonus)
         scoring_mode = "neural_dna_morph"
     else:
         base_dist = np.maximum(0.0, morph_dist.astype(np.float64) - craft_bonus)

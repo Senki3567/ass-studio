@@ -1275,6 +1275,61 @@ class TestFontDbV2(unittest.TestCase):
             )
             self.assertEqual(rows["non_vlm:0"]["visual_source"], "local_synth")
 
+    def test_missing_embedding_never_beats_real_fontrec_match(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "partial_fr.sqlite"
+            conn = _make_base_db(db_p)
+
+            q_vec = _make_unit_vec(512, 77)
+            # 12 fonts with fontrec (1 real match at sim ~0.42, 11 orthogonal ~0.0)
+            orth = _make_unit_vec(512, 88)
+            orth = orth - float(orth @ q_vec) * q_vec
+            orth /= np.linalg.norm(orth)
+            mid_vec = 0.42 * q_vec + float(np.sqrt(1.0 - 0.42**2)) * orth
+            mid_vec /= np.linalg.norm(mid_vec)
+
+            _insert_synthetic_face(
+                conn, "real_match:0", family="RealVaultMatch",
+                fontrec_emb_latin=mid_vec.astype(np.float16).tobytes(),
+                stroke_ratio=0.35, edge_roughness=1.9, vi_craft_score=80.0,
+            )
+            for i in range(11):
+                _insert_synthetic_face(
+                    conn, f"other_{i}:0", family=f"OtherFont{i}",
+                    fontrec_emb_latin=_make_unit_vec(512, 200 + i).astype(np.float16).tobytes(),
+                    vi_craft_score=80.0,
+                )
+            # 12 unembedded fonts (fontrec=None) with tiny morph distance
+            for i in range(12):
+                _insert_synthetic_face(
+                    conn, f"unemb_{i}:0", family=f"UnembeddedFont{i}",
+                    fontrec_emb_latin=None, vi_craft_score=95.0,
+                )
+            conn.commit()
+            font_db._refresh_feature_stats(conn)
+            conn.close()
+
+            probe_img = td_p / "probe.png"
+            im = Image.new("RGB", (320, 96), (255, 255, 255))
+            ImageDraw.Draw(im).rectangle([20, 20, 300, 76], fill=(20, 20, 20))
+            im.save(probe_img)
+
+            args = argparse.Namespace(
+                image=str(probe_img), db=str(db_p), invert=False, vi_only=True,
+                no_allcaps=False, style=None, top=5, text=None, contact_sheet=None,
+                verify_libass=False, remote=False, script="latin", variant="fp16",
+                canonical_only=False, min_vi_craft=None, no_fontrec=False,
+                source_root=None, license=None, available_only=False,
+            )
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=q_vec):
+                rc, out = _capture_call(font_db.cmd_match_image, args)
+            self.assertEqual(rc, 0)
+            res = json.loads(out)
+            self.assertEqual(res["scoring_mode"], "fontrec_morph")
+            self.assertEqual(res["candidates"][0]["family_id1"], "RealVaultMatch")
+            self.assertIsNotNone(res["candidates"][0]["fontrec_sim"])
+
 
 if __name__ == "__main__":
     unittest.main()
