@@ -1,0 +1,36 @@
+{
+  "schema": "ass-studio.model-manifest.v1",
+  "model": "fontrec",
+  "filename": "fontrec_fp16.onnx",
+  "license": "Apache-2.0",
+  "cache_relpath": "models/fontrec/fontrec_fp16.onnx",
+  "env_override": "ASS_STUDIO_FONTREC_MODEL",
+  "urls": [
+    "https://huggingface.co/luudanmatcuoi/fontrec-onnx/resolve/main/fontrec_fp16.onnx"
+  ],
+  "sha256": "33e17dd7cb1c4519074aa2552b815355569249b97e7e8b9d793acd426dc6f73a",
+  "size_bytes": 176394892,
+  "verify_sha256": true,
+  "default_variant": "fp16",
+  "variants": {
+    "fp16": {
+      "filename": "fontrec_fp16.onnx",
+      "cache_relpath": "models/fontrec/fontrec_fp16.onnx",
+      "urls": [
+        "https://huggingface.co/luudanmatcuoi/fontrec-onnx/resolve/main/fontrec_fp16.onnx"
+      ],
+      "sha256": "33e17dd7cb1c4519074aa2552b815355569249b97e7e8b9d793acd426dc6f73a",
+      "size_bytes": 176394892
+    },
+    "q8": {
+      "filename": "fontrec_q8.onnx",
+      "cache_relpath": "models/fontrec/fontrec_q8.onnx",
+      "urls": [
+        "https://huggingface.co/luudanmatcuoi/fontrec-onnx/resolve/main/fontrec_q8.onnx"
+      ],
+      "sha256": "47fc330cae5d131c7c21c7bd9156b96e89342cd93c899030c2da859c923370af",
+      "size_bytes": 88989819
+    }
+  },
+  "notes": "Lazy-downloaded on demand into $ASS_STUDIO_CACHE_DIR (or $XDG_CACHE_HOME/ass-studio or ~/.cache/ass-studio). Weights are excluded from git/skill packaging via .gitignore. Exported ONNX of seproDev/fontrec hosted at luudanmatcuoi/fontrec-onnx (Apache-2.0)."
+}

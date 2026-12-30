@@ -117,6 +117,476 @@ STYLE_VOCAB = [
     "symbol_dingbat",
 ]
 
+ATTR_24_NAMES = (
+    "weight_visual",
+    "width_condensed",
+    "serif_ness",
+    "contrast_stroke",
+    "roundness",
+    "sharp_angular",
+    "brush_organic",
+    "handwritten_casual",
+    "comic_sfx",
+    "horror_jagged",
+    "cute_playful",
+    "elegant_formal",
+    "vintage_retro",
+    "futuristic_tech",
+    "decorative_ornate",
+    "pixel_grid",
+    "grunge_distressed",
+    "calligraphic_flow",
+    "dramatic_impact",
+    "calm_neutral",
+    "dialogue_readability",
+    "sign_display_power",
+    "vertical_compactness",
+    "stroke_stability",
+)
+
+ANIME_ROLE_VOCAB = (
+    "dialogue_clean",
+    "comic_sfx",
+    "horror_jagged",
+    "school_chalk",
+    "scifi_hud",
+    "fantasy_serif",
+    "handwritten_note",
+    "brush_action",
+    "romantic_script",
+    "retro_pixel",
+    "clean_sign_bold",
+    "condensed_banner",
+    "cute_rounded_title",
+    "editorial_title",
+)
+
+ATTR_PRESETS: dict[str, dict[str, float]] = {
+    "horror_sign": {
+        "weight_visual": 78, "serif_ness": 18, "sharp_angular": 85, "brush_organic": 65,
+        "horror_jagged": 95, "grunge_distressed": 82, "dramatic_impact": 92,
+        "cute_playful": 5, "calm_neutral": 5, "dialogue_readability": 15, "sign_display_power": 92,
+        "stroke_stability": 22,
+    },
+    "dialogue_clean": {
+        "weight_visual": 42, "width_condensed": 48, "serif_ness": 10, "contrast_stroke": 22,
+        "roundness": 45, "brush_organic": 8, "handwritten_casual": 10, "horror_jagged": 0,
+        "grunge_distressed": 0, "calm_neutral": 85, "dialogue_readability": 96,
+        "sign_display_power": 38, "stroke_stability": 92,
+    },
+    "comic_sfx": {
+        "weight_visual": 85, "roundness": 35, "sharp_angular": 70, "brush_organic": 55,
+        "handwritten_casual": 65, "comic_sfx": 96, "dramatic_impact": 94,
+        "calm_neutral": 8, "dialogue_readability": 22, "sign_display_power": 94,
+    },
+    "chalk_school": {
+        "weight_visual": 52, "brush_organic": 72, "handwritten_casual": 85,
+        "cute_playful": 58, "grunge_distressed": 78, "vintage_retro": 45,
+        "dialogue_readability": 42, "sign_display_power": 72, "stroke_stability": 32,
+    },
+    "fantasy_serif": {
+        "weight_visual": 52, "serif_ness": 92, "contrast_stroke": 76,
+        "sharp_angular": 48, "elegant_formal": 88, "vintage_retro": 65,
+        "decorative_ornate": 55, "dramatic_impact": 68, "sign_display_power": 82,
+        "stroke_stability": 78,
+    },
+    "scifi_hud": {
+        "weight_visual": 56, "width_condensed": 62, "serif_ness": 5, "sharp_angular": 78,
+        "futuristic_tech": 94, "brush_organic": 2, "handwritten_casual": 2,
+        "calm_neutral": 62, "dialogue_readability": 68, "sign_display_power": 78,
+        "stroke_stability": 92,
+    },
+    "cute_rounded": {
+        "weight_visual": 64, "serif_ness": 5, "roundness": 94, "sharp_angular": 8,
+        "cute_playful": 95, "horror_jagged": 0, "grunge_distressed": 0,
+        "calm_neutral": 48, "dialogue_readability": 62, "sign_display_power": 80,
+        "stroke_stability": 78,
+    },
+    "brush_action": {
+        "weight_visual": 82, "brush_organic": 96, "sharp_angular": 62,
+        "comic_sfx": 75, "grunge_distressed": 65, "calligraphic_flow": 68,
+        "dramatic_impact": 95, "calm_neutral": 5, "sign_display_power": 94,
+        "stroke_stability": 24,
+    },
+    "romantic_script": {
+        "weight_visual": 38, "serif_ness": 20, "contrast_stroke": 70, "roundness": 62,
+        "handwritten_casual": 62, "elegant_formal": 86, "calligraphic_flow": 95,
+        "dramatic_impact": 42, "horror_jagged": 0, "grunge_distressed": 0,
+        "sign_display_power": 74,
+    },
+    "retro_pixel": {
+        "weight_visual": 58, "serif_ness": 0, "roundness": 5, "sharp_angular": 90,
+        "pixel_grid": 98, "vintage_retro": 88, "futuristic_tech": 52,
+        "brush_organic": 0, "calligraphic_flow": 0, "stroke_stability": 95,
+        "sign_display_power": 72,
+    },
+    "clean_sign_bold": {
+        "weight_visual": 82, "serif_ness": 8, "roundness": 38, "calm_neutral": 55,
+        "dramatic_impact": 78, "dialogue_readability": 64, "sign_display_power": 92,
+        "stroke_stability": 90, "grunge_distressed": 0,
+    },
+    "condensed_banner": {
+        "weight_visual": 76, "width_condensed": 92, "serif_ness": 10,
+        "dramatic_impact": 84, "vertical_compactness": 82, "sign_display_power": 90,
+        "stroke_stability": 86,
+    },
+    "vintage_editorial": {
+        "weight_visual": 50, "serif_ness": 84, "contrast_stroke": 62,
+        "vintage_retro": 85, "elegant_formal": 76, "dialogue_readability": 66,
+        "sign_display_power": 76,
+    },
+    "handwritten_note": {
+        "weight_visual": 36, "brush_organic": 38, "handwritten_casual": 94,
+        "cute_playful": 55, "dramatic_impact": 24, "dialogue_readability": 58,
+        "stroke_stability": 38,
+    },
+}
+
+VI_VIBE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "cổ trang": ("serif", "calligraphic", "elegant", "fantasy_serif", "vintage", "formal", "traditional"),
+    "co trang": ("serif", "calligraphic", "elegant", "fantasy_serif", "vintage", "formal", "traditional"),
+    "kiếm hiệp": ("brush", "calligraphic", "brush_action", "dramatic", "energetic", "serif", "fantasy_serif"),
+    "kiem hiep": ("brush", "calligraphic", "brush_action", "dramatic", "energetic", "serif", "fantasy_serif"),
+    "cổ điển": ("serif", "vintage", "retro", "elegant", "editorial_title", "classic"),
+    "co dien": ("serif", "vintage", "retro", "elegant", "editorial_title", "classic"),
+    "hoài cổ": ("vintage", "retro", "nostalgic", "serif", "distressed"),
+    "hoai co": ("vintage", "retro", "nostalgic", "serif", "distressed"),
+    "kinh dị": ("horror", "halloween", "spiky", "jagged", "horror_jagged", "distressed", "grunge", "rugged"),
+    "kinh di": ("horror", "halloween", "spiky", "jagged", "horror_jagged", "distressed", "grunge", "rugged"),
+    "ma quái": ("horror", "halloween", "spiky", "horror_jagged", "distressed", "dark"),
+    "đáng sợ": ("horror", "halloween", "horror_jagged", "spiky", "rough"),
+    "rùng rợn": ("horror", "horror_jagged", "distressed", "rough", "grunge"),
+    "truyện tranh": ("comic", "comic_sfx", "handwriting", "handwritten", "playful", "bold"),
+    "truyen tranh": ("comic", "comic_sfx", "handwriting", "handwritten", "playful", "bold"),
+    "hành động": ("brush", "brush_action", "comic_sfx", "energetic", "bold", "impact", "rugged"),
+    "hanh dong": ("brush", "brush_action", "comic_sfx", "energetic", "bold", "impact", "rugged"),
+    "dễ thương": ("cute", "playful", "rounded", "bubbly", "friendly", "cute_rounded_title"),
+    "de thuong": ("cute", "playful", "rounded", "bubbly", "friendly", "cute_rounded_title"),
+    "đáng yêu": ("cute", "playful", "rounded", "friendly", "cute_rounded_title"),
+    "tròn trịa": ("rounded", "rounded-sans", "rounded-terminals", "cute", "bubbly"),
+    "tron tria": ("rounded", "rounded-sans", "rounded-terminals", "cute", "bubbly"),
+    "mũm mĩm": ("rounded", "bubbly", "bold", "heavy", "cute"),
+    "nét cọ": ("brush", "brush-stroke", "brush_dry", "brush_action", "organic", "irregular"),
+    "net co": ("brush", "brush-stroke", "brush_dry", "brush_action", "organic", "irregular"),
+    "cọ khô": ("brush", "brush-stroke", "brush_dry", "distressed", "rough"),
+    "thư pháp": ("calligraphic", "calligraphy", "script", "romantic_script", "elegant", "brush"),
+    "thu phap": ("calligraphic", "calligraphy", "script", "romantic_script", "elegant", "brush"),
+    "phấn bảng": ("chalk", "crayon", "sketched", "distressed", "school_chalk", "textured"),
+    "phan bang": ("chalk", "crayon", "sketched", "distressed", "school_chalk", "textured"),
+    "bảng đen": ("chalk", "crayon", "school_chalk", "sketched", "textured"),
+    "phấn": ("chalk", "crayon", "school_chalk", "sketched", "textured"),
+    "sáp": ("crayon", "chalk", "sketched", "textured", "playful"),
+    "bút chì": ("sketched", "handwriting", "handwritten_note", "casual"),
+    "nghiêm túc": ("formal", "neutral", "clean", "serif", "humanist-sans", "dialogue_clean", "editorial_title"),
+    "nghiem tuc": ("formal", "neutral", "clean", "serif", "humanist-sans", "dialogue_clean", "editorial_title"),
+    "trang trọng": ("formal", "elegant", "serif", "editorial_title", "classic"),
+    "thanh lịch": ("elegant", "formal", "serif", "calligraphic", "romantic_script"),
+    "sang trọng": ("elegant", "formal", "serif", "high-contrast", "editorial_title"),
+    "lãng mạn": ("romantic_script", "script", "calligraphic", "elegant", "warm"),
+    "lang man": ("romantic_script", "script", "calligraphic", "elegant", "warm"),
+    "mềm mại": ("rounded", "soft", "friendly", "warm", "script"),
+    "viết tay": ("handwriting", "handwritten", "handwritten_note", "casual-script", "irregular"),
+    "viet tay": ("handwriting", "handwritten", "handwritten_note", "casual-script", "irregular"),
+    "ghi chú": ("handwritten_note", "handwriting", "casual", "friendly"),
+    "công nghệ": ("technical", "scifi_hud", "geometric-sans", "monoline", "futuristic"),
+    "khoa học viễn tưởng": ("scifi_hud", "technical", "futuristic", "geometric-sans"),
+    "tương lai": ("scifi_hud", "technical", "futuristic", "geometric-sans"),
+    "trò chơi": ("pixel-grid", "arcade", "retro_pixel", "pixel_bitmap", "playful"),
+    "máy tính": ("technical", "monospace", "pixel-grid", "scifi_hud"),
+    "hội thoại": ("dialogue_clean", "humanist-sans", "neutral", "clean", "monoline"),
+    "phụ đề": ("dialogue_clean", "humanist-sans", "neutral", "clean"),
+    "gọn gàng": ("clean", "neutral", "humanist-sans", "geometric-sans", "dialogue_clean"),
+    "mạnh mẽ": ("bold", "heavy", "clean_sign_bold", "energetic", "condensed"),
+    "đậm": ("bold", "heavy", "semibold"),
+    "mỏng": ("light", "thin"),
+    "nhẹ nhàng": ("light", "thin", "calm", "elegant", "neutral"),
+    "nứt nẻ": ("distressed", "rough", "grunge", "sketched", "rugged"),
+    "bụi bặm": ("distressed", "rugged", "rough", "brush-stroke"),
+    "hài hước": ("playful", "comic", "friendly", "bubbly", "cute"),
+    "tinh nghịch": ("playful", "bouncy-baseline", "cute", "comic"),
+    "học đường": ("school_chalk", "friendly", "handwritten_note", "cute", "chalk"),
+    "biển hiệu": ("clean_sign_bold", "condensed_banner", "display", "bold"),
+    "tiêu đề": ("display", "editorial_title", "clean_sign_bold", "condensed_banner"),
+    "hẹp": ("condensed", "condensed_banner", "narrow"),
+    "rộng": ("wide", "display"),
+    "nghiêng": ("slanted", "italic", "script"),
+    "sắc nhọn": ("sharp", "spiky", "angular", "horror_jagged"),
+    "góc cạnh": ("geometric-sans", "angular", "technical", "condensed"),
+}
+
+
+def _faces_columns(conn: sqlite3.Connection) -> set[str]:
+    return {r[1] for r in conn.execute("PRAGMA table_info(faces)").fetchall()}
+
+
+def _clamp_attr_dict(raw: dict[str, Any], base: dict[str, float] | None = None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k in ATTR_24_NAMES:
+        v = raw.get(k) if isinstance(raw, dict) else None
+        if v is None and base is not None:
+            v = base.get(k, 0.0)
+        try:
+            fv = float(v) if v is not None else 0.0
+            if not math.isfinite(fv):
+                fv = 0.0
+        except (TypeError, ValueError):
+            fv = 0.0
+        out[k] = round(max(0.0, min(100.0, fv)), 1)
+    return out
+
+
+def _attr_dict_to_blob(attr_dict: dict[str, float]) -> bytes:
+    arr = np.array([max(0.0, min(1.0, float(attr_dict.get(k, 0.0)) / 100.0)) for k in ATTR_24_NAMES], dtype=np.float32)
+    return arr.tobytes()
+
+
+def _attr_blob_to_dict(blob: bytes | None) -> dict[str, float] | None:
+    if not blob:
+        return None
+    arr = np.frombuffer(blob, dtype=np.float32)
+    if arr.shape[0] != len(ATTR_24_NAMES):
+        return None
+    return {k: round(float(max(0.0, min(1.0, arr[i])) * 100.0), 1) for i, k in enumerate(ATTR_24_NAMES)}
+
+
+def _safe_json_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str) and val.strip():
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            return []
+    return []
+
+
+def _bootstrap_attr_vec_from_row(row: dict[str, Any]) -> dict[str, float]:
+    """Deterministically estimate the 24-D style attribute vector (0..100) from measured geometry & tags."""
+    sp = str(row.get("style_primary") or "display_decorative")
+    cb = str(row.get("case_behavior") or "mixed")
+    sr = float(row.get("stroke_ratio") or 0.12)
+    wr = float(row.get("width_ratio") or 0.78)
+    scv = float(row.get("stroke_cv") or 0.45)
+    slant = abs(float(row.get("slant_deg") or 0.0))
+    jit = float(row.get("baseline_jitter") or 0.0)
+    rough = float(row.get("edge_roughness") or 1.0)
+    speck = float(row.get("speckle_holes") or 0.0)
+    serif = float(row.get("serif_flare") or 1.0)
+    tip = float(row.get("tip_roundness") or 0.85)
+    ohv = float(row.get("o_hv_contrast") or 1.1)
+    ocirc = float(row.get("o_circularity") or 0.78)
+    pix = float(row.get("pixel_o_score") or 0.25)
+    ccs = float(row.get("ink_components") or 1.0)
+    dq = str(row.get("diacritic_quality") or "")
+
+    tags = {t.casefold() for t in _safe_json_list(row.get("visual_tags_json"))}
+    moods = {m.casefold() for m in _safe_json_list(row.get("visual_moods_json"))}
+    stags = {t.casefold() for t in _safe_json_list(row.get("style_tags_json"))}
+    toks = tags | moods | stags
+    fam_low = str(row.get("family_id1") or "").lower()
+
+    def clip100(x: float) -> float:
+        return round(max(0.0, min(100.0, x)), 1)
+
+    weight_visual = clip100((sr - 0.03) / 0.22 * 100.0)
+    width_condensed = clip100((1.10 - wr) / 0.68 * 100.0)
+    serif_ness = clip100((serif - 1.05) / 0.65 * 100.0)
+    if sp == "serif":
+        serif_ness = max(serif_ness, 78.0)
+    elif sp == "slab_serif":
+        serif_ness = max(serif_ness, 68.0)
+
+    contrast_stroke = clip100(max((ohv - 1.0) / 1.8 * 100.0, (scv - 0.25) / 1.2 * 100.0))
+    roundness = clip100((1.0 - tip) * 65.0 + max(0.0, ocirc - 0.65) * 90.0)
+    if sp in ("rounded_display", "marker_rounded"):
+        roundness = max(roundness, 78.0)
+    elif sp == "pixel_bitmap":
+        roundness = min(roundness, 12.0)
+
+    sharp_angular = clip100((tip - 0.62) * 140.0 + (22.0 if "spiky" in toks or "horror" in toks else 0.0))
+    if sp == "pixel_bitmap":
+        sharp_angular = max(sharp_angular, 82.0)
+    elif sp == "sans_condensed":
+        sharp_angular = max(sharp_angular, 64.0)
+
+    brush_organic = clip100(max(0.0, rough - 1.03) / 0.35 * 75.0 + min(45.0, speck * 7.0) + max(0.0, ccs - 1.2) * 20.0)
+    if sp == "brush_dry":
+        brush_organic = max(brush_organic, 85.0)
+    elif sp == "crayon_chalk":
+        brush_organic = max(brush_organic, 68.0)
+    elif "brush-stroke" in toks or "brush" in fam_low:
+        brush_organic = max(brush_organic, 72.0)
+
+    handwritten_casual = clip100(jit / 0.035 * 55.0 + max(0.0, rough - 1.02) / 0.30 * 28.0 + (18.0 if slant >= 6 else 0.0))
+    if sp in ("handwritten_comic", "crayon_chalk"):
+        handwritten_casual = max(handwritten_casual, 76.0)
+    elif sp == "marker_rounded":
+        handwritten_casual = max(handwritten_casual, 56.0)
+    elif "handwriting" in toks or "casual" in toks:
+        handwritten_casual = max(handwritten_casual, 68.0)
+
+    comic_sfx = 18.0
+    if sp == "handwritten_comic":
+        comic_sfx = 72.0
+    elif sp == "brush_dry" and weight_visual >= 60.0:
+        comic_sfx = 68.0
+    elif "comic" in toks or "comic" in fam_low:
+        comic_sfx = 78.0
+    elif cb in ("all_caps", "upper_only") and weight_visual >= 68.0 and (rough >= 1.08 or jit >= 0.01):
+        comic_sfx = 62.0
+
+    horror_jagged = 8.0 if rough >= 1.15 else 0.0
+    if {"horror", "halloween", "spiky", "creepy"} & toks or any(k in fam_low for k in ("horror", "blood", "terror", "scary", "slasher", "zomb", "creepy", "grunge")):
+        horror_jagged = max(horror_jagged, 82.0)
+    elif sp == "brush_dry" and rough >= 1.28 and speck >= 2.0:
+        horror_jagged = max(horror_jagged, 54.0)
+
+    cute_playful = clip100(roundness * 0.50 + (24.0 if {"cute", "playful", "bubbly", "friendly"} & toks else 0.0))
+    if sp in ("rounded_display", "marker_rounded"):
+        cute_playful = max(cute_playful, 72.0)
+    elif sp == "handwritten_comic":
+        cute_playful = max(cute_playful, 62.0)
+    if horror_jagged >= 60.0:
+        cute_playful = min(cute_playful, 15.0)
+
+    elegant_formal = clip100(serif_ness * 0.45 + contrast_stroke * 0.35 + (25.0 if {"elegant", "formal", "classic", "luxury"} & toks else 0.0))
+    if sp in ("serif", "script_calligraphy"):
+        elegant_formal = max(elegant_formal, 68.0)
+
+    vintage_retro = 18.0
+    if sp in ("slab_serif", "serif") and serif >= 1.32:
+        vintage_retro = 58.0
+    elif sp == "pixel_bitmap":
+        vintage_retro = 84.0
+    if {"vintage", "retro", "nostalgic", "arcade", "classic"} & toks or any(k in fam_low for k in ("retro", "vintage", "old", "classic", "198", "199")):
+        vintage_retro = max(vintage_retro, 78.0)
+
+    futuristic_tech = 12.0
+    if sp in ("sans_geometric", "monospace"):
+        futuristic_tech = 52.0
+    elif sp == "pixel_bitmap":
+        futuristic_tech = 48.0
+    if {"technical", "futuristic", "sci-fi", "scifi", "cyber", "tech"} & toks or any(k in fam_low for k in ("cyber", "tech", "neo", "hud", "orbitron", "sci", "future")):
+        futuristic_tech = max(futuristic_tech, 82.0)
+
+    decorative_ornate = 15.0
+    if sp == "display_decorative":
+        decorative_ornate = 70.0
+    elif sp in ("script_calligraphy", "brush_dry", "crayon_chalk"):
+        decorative_ornate = 48.0
+    if {"decorative", "ornate", "blackletter", "medieval", "halloween"} & toks:
+        decorative_ornate = max(decorative_ornate, 76.0)
+
+    pixel_grid = clip100((pix - 0.65) / 0.30 * 100.0) if pix > 0.65 else 0.0
+    if sp == "pixel_bitmap":
+        pixel_grid = max(pixel_grid, 92.0)
+
+    grunge_distressed = clip100(min(70.0, speck * 11.0) + max(0.0, rough - 1.10) / 0.30 * 40.0)
+    if sp == "crayon_chalk":
+        grunge_distressed = max(grunge_distressed, 72.0)
+    elif {"distressed", "grunge", "sketched", "rugged"} & toks:
+        grunge_distressed = max(grunge_distressed, 68.0)
+
+    calligraphic_flow = clip100(slant * 2.5 + contrast_stroke * 0.35 + (30.0 if sp == "script_calligraphy" else 0.0))
+    if sp == "script_calligraphy":
+        calligraphic_flow = max(calligraphic_flow, 82.0)
+    elif sp == "brush_dry":
+        calligraphic_flow = max(calligraphic_flow, 48.0)
+
+    dramatic_impact = clip100(weight_visual * 0.50 + max(brush_organic, horror_jagged, comic_sfx) * 0.35 + width_condensed * 0.15)
+    calm_neutral = clip100(
+        100.0 - max(horror_jagged, brush_organic * 0.85, grunge_distressed * 0.85, comic_sfx * 0.70, decorative_ornate * 0.65)
+    )
+    if sp in ("sans_humanist", "sans_geometric") and cb == "mixed":
+        calm_neutral = max(calm_neutral, 74.0)
+
+    dialogue_readability = clip100(
+        (78.0 if sp in ("sans_humanist", "sans_geometric", "rounded_display") else 40.0 if sp in ("serif", "slab_serif", "sans_condensed", "monospace", "handwritten_comic") else 18.0)
+        + (14.0 if cb == "mixed" else -26.0)
+        + (8.0 if 28.0 <= weight_visual <= 62.0 else -10.0)
+        - grunge_distressed * 0.35
+        - (20.0 if dq.startswith("merged_marks") else 0.0)
+    )
+    sign_display_power = clip100(max(weight_visual, decorative_ornate, brush_organic, comic_sfx, horror_jagged, width_condensed * 0.85) * 0.78 + 20.0)
+    vertical_compactness = clip100(width_condensed * 0.65 + (1.0 - float(row.get("cap_scale") or 0.70)) * 55.0)
+    stroke_stability = clip100(100.0 - max(0.0, rough - 1.0) * 160.0 - min(45.0, speck * 8.0) - jit * 900.0)
+
+    return {
+        "weight_visual": weight_visual,
+        "width_condensed": width_condensed,
+        "serif_ness": serif_ness,
+        "contrast_stroke": contrast_stroke,
+        "roundness": roundness,
+        "sharp_angular": sharp_angular,
+        "brush_organic": brush_organic,
+        "handwritten_casual": handwritten_casual,
+        "comic_sfx": comic_sfx,
+        "horror_jagged": horror_jagged,
+        "cute_playful": cute_playful,
+        "elegant_formal": elegant_formal,
+        "vintage_retro": vintage_retro,
+        "futuristic_tech": futuristic_tech,
+        "decorative_ornate": decorative_ornate,
+        "pixel_grid": pixel_grid,
+        "grunge_distressed": grunge_distressed,
+        "calligraphic_flow": calligraphic_flow,
+        "dramatic_impact": dramatic_impact,
+        "calm_neutral": calm_neutral,
+        "dialogue_readability": dialogue_readability,
+        "sign_display_power": sign_display_power,
+        "vertical_compactness": vertical_compactness,
+        "stroke_stability": stroke_stability,
+    }
+
+
+def _bootstrap_anime_roles_from_row(row: dict[str, Any], attrs: dict[str, float]) -> list[str]:
+    sp = str(row.get("style_primary") or "")
+    roles: list[str] = []
+    if attrs["dialogue_readability"] >= 72.0:
+        roles.append("dialogue_clean")
+    if attrs["horror_jagged"] >= 58.0:
+        roles.append("horror_jagged")
+    if sp == "crayon_chalk" or (attrs["grunge_distressed"] >= 55.0 and attrs["handwritten_casual"] >= 55.0):
+        roles.append("school_chalk")
+    if sp == "brush_dry" or attrs["brush_organic"] >= 68.0:
+        roles.append("brush_action")
+    if attrs["comic_sfx"] >= 62.0:
+        roles.append("comic_sfx")
+    if attrs["futuristic_tech"] >= 65.0:
+        roles.append("scifi_hud")
+    if sp in ("serif", "slab_serif") and attrs["serif_ness"] >= 55.0:
+        roles.append("fantasy_serif" if attrs["dramatic_impact"] >= 45.0 else "editorial_title")
+    if sp == "script_calligraphy" or attrs["calligraphic_flow"] >= 72.0:
+        roles.append("romantic_script")
+    if sp == "pixel_bitmap" or attrs["pixel_grid"] >= 70.0:
+        roles.append("retro_pixel")
+    if sp in ("rounded_display", "marker_rounded") or (attrs["cute_playful"] >= 68.0 and attrs["roundness"] >= 65.0):
+        roles.append("cute_rounded_title")
+    if sp == "handwritten_comic" or (attrs["handwritten_casual"] >= 68.0 and "school_chalk" not in roles):
+        roles.append("handwritten_note")
+    if attrs["width_condensed"] >= 72.0 and attrs["weight_visual"] >= 55.0:
+        roles.append("condensed_banner")
+    if not roles and attrs["weight_visual"] >= 62.0:
+        roles.append("clean_sign_bold")
+    return list(dict.fromkeys(roles))[:4]
+
+
+def _expand_vi_vibe_query(raw_query: str) -> list[str]:
+    """Expand Vietnamese vibe phrases into FTS5-safe tokens while keeping original Unicode/ASCII words."""
+    q_low = raw_query.lower().strip()
+    tokens: list[str] = []
+    # Match longest Vietnamese phrases first
+    for phrase in sorted(VI_VIBE_SYNONYMS.keys(), key=len, reverse=True):
+        if phrase in q_low:
+            tokens.extend(VI_VIBE_SYNONYMS[phrase])
+    for w in re.findall(r"[^\W_]+(?:[-_][^\W_]+)*", q_low, flags=re.UNICODE):
+        if len(w) >= 2:
+            tokens.append(w)
+    # Deduplicate preserving order
+    return list(dict.fromkeys(tokens))
+
 
 def resolve_db_path(db_arg: str | None) -> Path:
     """Resolve database path from CLI arg, env var, or known defaults."""
@@ -1266,10 +1736,22 @@ def init_db(conn: sqlite3.Connection) -> None:
         ("dna_cat", "TEXT"),
         ("dna_style_json", "TEXT"),
         ("dino_emb", "BLOB"),
+        ("fontrec_emb_latin", "BLOB"),
+        ("fontrec_emb_ja", "BLOB"),
+        ("attr_vec_blob", "BLOB"),
+        ("attr_vec_json", "TEXT"),
+        ("anime_roles_json", "TEXT"),
+        ("vi_craft_score", "REAL"),
+        ("vi_craft_flaws_json", "TEXT"),
+        ("vi_craft_source", "TEXT"),
+        ("style_cluster_id", "TEXT"),
+        ("is_canonical_in_cluster", "INTEGER"),
     ]
     for col, ctype in extra_cols:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE faces ADD COLUMN {col} {ctype}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(style_cluster_id, is_canonical_in_cluster)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_vi_craft ON faces(vi_craft_score)")
     conn.commit()
 
 
@@ -1363,12 +1845,18 @@ def _refresh_feature_stats(conn: sqlite3.Connection) -> None:
 
 
 def _rebuild_fts(conn: sqlite3.Connection) -> None:
-    """Rebuild FTS5 full-text index across family names, visual descriptions, tags, moods, and summaries."""
+    """Rebuild FTS5 full-text index across family names, visual descriptions, tags, moods, anime roles, and summaries (9 cols preserved)."""
+    cols = _faces_columns(conn)
+    tags_expr = (
+        "TRIM(COALESCE(visual_tags_json, '') || ' ' || COALESCE(anime_roles_json, ''))"
+        if "anime_roles_json" in cols
+        else "COALESCE(visual_tags_json, '')"
+    )
     conn.execute("DELETE FROM faces_fts")
-    conn.execute("""
+    conn.execute(f"""
         INSERT INTO faces_fts (face_uid, family_id1, cc_family_name, visual_class, visual_subclass, visual_tags_json, visual_moods_json, visual_description, summary_text)
         SELECT face_uid, COALESCE(family_id1, ''), COALESCE(cc_family_name, ''), COALESCE(visual_class, ''), COALESCE(visual_subclass, ''),
-               COALESCE(visual_tags_json, ''), COALESCE(visual_moods_json, ''), COALESCE(visual_description, ''), COALESCE(summary_text, '')
+               {tags_expr}, COALESCE(visual_moods_json, ''), COALESCE(visual_description, ''), COALESCE(summary_text, '')
         FROM faces
     """)
     conn.commit()
@@ -1474,8 +1962,14 @@ def _synth_visual_description(row: dict[str, Any]) -> tuple[str, str, list[str],
     else:
         tex = f"with clean {anat.get('terminal_shape', 'square').replace('_', ' ')} terminals and {anat.get('stroke_modulation', 'uniform').replace('_', ' ')} strokes"
 
-    case_note = " Uppercase-only forms appear even for lowercase input." if row.get("case_behavior") == "all_caps" else ""
-    desc = f"{desc_head} {tex}. Features {anat.get('a_story', 'standard')}-story 'a', {anat.get('g_story', 'standard').replace('_', ' ')} 'g', and {anat.get('O_shape', 'round').replace('_', ' ')} 'O'.{case_note}"
+    a_st = anat.get("a_story", "standard")
+    g_st = anat.get("g_story", "standard")
+    o_sh = anat.get("O_shape", "round").replace("_", " ")
+    if a_st == "caps_only" or g_st == "caps_only" or row.get("case_behavior") in ("all_caps", "upper_only"):
+        anat_sentence = f"Uses uppercase-only letterforms (even for lowercase input) with {o_sh} 'O'."
+    else:
+        anat_sentence = f"Features {a_st}-story 'a', {g_st.replace('_', ' ')} 'g', and {o_sh} 'O'."
+    desc = f"{desc_head} {tex}. {anat_sentence}"
     return vcls, vsub, list(dict.fromkeys(vtags)), list(dict.fromkeys(moods)), desc
 
 
@@ -1688,6 +2182,19 @@ def resolve_fontdna_model(
 
 FONTDNA_MODEL_CANDIDATES = _fontdna_candidate_paths()
 DEFAULT_FONTDNA_MODEL = next((p for p in FONTDNA_MODEL_CANDIDATES if p.is_file()), FONTDNA_MODEL_CANDIDATES[0])
+FONTREC_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "models" / "fontrec" / "manifest.json"
+FONTREC_H = 128
+FONTREC_W = 512
+FONTREC_SIZES = (48, 96)
+FONTREC_REFERENCE_TEXTS: dict[str, list[str]] = {
+    "latin": ["Hamburgefonstiv", "THE QUICK BROWN FOX", "Quirky Jaguar Rugby 1479&@"],
+    "ja": ["あいうえおかきくけこ", "東京駅で待ってるアイウ", "さきふそらり言令直骨"],
+    "ko": ["가나다라마바사아", "한국어 글꼴 테스트", "차초하호자조치츠"],
+    "zhs": ["我们的世界很大", "天地玄黄宇宙洪荒", "言糸令直骨化次底将"],
+    "zht": ["我們的世界很大", "電視節目字幕", "言糸令直骨化次底將"],
+}
+FONTREC_SCRIPTS = {"latin": ("latin",), "ja": ("ja",), "ko": ("ko",), "zh": ("zhs", "zht")}
+_FONTREC_SESS_CACHE: dict[str, Any] = {}
 LOCAL_VENV_SITE_CANDIDATES = (
     Path(__file__).resolve().parent.parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
     Path(__file__).resolve().parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
@@ -1837,20 +2344,398 @@ def _render_dino_card(font_path: str, face_idx: int, cap_scale: float | None = N
         return None
 
 
+def load_fontrec_manifest(manifest_path: Path | str | None = None) -> dict[str, Any]:
+    """Load fontrec ONNX download manifest JSON."""
+    mp = Path(manifest_path).expanduser() if manifest_path else FONTREC_MANIFEST_PATH
+    if not mp.is_file():
+        return {
+            "schema": "ass-studio.model-manifest.v1",
+            "model": "fontrec",
+            "filename": "fontrec_fp16.onnx",
+            "cache_relpath": "models/fontrec/fontrec_fp16.onnx",
+            "env_override": "ASS_STUDIO_FONTREC_MODEL",
+            "urls": [],
+            "sha256": None,
+            "verify_sha256": True,
+            "default_variant": "fp16",
+            "variants": {},
+        }
+    return json.loads(mp.read_text(encoding="utf-8"))
+
+
+def _fontrec_variant_info(man: dict[str, Any], variant: str = "fp16") -> dict[str, Any]:
+    variants = man.get("variants") or {}
+    if variant in variants and isinstance(variants[variant], dict):
+        return variants[variant]
+    return {
+        "filename": man.get("filename") or "fontrec_fp16.onnx",
+        "cache_relpath": man.get("cache_relpath") or "models/fontrec/fontrec_fp16.onnx",
+        "urls": man.get("urls") or [],
+        "sha256": man.get("sha256"),
+    }
+
+
+def _fontrec_candidate_paths(manifest: dict[str, Any] | None = None, variant: str = "fp16") -> tuple[Path, ...]:
+    man = manifest or load_fontrec_manifest()
+    vinfo = _fontrec_variant_info(man, variant)
+    rel = str(vinfo.get("cache_relpath") or "models/fontrec/fontrec_fp16.onnx")
+    env_key = str(man.get("env_override") or "ASS_STUDIO_FONTREC_MODEL")
+    cands: list[Path] = []
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        cands.append(Path(env_val).expanduser())
+    cands.extend([
+        Path(__file__).resolve().parent.parent / rel,
+        Path(__file__).resolve().parent / rel,
+        get_ass_studio_cache_dir() / rel,
+        Path.home() / ".local" / "share" / "ass-studio" / rel,
+    ])
+    return tuple(cands)
+
+
+def resolve_fontrec_model(
+    model_path: Path | str | None = None,
+    *,
+    variant: str = "fp16",
+    auto_download: bool = False,
+    allow_network: bool = True,
+    manifest_path: Path | str | None = None,
+    timeout: int = 120,
+) -> Path | None:
+    """Resolve fontrec ONNX weights from local/cache paths, or lazy-download with SHA-256 verification."""
+    man = load_fontrec_manifest(manifest_path)
+    vinfo = _fontrec_variant_info(man, variant)
+    expected_sha = str(vinfo.get("sha256") or "").strip().lower()
+    verify_sha = bool(man.get("verify_sha256", True)) and len(expected_sha) == 64
+
+    if model_path:
+        mp = Path(model_path).expanduser()
+        if not mp.is_file():
+            return None
+        if verify_sha and _sha256_file(mp) != expected_sha:
+            raise ValueError(f"fontrec model SHA-256 mismatch for {mp}")
+        return mp
+
+    for cand in _fontrec_candidate_paths(man, variant=variant):
+        if cand.is_file():
+            if verify_sha and _sha256_file(cand) != expected_sha:
+                raise ValueError(f"Cached fontrec model SHA-256 mismatch for {cand}")
+            return cand
+
+    env_auto = os.environ.get("ASS_STUDIO_AUTO_DOWNLOAD_MODELS", "").strip().lower() in ("1", "true", "yes", "on")
+    if not (auto_download or env_auto):
+        return None
+    if not allow_network:
+        raise RuntimeError("fontrec model not found locally and network download is disabled.")
+
+    urls = [str(u).strip() for u in (vinfo.get("urls") or []) if str(u).strip()]
+    if not urls:
+        raise RuntimeError(f"fontrec manifest does not list download URLs for variant '{variant}'.")
+
+    rel = str(vinfo.get("cache_relpath") or f"models/fontrec/fontrec_{variant}.onnx")
+    target = get_ass_studio_cache_dir() / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + f".part.{os.getpid()}")
+
+    import urllib.request
+
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            h = hashlib.sha256()
+            req = urllib.request.Request(url, headers={"User-Agent": "ass-studio/fontrec-fetcher"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    out_f.write(chunk)
+            got_sha = h.hexdigest().lower()
+            if verify_sha and got_sha != expected_sha:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise ValueError(
+                    f"Downloaded fontrec model SHA-256 mismatch: expected {expected_sha}, got {got_sha}"
+                )
+            os.replace(tmp_path, target)
+            return target
+        except ValueError:
+            raise
+        except Exception as exc:
+            last_err = exc
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raise RuntimeError(f"Failed to download fontrec model from manifest URLs: {last_err}")
+
+
+def _get_fontrec_session(
+    model_path: Path | None = None,
+    *,
+    variant: str = "fp16",
+    threads: int = 2,
+    auto_download: bool = False,
+):
+    try:
+        mp = resolve_fontrec_model(model_path, variant=variant, auto_download=auto_download)
+    except Exception:
+        return None
+    if mp is None or not mp.is_file():
+        return None
+    key = f"{mp}:{threads}"
+    if key in _FONTREC_SESS_CACHE:
+        return _FONTREC_SESS_CACHE[key]
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        for sp in LOCAL_VENV_SITE_CANDIDATES:
+            if sp.is_dir() and str(sp) not in sys.path:
+                sys.path.append(str(sp))
+        try:
+            import onnxruntime as ort
+        except Exception:
+            return None
+    try:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, int(threads))
+        opts.inter_op_num_threads = 1
+        sess = ort.InferenceSession(str(mp), sess_options=opts, providers=["CPUExecutionProvider"])
+        _FONTREC_SESS_CACHE[key] = sess
+        return sess
+    except Exception:
+        return None
+
+
+def _fontrec_windows(img_rgb: np.ndarray) -> list[np.ndarray]:
+    """Scale RGB crop to H=128 (rotating tall crops 90° CCW), then pad with border mean or slice 512px windows."""
+    if img_rgb.ndim == 2:
+        img = np.repeat(img_rgb[..., None], 3, axis=2)
+    elif img_rgb.shape[2] == 4:
+        img = img_rgb[:, :, :3]
+    else:
+        img = img_rgb
+    img = np.ascontiguousarray(img, dtype=np.uint8)
+    if img.shape[0] > 1.4 * img.shape[1]:
+        img = np.ascontiguousarray(np.rot90(img))
+    h, w = img.shape[:2]
+    if h < 1 or w < 1:
+        return []
+    nw = max(1, round(w * FONTREC_H / h))
+    interp = cv2.INTER_AREA if h > FONTREC_H else cv2.INTER_CUBIC
+    resized = cv2.resize(img, (nw, FONTREC_H), interpolation=interp)
+    if nw <= FONTREC_W:
+        out = np.empty((FONTREC_H, FONTREC_W, 3), dtype=np.uint8)
+        border = np.concatenate([resized[0], resized[-1], resized[:, 0], resized[:, -1]], axis=0)
+        out[:] = border.mean(axis=0).astype(np.uint8)
+        out[:, :nw] = resized
+        return [out]
+    n = math.ceil((nw - FONTREC_W) / (FONTREC_W // 2)) + 1
+    return [resized[:, int(x):int(x) + FONTREC_W] for x in np.linspace(0, nw - FONTREC_W, n).astype(int)]
+
+
+def _render_fontrec_line(
+    font_path: str,
+    face_idx: int,
+    text: str,
+    size: int,
+    vertical: bool = False,
+) -> Image.Image | None:
+    """Render reference line black-on-white cropped to ink with 8px margin (matching seproDev/fontrec)."""
+    try:
+        ft = ImageFont.truetype(font_path, int(size), index=int(face_idx))
+        em, n = int(ft.size), len(text)
+        canvas_sz = (int(em * 2.5), int(em * (n * 1.3 + 2))) if vertical else (int(em * (n * 1.4 + 2)), int(em * 3.1))
+        opts: dict[str, Any] = {"direction": "ttb", "features": ["vert"]} if vertical else {}
+        img = Image.new("L", canvas_sz, 0)
+        try:
+            ImageDraw.Draw(img).text((em // 2, em // 2), text, font=ft, fill=255, **opts)
+        except Exception:
+            if opts:
+                ImageDraw.Draw(img).text((em // 2, em // 2), text, font=ft, fill=255)
+            else:
+                return None
+        arr = np.asarray(img)
+        ys, xs = np.nonzero(arr > 5)
+        if len(ys) < 8 or len(xs) < 8:
+            return None
+        cropped = 255 - np.pad(arr[int(ys.min()):int(ys.max()) + 1, int(xs.min()):int(xs.max()) + 1], 8, mode="constant", constant_values=0)
+        rgb = np.repeat(cropped[..., None], 3, axis=2)
+        return Image.fromarray(rgb, mode="RGB")
+    except Exception:
+        return None
+
+
+def _run_fontrec_windows_onnx(sess, win_list: list[np.ndarray], batch_size: int = 8) -> np.ndarray | None:
+    if sess is None or not win_list:
+        return None
+    in_name = sess.get_inputs()[0].name
+    out_name = sess.get_outputs()[0].name
+    acc = None
+    for s in range(0, len(win_list), batch_size):
+        batch = np.stack(win_list[s:s + batch_size]).astype(np.uint8)
+        embs = sess.run([out_name], {in_name: batch})[0].astype(np.float32)
+        embs = embs / np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-8)
+        s_vec = embs.sum(axis=0)
+        acc = s_vec if acc is None else (acc + s_vec)
+    if acc is None:
+        return None
+    norm = float(np.linalg.norm(acc))
+    if norm < 1e-6 or not np.isfinite(norm):
+        return None
+    return (acc / norm).astype(np.float32)
+
+
+def _embed_image_fontrec(
+    img_path: Path | str,
+    *,
+    variant: str = "fp16",
+    sess=None,
+    model_path: Path | None = None,
+) -> np.ndarray | None:
+    sess = sess or _get_fontrec_session(model_path, variant=variant)
+    if sess is None:
+        return None
+    try:
+        rgb = np.array(Image.open(str(img_path)).convert("RGB"), dtype=np.uint8)
+    except Exception:
+        return None
+    wins = _fontrec_windows(rgb)
+    return _run_fontrec_windows_onnx(sess, wins, batch_size=8)
+
+
+def _embed_font_fontrec(
+    font_path: str,
+    face_idx: int,
+    *,
+    script: str = "latin",
+    variant: str = "fp16",
+    sess=None,
+    model_path: Path | None = None,
+) -> np.ndarray | None:
+    sess = sess or _get_fontrec_session(model_path, variant=variant)
+    if sess is None:
+        return None
+    groups = FONTREC_SCRIPTS.get(script, (script,))
+    wins: list[np.ndarray] = []
+    for grp in groups:
+        for txt in FONTREC_REFERENCE_TEXTS.get(grp, ()):
+            for sz in FONTREC_SIZES:
+                im = _render_fontrec_line(font_path, face_idx, txt, sz)
+                if im is not None:
+                    wins.extend(_fontrec_windows(np.array(im, dtype=np.uint8)))
+    return _run_fontrec_windows_onnx(sess, wins, batch_size=8)
+
+
+def cmd_embed_fontrec(args: argparse.Namespace) -> int:
+    """Incrementally compute seproDev/fontrec 512-D embeddings locally via ONNX."""
+    if getattr(args, "download_model", False) and not args.model:
+        try:
+            resolve_fontrec_model(variant=args.variant, auto_download=True)
+        except Exception as exc:
+            print(f"ERROR: failed to download fontrec ({args.variant}) via manifest: {exc}", file=sys.stderr)
+            return 2
+    sess = _get_fontrec_session(
+        Path(args.model) if args.model else None,
+        variant=args.variant,
+        threads=args.threads,
+        auto_download=bool(getattr(args, "download_model", False)),
+    )
+    if sess is None:
+        print(
+            "ERROR: onnxruntime or fontrec ONNX model not available. "
+            "Pass --download-model (or set ASS_STUDIO_FONTREC_MODEL) to use models/fontrec/manifest.json.",
+            file=sys.stderr,
+        )
+        return 2
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    init_db(conn)
+    conn.row_factory = sqlite3.Row
+
+    do_latin = args.script in ("latin", "both")
+    do_ja = args.script in ("ja", "both")
+    conds = ["render_error IS NULL"]
+    if args.vi_only:
+        conds.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if not args.force:
+        miss = []
+        if do_latin:
+            miss.append("(case_behavior != 'symbol_or_nonlatin' AND fontrec_emb_latin IS NULL)")
+        if do_ja:
+            miss.append("(cjk_count > 100 AND fontrec_emb_ja IS NULL)")
+        if miss:
+            conds.append(f"({' OR '.join(miss)})")
+    else:
+        allow = []
+        if do_latin:
+            allow.append("case_behavior != 'symbol_or_nonlatin'")
+        if do_ja:
+            allow.append("cjk_count > 100")
+        if allow:
+            conds.append(f"({' OR '.join(allow)})")
+
+    sql = f"SELECT face_uid, primary_path, face_idx, case_behavior, cjk_count, fontrec_emb_latin, fontrec_emb_ja FROM faces WHERE {' AND '.join(conds)}"
+    params: list[Any] = []
+    if args.limit is not None and args.limit > 0:
+        sql += " LIMIT ?"
+        params.append(int(args.limit))
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    t0 = time.perf_counter()
+    done_lat = 0
+    done_ja = 0
+    for r in rows:
+        lat_b = None
+        ja_b = None
+        if do_latin and r.get("case_behavior") != "symbol_or_nonlatin" and (args.force or not r.get("fontrec_emb_latin")):
+            ev = _embed_font_fontrec(r["primary_path"], int(r["face_idx"]), script="latin", variant=args.variant, sess=sess)
+            if ev is not None:
+                lat_b = ev.astype(np.float16).tobytes()
+                done_lat += 1
+        if do_ja and int(r.get("cjk_count") or 0) > 100 and (args.force or not r.get("fontrec_emb_ja")):
+            evj = _embed_font_fontrec(r["primary_path"], int(r["face_idx"]), script="ja", variant=args.variant, sess=sess)
+            if evj is not None:
+                ja_b = evj.astype(np.float16).tobytes()
+                done_ja += 1
+        if lat_b is not None or ja_b is not None:
+            conn.execute(
+                "UPDATE faces SET fontrec_emb_latin = COALESCE(?, fontrec_emb_latin), fontrec_emb_ja = COALESCE(?, fontrec_emb_ja) WHERE face_uid = ?",
+                (lat_b, ja_b, r["face_uid"]),
+            )
+            if (done_lat + done_ja) % 50 == 0:
+                conn.commit()
+    conn.commit()
+    conn.close()
+    print(json.dumps({
+        "db": str(db_path),
+        "variant": args.variant,
+        "latin_embedded": done_lat,
+        "ja_embedded": done_ja,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_export_specimens(args: argparse.Namespace) -> int:
-    """Export compact grayscale specimen PNG zip for Colab GPU embedding (FontDNA-V2 + DINOv2)."""
+    """Export compact specimen PNG zip for Colab GPU embedding (FontDNA-V2 + fontrec + optional DINOv2)."""
     import io, zipfile
     db_path = resolve_db_path(args.db)
     conn = sqlite3.connect(str(db_path))
     init_db(conn)
     conn.row_factory = sqlite3.Row
-    where = ["case_behavior != 'symbol_or_nonlatin'", "stroke_ratio IS NOT NULL"]
+    where: list[str] = []
     if args.vi_only:
-        where.append("vi_count = 134 AND vi_fake_cmap = 0")
+        where.extend(["case_behavior != 'symbol_or_nonlatin'", "stroke_ratio IS NOT NULL", "vi_count = 134 AND vi_fake_cmap = 0"])
+    else:
+        where.append("((case_behavior != 'symbol_or_nonlatin' AND stroke_ratio IS NOT NULL) OR cjk_count > 100)")
     if not args.force:
-        where.append("(dna_emb_mixed IS NULL OR dino_emb IS NULL)")
+        where.append("(dna_emb_mixed IS NULL OR fontrec_emb_latin IS NULL OR (cjk_count > 100 AND fontrec_emb_ja IS NULL))")
     rows = [dict(r) for r in conn.execute(
-        f"SELECT face_uid, primary_path, face_idx, cap_scale FROM faces WHERE {' AND '.join(where)}"
+        f"SELECT face_uid, primary_path, face_idx, cap_scale, case_behavior, cjk_count FROM faces WHERE {' AND '.join(where)}"
     ).fetchall()]
     conn.close()
 
@@ -1860,33 +2745,55 @@ def cmd_export_specimens(args: argparse.Namespace) -> int:
     manifest = []
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zf:
         for i, r in enumerate(rows):
-            rec_m = {"idx": i, "face_uid": r["face_uid"], "m": [], "u": [], "c": None}
-            for wi, wtxt in enumerate(DNA_WORDS_MIXED):
-                cr = _render_dna_crop_pil(r["primary_path"], r["face_idx"], wtxt)
-                if cr is not None:
-                    im, rw = cr
+            rec_m: dict[str, Any] = {"idx": i, "face_uid": r["face_uid"], "m": [], "u": [], "c": None, "fr": [], "fr_ja": []}
+            is_latin = r.get("case_behavior") != "symbol_or_nonlatin"
+            is_cjk = int(r.get("cjk_count") or 0) > 100
+            if is_latin:
+                for wi, wtxt in enumerate(DNA_WORDS_MIXED):
+                    cr = _render_dna_crop_pil(r["primary_path"], r["face_idx"], wtxt)
+                    if cr is not None:
+                        im, rw = cr
+                        buf = io.BytesIO()
+                        im.save(buf, format="PNG", optimize=False)
+                        nm = f"m/{i}_{wi}.png"
+                        zf.writestr(nm, buf.getvalue())
+                        rec_m["m"].append([nm, rw])
+                for wi, wtxt in enumerate(DNA_WORDS_UPPER):
+                    cr = _render_dna_crop_pil(r["primary_path"], r["face_idx"], wtxt)
+                    if cr is not None:
+                        im, rw = cr
+                        buf = io.BytesIO()
+                        im.save(buf, format="PNG", optimize=False)
+                        nm = f"u/{i}_{wi}.png"
+                        zf.writestr(nm, buf.getvalue())
+                        rec_m["u"].append([nm, rw])
+                card = _render_dino_card(r["primary_path"], r["face_idx"], r.get("cap_scale"))
+                if card is not None:
                     buf = io.BytesIO()
-                    im.save(buf, format="PNG", optimize=False)
-                    nm = f"m/{i}_{wi}.png"
+                    card.save(buf, format="PNG", optimize=False)
+                    nm = f"c/{i}.png"
                     zf.writestr(nm, buf.getvalue())
-                    rec_m["m"].append([nm, rw])
-            for wi, wtxt in enumerate(DNA_WORDS_UPPER):
-                cr = _render_dna_crop_pil(r["primary_path"], r["face_idx"], wtxt)
-                if cr is not None:
-                    im, rw = cr
-                    buf = io.BytesIO()
-                    im.save(buf, format="PNG", optimize=False)
-                    nm = f"u/{i}_{wi}.png"
-                    zf.writestr(nm, buf.getvalue())
-                    rec_m["u"].append([nm, rw])
-            card = _render_dino_card(r["primary_path"], r["face_idx"], r.get("cap_scale"))
-            if card is not None:
-                buf = io.BytesIO()
-                card.save(buf, format="PNG", optimize=False)
-                nm = f"c/{i}.png"
-                zf.writestr(nm, buf.getvalue())
-                rec_m["c"] = nm
-            if rec_m["m"] or rec_m["u"] or rec_m["c"]:
+                    rec_m["c"] = nm
+                for li, ltxt in enumerate(FONTREC_REFERENCE_TEXTS["latin"]):
+                    for sz in FONTREC_SIZES:
+                        fim = _render_fontrec_line(r["primary_path"], r["face_idx"], ltxt, sz)
+                        if fim is not None:
+                            buf = io.BytesIO()
+                            fim.save(buf, format="PNG", optimize=False)
+                            nm = f"fr/{i}_{li}_{sz}.png"
+                            zf.writestr(nm, buf.getvalue())
+                            rec_m["fr"].append(nm)
+            if is_cjk:
+                for ji, jtxt in enumerate(FONTREC_REFERENCE_TEXTS["ja"]):
+                    for sz in FONTREC_SIZES:
+                        jim = _render_fontrec_line(r["primary_path"], r["face_idx"], jtxt, sz)
+                        if jim is not None:
+                            buf = io.BytesIO()
+                            jim.save(buf, format="PNG", optimize=False)
+                            nm = f"fr_ja/{i}_{ji}_{sz}.png"
+                            zf.writestr(nm, buf.getvalue())
+                            rec_m["fr_ja"].append(nm)
+            if rec_m["m"] or rec_m["u"] or rec_m["c"] or rec_m["fr"] or rec_m["fr_ja"]:
                 manifest.append(rec_m)
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
     print(json.dumps({
@@ -1899,7 +2806,7 @@ def cmd_export_specimens(args: argparse.Namespace) -> int:
 
 
 def cmd_import_embeddings(args: argparse.Namespace) -> int:
-    """Import precomputed FontDNA-V2 & DINOv2 float16 embeddings (.npz) from Colab GPU into SQLite."""
+    """Import precomputed FontDNA-V2, fontrec, and optional DINOv2 float16 embeddings (.npz) into SQLite."""
     db_path = resolve_db_path(args.db)
     conn = sqlite3.connect(str(db_path))
     init_db(conn)
@@ -1910,31 +2817,740 @@ def cmd_import_embeddings(args: argparse.Namespace) -> int:
     dna_cat = data["dna_cat"] if "dna_cat" in data else None
     dna_style = data["dna_style"] if "dna_style" in data else None
     dino = data["dino"] if "dino" in data else None
+    fr_lat = data["fontrec_latin"] if "fontrec_latin" in data else None
+    fr_ja = data["fontrec_ja"] if "fontrec_ja" in data else None
+
+    def _valid_vec_blob(arr: Any, idx: int) -> bytes | None:
+        if arr is None or idx >= len(arr):
+            return None
+        v = arr[idx]
+        if np.isfinite(v).all() and float(np.linalg.norm(v.astype(np.float32))) > 0.1:
+            return v.astype(np.float16).tobytes()
+        return None
 
     updated = 0
+    fr_lat_cnt = 0
+    fr_ja_cnt = 0
+    dna_cnt = 0
+    dino_cnt = 0
     for i, uid in enumerate(uids):
-        bm = dna_m[i].astype(np.float16).tobytes() if (dna_m is not None and np.isfinite(dna_m[i]).all() and float(np.linalg.norm(dna_m[i])) > 0.1) else None
-        bu = dna_u[i].astype(np.float16).tobytes() if (dna_u is not None and np.isfinite(dna_u[i]).all() and float(np.linalg.norm(dna_u[i])) > 0.1) else None
-        bd = dino[i].astype(np.float16).tobytes() if (dino is not None and np.isfinite(dino[i]).all() and float(np.linalg.norm(dino[i])) > 0.1) else None
-        cat_v = str(dna_cat[i]) if (dna_cat is not None and str(dna_cat[i])) else None
-        st_v = str(dna_style[i]) if (dna_style is not None and str(dna_style[i])) else None
-        conn.execute(
+        bm = _valid_vec_blob(dna_m, i)
+        bu = _valid_vec_blob(dna_u, i)
+        bd = _valid_vec_blob(dino, i)
+        bfl = _valid_vec_blob(fr_lat, i)
+        bfj = _valid_vec_blob(fr_ja, i)
+        cat_v = str(dna_cat[i]) if (dna_cat is not None and i < len(dna_cat) and str(dna_cat[i])) else None
+        st_v = str(dna_style[i]) if (dna_style is not None and i < len(dna_style) and str(dna_style[i])) else None
+        cur = conn.execute(
             """
             UPDATE faces SET
                 dna_emb_mixed = COALESCE(?, dna_emb_mixed),
                 dna_emb_upper = COALESCE(?, dna_emb_upper),
                 dna_cat = COALESCE(?, dna_cat),
                 dna_style_json = COALESCE(?, dna_style_json),
-                dino_emb = COALESCE(?, dino_emb)
+                dino_emb = COALESCE(?, dino_emb),
+                fontrec_emb_latin = COALESCE(?, fontrec_emb_latin),
+                fontrec_emb_ja = COALESCE(?, fontrec_emb_ja)
             WHERE face_uid = ?
             """,
-            (bm, bu, cat_v, st_v, bd, uid),
+            (bm, bu, cat_v, st_v, bd, bfl, bfj, uid),
         )
-        updated += 1
+        if cur.rowcount:
+            updated += 1
+            if bm is not None:
+                dna_cnt += 1
+            if bd is not None:
+                dino_cnt += 1
+            if bfl is not None:
+                fr_lat_cnt += 1
+            if bfj is not None:
+                fr_ja_cnt += 1
     conn.commit()
     conn.close()
-    print(json.dumps({"db": str(db_path), "imported_faces": updated}, ensure_ascii=False, indent=2))
+    print(json.dumps({
+        "db": str(db_path),
+        "imported_faces": updated,
+        "dna_mixed_imported": dna_cnt,
+        "dino_imported": dino_cnt,
+        "fontrec_latin_imported": fr_lat_cnt,
+        "fontrec_ja_imported": fr_ja_cnt,
+    }, ensure_ascii=False, indent=2))
     return 0
+
+
+def _audit_single_vi_craft(
+    row: dict[str, Any],
+    dilate_r2: np.ndarray,
+    dilate_r4: np.ndarray,
+) -> tuple[float, list[str]]:
+    """Deterministic local Vietnamese craftsmanship audit (0..100 score + flaw tags)."""
+    flaws: list[str] = []
+    score = 100.0
+    vi_count = int(row.get("vi_count") or 0)
+    vi_fake = int(row.get("vi_fake_cmap") or 0)
+    vi_clip = int(row.get("vi_clip_win") or 0)
+    has_kern = int(row.get("has_kern") or 0)
+    has_gpos = int(row.get("has_gpos_mark") or 0)
+    digits = int(row.get("digits") or 0)
+    dq = str(row.get("diacritic_quality") or "")
+    pflags = json.loads(row["punct_flags_json"]) if row.get("punct_flags_json") else {}
+    fam_txt = f"{row.get('family_id1') or ''} {Path(row.get('primary_path') or '').stem}"
+
+    if vi_fake == 1:
+        return 0.0, ["fake_cmap"]
+    if vi_count < 125:
+        flaws.append(f"incomplete_vi:{vi_count}/134")
+        score = min(score, max(0.0, vi_count / 134.0 * 45.0))
+        if re.search(r"\b(trial|demo|personal\s+use)\b", fam_txt, flags=re.I):
+            flaws.append("trial_or_demo_name")
+        return round(max(0.0, min(100.0, score)), 1), flaws
+    if vi_count < 134:
+        missing_n = 134 - vi_count
+        flaws.append(f"near_full_vi_missing:{missing_n}")
+        score -= min(18.0, missing_n * 2.5)
+
+    # Punctuation & Trial watermark heuristics
+    if re.search(r"\b(trial|demo|personal\s+use)\b", fam_txt, flags=re.I):
+        flaws.append("trial_or_demo_name")
+        score -= 10.0
+    if not pflags.get("em_dash", False):
+        flaws.append("missing_em_dash")
+        score -= 4.0
+    if not pflags.get("ellipsis", False):
+        flaws.append("missing_ellipsis")
+        score -= 2.0
+    if not pflags.get("curly_quotes", False):
+        flaws.append("missing_curly_quotes")
+        score -= 2.0
+    if not pflags.get("percent", False):
+        flaws.append("missing_percent")
+        score -= 2.0
+    if digits < 10:
+        flaws.append("missing_digits")
+        score -= 8.0
+    if vi_clip == 1:
+        flaws.append("gdi_clip_win")
+        score -= 15.0
+    if has_kern == 0:
+        flaws.append("no_kern")
+        score -= 3.0
+    if has_gpos == 0:
+        score -= 2.0
+    if dq.startswith("merged_marks:"):
+        flaws.append(dq)
+        score -= 18.0
+    elif dq == "missing_or_fake":
+        flaws.append("missing_or_fake_marks")
+        score -= 25.0
+
+    # Simulated \bord4 base-to-mark fusion test & diacritic-vs-base stroke ratio at 72px
+    ppath = row.get("primary_path") or ""
+    fidx = int(row.get("face_idx") or 0)
+    if ppath and Path(ppath).is_file() and row.get("render_error") is None:
+        try:
+            ft = ImageFont.truetype(ppath, 72, index=fidx)
+            fused_chars: list[str] = []
+            tight_r4 = 0
+            mark_ratios: list[float] = []
+            test_chars = ("Ậ", "Ằ", "Ề", "Ỗ", "Ự")
+            for ch in test_chars:
+                im = Image.new("L", (96, 108), 0)
+                ImageDraw.Draw(im).text((12, 82), ch, fill=255, font=ft, anchor="ls")
+                mask = (np.asarray(im, dtype=np.uint8) > 120).astype(np.uint8)
+                ys, xs = np.nonzero(mask)
+                if len(ys) < 24:
+                    continue
+                y0, y1 = max(0, int(ys.min()) - 1), min(mask.shape[0], int(ys.max()) + 2)
+                x0, x1 = max(0, int(xs.min()) - 1), min(mask.shape[1], int(xs.max()) + 2)
+                sub = mask[y0:y1, x0:x1]
+                n_before, labels, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+                if (n_before - 1) < 2:
+                    continue
+                base_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+                base_m = (labels == base_lbl).astype(np.uint8)
+                mark_m = ((labels > 0) & (labels != base_lbl)).astype(np.uint8)
+                if cv2.bitwise_and(cv2.dilate(base_m, dilate_r4), mark_m).any():
+                    tight_r4 += 1
+                    if cv2.bitwise_and(cv2.dilate(base_m, dilate_r2), mark_m).any():
+                        fused_chars.append(ch)
+                if ch in ("Ậ", "Ằ"):
+                    areas = [
+                        (int(stats[lbl, cv2.CC_STAT_AREA]), lbl)
+                        for lbl in range(1, n_before)
+                        if lbl != base_lbl and int(stats[lbl, cv2.CC_STAT_AREA]) >= 8
+                    ]
+                    if areas:
+                        dt = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
+                        base_vals = dt[(base_m > 0) & (dt > 0.5)]
+                        mark_vals = dt[(mark_m > 0) & (dt > 0.5)]
+                        if len(base_vals) >= 12 and len(mark_vals) >= 6:
+                            b_p75 = float(np.percentile(base_vals, 75))
+                            m_p75 = float(np.percentile(mark_vals, 75))
+                            if b_p75 > 0.5:
+                                mark_ratios.append(m_p75 / b_p75)
+            if fused_chars:
+                flaws.append(f"bord4_fusion:{''.join(fused_chars)}")
+                score -= min(22.0, 6.0 * len(fused_chars))
+            elif tight_r4 >= 5:
+                flaws.append("bord4_tight")
+                score -= 3.0
+            if mark_ratios:
+                med_mr = float(np.median(mark_ratios))
+                if med_mr < 0.42:
+                    flaws.append(f"thin_diacritics:{med_mr:.2f}")
+                    score -= 10.0
+                elif med_mr > 1.42:
+                    flaws.append(f"heavy_diacritics:{med_mr:.2f}")
+                    score -= 8.0
+        except Exception:
+            flaws.append("audit_render_error")
+            score -= 5.0
+
+    return round(max(0.0, min(100.0, score)), 1), flaws
+
+
+def cmd_audit_vi_craft(args: argparse.Namespace) -> int:
+    """Run deterministic local VI craftsmanship audit + heuristic 24-D attr_vec bootstrap."""
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    init_db(conn)
+    conn.row_factory = sqlite3.Row
+
+    where = ["1=1"]
+    if args.vi_only:
+        where.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if not args.force:
+        where.append("(vi_craft_source IS NULL OR vi_craft_source != 'vlm')")
+    rows = [dict(r) for r in conn.execute(f"SELECT * FROM faces WHERE {' AND '.join(where)}").fetchall()]
+
+    t0 = time.perf_counter()
+    dilate_r2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    dilate_r4 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    audited = 0
+    bord4_flagged = 0
+    roles_changed = False
+    updates: list[tuple[Any, ...]] = []
+    scores: list[float] = []
+
+    for r in rows:
+        sc, flaws = _audit_single_vi_craft(r, dilate_r2, dilate_r4)
+        if any(fl.startswith("bord4_fusion:") for fl in flaws):
+            bord4_flagged += 1
+        scores.append(sc)
+
+        is_vlm = r.get("vi_craft_source") == "vlm"
+        if args.force or not is_vlm or not r.get("attr_vec_blob"):
+            attrs = _bootstrap_attr_vec_from_row(r)
+            ablob = _attr_dict_to_blob(attrs)
+            ajson = json.dumps(attrs, ensure_ascii=False)
+        else:
+            ablob = r["attr_vec_blob"]
+            ajson = r["attr_vec_json"]
+            attrs = _attr_blob_to_dict(ablob) or _bootstrap_attr_vec_from_row(r)
+
+        if args.force or not r.get("anime_roles_json"):
+            aroles = _bootstrap_anime_roles_from_row(r, attrs)
+            aroles_json = json.dumps(aroles, ensure_ascii=False)
+            if aroles_json != r.get("anime_roles_json"):
+                roles_changed = True
+        else:
+            aroles_json = r["anime_roles_json"]
+
+        updates.append((
+            sc,
+            json.dumps(flaws, ensure_ascii=False),
+            "heuristic",
+            ablob,
+            ajson,
+            aroles_json,
+            r["face_uid"],
+        ))
+        audited += 1
+
+    conn.executemany(
+        """
+        UPDATE faces SET
+            vi_craft_score = ?,
+            vi_craft_flaws_json = ?,
+            vi_craft_source = ?,
+            attr_vec_blob = ?,
+            attr_vec_json = ?,
+            anime_roles_json = ?
+        WHERE face_uid = ?
+        """,
+        updates,
+    )
+    conn.commit()
+    if roles_changed:
+        _rebuild_fts(conn)
+    conn.close()
+
+    print(json.dumps({
+        "db": str(db_path),
+        "audited_faces": audited,
+        "bord4_fusion_flagged": bord4_flagged,
+        "score_mean": round(float(np.mean(scores)), 1) if scores else None,
+        "score_p10": round(float(np.percentile(scores, 10)), 1) if scores else None,
+        "score_p50": round(float(np.percentile(scores, 50)), 1) if scores else None,
+        "score_p90": round(float(np.percentile(scores, 90)), 1) if scores else None,
+        "fts_rebuilt": roles_changed,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_cluster_clones(args: argparse.Namespace) -> int:
+    """Cluster duplicate/renamed font clones using chunked vectorized cosine matmul + Union-Find."""
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    init_db(conn)
+    conn.row_factory = sqlite3.Row
+    mu, sd = _load_stats(conn)
+
+    phys_cols = ", ".join(PHYS_FEATURES)
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT face_uid, primary_path, family_id1, typo_family_id16, vi_count, vi_fake_cmap, vi_clip_win, has_kern, punct_flags_json, "
+        f"visual_source, vi_craft_score, case_behavior, stroke_ratio, slant_deg, "
+        f"silhouette_blob, fontrec_emb_latin, dna_emb_mixed, {phys_cols} "
+        f"FROM faces WHERE stroke_ratio IS NOT NULL AND silhouette_blob IS NOT NULL AND case_behavior != 'symbol_or_nonlatin'"
+    ).fetchall()]
+    cmap = _collision_map(conn)
+    n = len(rows)
+    if n == 0:
+        conn.close()
+        print(json.dumps({"db": str(db_path), "faces": 0, "clusters": 0}, ensure_ascii=False, indent=2))
+        return 0
+
+    t0 = time.perf_counter()
+    # Prepare normalized silhouettes (full 1440-D float32)
+    sil_dim = len(np.frombuffer(rows[0]["silhouette_blob"], dtype=np.uint8))
+    S = np.zeros((n, sil_dim), dtype=np.float32)
+    for i, r in enumerate(rows):
+        b = np.frombuffer(r["silhouette_blob"], dtype=np.uint8).astype(np.float32)
+        L = min(sil_dim, len(b))
+        S[i, :L] = b[:L]
+    S /= np.maximum(1e-6, np.linalg.norm(S, axis=1, keepdims=True))
+
+    # Prepare normalized physical feature vectors
+    p_idx = [FEATURE_NAMES.index(k) for k in PHYS_FEATURES]
+    mu_p = mu[p_idx]
+    sd_p = sd[p_idx]
+    w_p = FEATURE_WEIGHTS[p_idx]
+    w_p_norm = math.sqrt(float(np.sum(w_p ** 2)))
+    P = np.array([[float(r[k] or 0.0) for k in PHYS_FEATURES] for r in rows], dtype=np.float32)
+    Pn = ((P - mu_p) / sd_p) * w_p
+
+    sr_arr = np.array([float(r["stroke_ratio"] or 0.0) for r in rows], dtype=np.float32)
+    sl_arr = np.array([float(r["slant_deg"] or 0.0) for r in rows], dtype=np.float32)
+    cb_code = np.array([1 if r["case_behavior"] in ("all_caps", "upper_only") else 0 for r in rows], dtype=np.int8)
+
+    # Optional fontrec_emb_latin & dna_emb_mixed matrices
+    has_fr = np.array([bool(r.get("fontrec_emb_latin")) for r in rows], dtype=bool)
+    fr_count = int(has_fr.sum())
+    E_fr = None
+    if fr_count >= 2:
+        E_fr = np.zeros((n, 512), dtype=np.float32)
+        for i in np.flatnonzero(has_fr):
+            v = np.frombuffer(rows[int(i)]["fontrec_emb_latin"], dtype=np.float16).astype(np.float32)
+            if v.shape[0] == 512:
+                nv = float(np.linalg.norm(v))
+                if nv > 0.1 and np.isfinite(nv):
+                    E_fr[int(i)] = v / nv
+                else:
+                    has_fr[int(i)] = False
+            else:
+                has_fr[int(i)] = False
+
+    has_dna = np.array([bool(r.get("dna_emb_mixed")) for r in rows], dtype=bool)
+    dna_count = int(has_dna.sum())
+    E_dna = None
+    if dna_count >= 2:
+        E_dna = np.zeros((n, 256), dtype=np.float32)
+        for i in np.flatnonzero(has_dna):
+            v = np.frombuffer(rows[int(i)]["dna_emb_mixed"], dtype=np.float16).astype(np.float32)
+            if v.shape[0] == 256:
+                nv = float(np.linalg.norm(v))
+                if nv > 0.1 and np.isfinite(nv):
+                    E_dna[int(i)] = v / nv
+                else:
+                    has_dna[int(i)] = False
+            else:
+                has_dna[int(i)] = False
+
+    # Disjoint-set (Union-Find)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    thr_fr = float(args.threshold_fr)
+    thr_dna = float(args.threshold_dna)
+    thr_sil = float(args.threshold_sil)
+    block = 512
+    merged_edges = 0
+
+    for s in range(0, n, block):
+        e = min(n, s + block)
+        sil_blk = S[s:e] @ S.T
+        # Coarse upper-triangle + geometry prefilter
+        rows_idx = np.arange(s, e)[:, None]
+        cols_idx = np.arange(n)[None, :]
+        mask = (cols_idx > rows_idx) & (cb_code[s:e, None] == cb_code[None, :])
+        mask &= (np.abs(sr_arr[s:e, None] - sr_arr[None, :]) <= 0.035)
+        mask &= (np.abs(sl_arr[s:e, None] - sl_arr[None, :]) <= 4.0)
+
+        # Tiered similarity gate: fontrec > dna > silhouette-only
+        pair_ok = np.zeros_like(mask, dtype=bool)
+        if E_fr is not None:
+            both_fr = has_fr[s:e, None] & has_fr[None, :]
+            if both_fr.any():
+                fr_blk = E_fr[s:e] @ E_fr.T
+                pair_ok |= both_fr & (fr_blk >= thr_fr) & (sil_blk >= max(0.94, thr_sil - 0.03))
+        if E_dna is not None:
+            both_dna = has_dna[s:e, None] & has_dna[None, :]
+            if E_fr is not None:
+                both_dna &= ~(has_fr[s:e, None] & has_fr[None, :])
+            if both_dna.any():
+                dna_blk = E_dna[s:e] @ E_dna.T
+                pair_ok |= both_dna & (dna_blk >= thr_dna) & (sil_blk >= max(0.96, thr_sil - 0.015))
+        no_emb = np.ones_like(mask, dtype=bool)
+        if E_fr is not None:
+            no_emb &= ~(has_fr[s:e, None] & has_fr[None, :])
+        if E_dna is not None:
+            no_emb &= ~(has_dna[s:e, None] & has_dna[None, :])
+        pair_ok |= no_emb & (sil_blk >= thr_sil)
+
+        mask &= pair_ok
+        ri_arr, ci_arr = np.nonzero(mask)
+        if len(ri_arr) == 0:
+            continue
+        gi = s + ri_arr
+        gj = ci_arr
+        pdists = np.linalg.norm(Pn[gi] - Pn[gj], axis=1) / w_p_norm
+        for k_i in np.flatnonzero(pdists <= 0.36):
+            _union(int(gi[k_i]), int(gj[k_i]))
+            merged_edges += 1
+
+    # Group clusters and elect canonical representative
+    groups: dict[int, list[int]] = defaultdict(list)
+    for i in range(n):
+        groups[_find(i)].append(i)
+
+    def _canon_key(idx: int) -> tuple[Any, ...]:
+        r = rows[idx]
+        vi_full = 1 if (int(r.get("vi_count") or 0) == 134 and int(r.get("vi_fake_cmap") or 0) == 0) else 0
+        not_fake = 1 if int(r.get("vi_fake_cmap") or 0) == 0 else 0
+        craft = float(r["vi_craft_score"]) if r.get("vi_craft_score") is not None else 50.0
+        no_clip = 1 if int(r.get("vi_clip_win") or 0) == 0 else 0
+        kern = 1 if int(r.get("has_kern") or 0) == 1 else 0
+        pflags = json.loads(r["punct_flags_json"]) if r.get("punct_flags_json") else {}
+        em_d = 1 if pflags.get("em_dash", False) else 0
+        _, cwarn = _safe_ass_fn(r, cmap)
+        no_coll = 1 if not cwarn else 0
+        not_synth = 1 if (r.get("visual_source") or "local_synth") != "local_synth" else 0
+        return (vi_full, not_fake, craft, no_clip, kern, em_d, no_coll, not_synth, -idx)
+
+    updates: list[tuple[str, int, str]] = []
+    multi_clusters = 0
+    canon_vi_cnt = 0
+    for members in groups.values():
+        if len(members) > 1:
+            multi_clusters += 1
+        winner = max(members, key=_canon_key)
+        w_uid = rows[winner]["face_uid"]
+        cid = f"cl_{w_uid.split(':')[0][:12]}_{w_uid.split(':')[1]}"
+        if int(rows[winner].get("vi_count") or 0) == 134 and int(rows[winner].get("vi_fake_cmap") or 0) == 0:
+            canon_vi_cnt += 1
+        for m in members:
+            updates.append((cid, 1 if m == winner else 0, rows[m]["face_uid"]))
+
+    conn.executemany(
+        "UPDATE faces SET style_cluster_id = ?, is_canonical_in_cluster = ? WHERE face_uid = ?",
+        updates,
+    )
+    conn.commit()
+    conn.close()
+    print(json.dumps({
+        "db": str(db_path),
+        "faces_clustered": n,
+        "style_clusters": len(groups),
+        "multi_face_clone_clusters": multi_clusters,
+        "deduplicated_clones": n - len(groups),
+        "canonical_vi_faces": canon_vi_cnt,
+        "merged_edges": merged_edges,
+        "used_fontrec_faces": int(has_fr.sum()),
+        "used_dna_faces": int(has_dna.sum()),
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _render_vlm_3panel_sheet(row: dict[str, Any]) -> Image.Image | None:
+    """Render 3-panel RGB specimen sheet for VLM font visual + Vietnamese craftsmanship audit."""
+    ppath = row.get("primary_path") or ""
+    fidx = int(row.get("face_idx") or 0)
+    if not ppath or not Path(ppath).is_file():
+        return None
+    try:
+        ft_lat = ImageFont.truetype(ppath, 46, index=fidx)
+        ft_vi = ImageFont.truetype(ppath, 48, index=fidx)
+        ft_dlg = ImageFont.truetype(ppath, 24, index=fidx)
+        ft_sgn = ImageFont.truetype(ppath, 72, index=fidx)
+    except Exception:
+        return None
+    lbl_ft = ImageFont.load_default()
+    W = 1120
+    H = 600
+    sheet = Image.new("RGB", (W, H), (245, 246, 248))
+    d = ImageDraw.Draw(sheet)
+
+    # Top title bar
+    d.rectangle([0, 0, W, 30], fill=(28, 36, 52))
+    hdr = (
+        f"{row.get('family_id1') or ''} [{row.get('subfamily_id2') or ''}]  |  "
+        f"vi={row.get('vi_count') or 0}/134  |  case={row.get('case_behavior') or ''}  |  "
+        f"style={row.get('style_primary') or ''}"
+    )
+    d.text((14, 9), hdr[:150], fill=(235, 240, 248), font=lbl_ft)
+
+    # Panel 1: Latin anatomy
+    d.rectangle([12, 42, W - 12, 224], fill=(255, 255, 255), outline=(205, 212, 222))
+    d.text((22, 49), "PANEL 1: LATIN ANATOMY (UPPER / LOWER / DIGITS)", fill=(70, 82, 102), font=lbl_ft)
+    d.text((24, 68), "ABCDEFGHIJKLMN OPQRSTUVWXYZ", fill=(18, 20, 24), font=ft_lat)
+    d.text((24, 120), "abcdefghijklmn opqrstuvwxyz", fill=(18, 20, 24), font=ft_lat)
+    d.text((24, 170), "0123456789 Hamburgefonstiv &@%", fill=(18, 20, 24), font=ft_lat)
+
+    # Panel 2: VI stacked diacritics + punctuation
+    d.rectangle([12, 236, W - 12, 404], fill=(255, 255, 255), outline=(205, 212, 222))
+    d.text((22, 243), "PANEL 2: VIETNAMESE STACKED DIACRITICS & PUNCTUATION", fill=(70, 82, 102), font=lbl_ft)
+    d.text((24, 268), "Đđ Ăă Ââ Êê Ôô Ơơ Ưư", fill=(18, 20, 24), font=ft_vi)
+    d.text((24, 330), "Ậ Ằ Ề Ỗ Ự  —  !  ?  “…”  ệ ổ ự", fill=(18, 20, 24), font=ft_vi)
+
+    # Panel 3: 24px dialogue + 72px \bord4 sign preview
+    d.rectangle([12, 416, W - 12, 588], fill=(82, 88, 98), outline=(55, 60, 70))
+    d.text((22, 423), "PANEL 3: 24PX DIALOGUE + 72PX \\BORD4 SIGN PREVIEW", fill=(230, 235, 242), font=lbl_ft)
+    dlg_txt = "Cậu nói thật à? Đêm nay đi xem lễ hội nhé — Ật hẳn vui lắm!"
+    try:
+        d.text((24, 444), dlg_txt, fill=(255, 255, 255), font=ft_dlg, stroke_width=2, stroke_fill=(12, 14, 18))
+    except Exception:
+        d.text((24, 444), dlg_txt, fill=(255, 255, 255), font=ft_dlg)
+    sgn_txt = "ĐÊM HÈ Ậ Ằ Ề Ỗ Ự!"
+    try:
+        d.text((24, 488), sgn_txt, fill=(255, 255, 255), font=ft_sgn, stroke_width=4, stroke_fill=(0, 0, 0))
+    except Exception:
+        d.text((24, 488), sgn_txt, fill=(255, 255, 255), font=ft_sgn)
+
+    return sheet
+
+
+def cmd_export_vlm_sheets(args: argparse.Namespace) -> int:
+    """Export 3-panel RGB specimen sheets + manifest.json zip for VLM enrichment."""
+    import io, zipfile
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    init_db(conn)
+    conn.row_factory = sqlite3.Row
+
+    where = ["render_error IS NULL"]
+    if args.scope == "weak":
+        where.append("(visual_source IS NULL OR visual_source = 'local_synth' OR visual_source LIKE 'visual_twin:%')")
+    elif args.scope == "vi-full":
+        where.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if not args.force:
+        where.append("(vi_craft_source IS NULL OR vi_craft_source != 'vlm')")
+
+    order = "ORDER BY (CASE WHEN vi_count = 134 AND vi_fake_cmap = 0 THEN 0 ELSE 1 END), family_id1 ASC"
+    sql = (
+        f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, vi_count, "
+        f"case_behavior, style_primary, visual_source FROM faces WHERE {' AND '.join(where)} {order}"
+    )
+    params: list[Any] = []
+    if args.limit is not None and args.limit > 0:
+        sql += " LIMIT ?"
+        params.append(int(args.limit))
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    conn.close()
+
+    out_zip = Path(args.out).expanduser().resolve()
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    manifest: list[dict[str, Any]] = []
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zf:
+        for idx, r in enumerate(rows):
+            sheet = _render_vlm_3panel_sheet(r)
+            if sheet is None:
+                continue
+            buf = io.BytesIO()
+            sheet.save(buf, format="PNG", optimize=False)
+            spath = f"vlm/{idx}.png"
+            zf.writestr(spath, buf.getvalue())
+            manifest.append({
+                "idx": idx,
+                "face_uid": r["face_uid"],
+                "family_id1": r.get("family_id1"),
+                "subfamily_id2": r.get("subfamily_id2"),
+                "vi_count": int(r.get("vi_count") or 0),
+                "case_behavior": r.get("case_behavior"),
+                "style_primary": r.get("style_primary"),
+                "visual_source": r.get("visual_source"),
+                "sheet_path": spath,
+            })
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+    print(json.dumps({
+        "out_zip": str(out_zip),
+        "scope": args.scope,
+        "sheets_exported": len(manifest),
+        "size_mb": round(out_zip.stat().st_size / (1024 * 1024), 2),
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_import_vlm_enrichment(args: argparse.Namespace) -> int:
+    """Validate and import VLM enrichment JSONL into font_intel.sqlite, preserving hard technical penalties."""
+    jsonl_path = Path(args.jsonl).expanduser().resolve()
+    if not jsonl_path.is_file():
+        print(f"ERROR: JSONL file not found: {jsonl_path}", file=sys.stderr)
+        return 2
+
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    init_db(conn)
+    conn.row_factory = sqlite3.Row
+
+    existing = {
+        r["face_uid"]: dict(r)
+        for r in conn.execute(
+            "SELECT face_uid, vi_count, vi_fake_cmap, vi_clip_win, attr_vec_blob FROM faces"
+        ).fetchall()
+    }
+
+    lines_read = 0
+    imported = 0
+    skipped_missing = 0
+    skipped_invalid = 0
+
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            lines_read += 1
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                skipped_invalid += 1
+                continue
+            if not isinstance(rec, dict) or not rec.get("face_uid"):
+                skipped_invalid += 1
+                continue
+            uid = str(rec["face_uid"])
+            row = existing.get(uid)
+            if row is None:
+                skipped_missing += 1
+                continue
+
+            base_attr = _attr_blob_to_dict(row.get("attr_vec_blob"))
+            raw_attr = rec.get("attr_vec") if isinstance(rec.get("attr_vec"), dict) else {}
+            attrs = _clamp_attr_dict(raw_attr, base=base_attr)
+            ablob = _attr_dict_to_blob(attrs)
+            ajson = json.dumps(attrs, ensure_ascii=False)
+
+            try:
+                craft_score = float(rec.get("vi_craft_score", 50.0))
+                if not math.isfinite(craft_score):
+                    craft_score = 50.0
+            except (TypeError, ValueError):
+                craft_score = 50.0
+            craft_score = max(0.0, min(100.0, craft_score))
+
+            flaws = _safe_json_list(rec.get("vi_flaws"))
+            if rec.get("vi_bord4_clean") is False and not any("bord4" in f.lower() for f in flaws):
+                flaws.append("bord4_fusion:vlm")
+            vi_count = int(row.get("vi_count") or 0)
+            if int(row.get("vi_fake_cmap") or 0) == 1:
+                craft_score = 0.0
+                if "fake_cmap" not in flaws:
+                    flaws.append("fake_cmap")
+            elif vi_count < 125:
+                craft_score = min(craft_score, max(0.0, vi_count / 134.0 * 45.0))
+                tag = f"incomplete_vi:{vi_count}/134"
+                if tag not in flaws:
+                    flaws.append(tag)
+            if int(row.get("vi_clip_win") or 0) == 1:
+                craft_score = min(craft_score - 10.0, 75.0)
+                if "gdi_clip_win" not in flaws:
+                    flaws.append("gdi_clip_win")
+            craft_score = round(max(0.0, min(100.0, craft_score)), 1)
+
+            vtags = _safe_json_list(rec.get("visual_tags"))
+            vmoods = _safe_json_list(rec.get("visual_moods"))
+            aroles = _safe_json_list(rec.get("anime_roles"))
+            vcls = str(rec.get("visual_class") or "").strip() or None
+            vsub = str(rec.get("visual_subclass") or "").strip() or None
+            vdesc = str(rec.get("visual_description") or "").strip() or None
+            model_name = str(rec.get("model") or "").strip()
+            vsrc = f"vlm:{model_name}" if model_name else "vlm"
+
+            conn.execute(
+                """
+                UPDATE faces SET
+                    visual_class = COALESCE(?, visual_class),
+                    visual_subclass = COALESCE(?, visual_subclass),
+                    visual_tags_json = ?,
+                    visual_moods_json = ?,
+                    anime_roles_json = ?,
+                    visual_description = COALESCE(?, visual_description),
+                    visual_source = ?,
+                    attr_vec_blob = ?,
+                    attr_vec_json = ?,
+                    vi_craft_score = ?,
+                    vi_craft_flaws_json = ?,
+                    vi_craft_source = 'vlm'
+                WHERE face_uid = ?
+                """,
+                (
+                    vcls,
+                    vsub,
+                    json.dumps(vtags, ensure_ascii=False),
+                    json.dumps(vmoods, ensure_ascii=False),
+                    json.dumps(aroles, ensure_ascii=False),
+                    vdesc,
+                    vsrc,
+                    ablob,
+                    ajson,
+                    craft_score,
+                    json.dumps(list(dict.fromkeys(flaws)), ensure_ascii=False),
+                    uid,
+                ),
+            )
+            imported += 1
+
+    conn.commit()
+    if imported > 0:
+        _rebuild_fts(conn)
+    conn.close()
+    print(json.dumps({
+        "db": str(db_path),
+        "jsonl": str(jsonl_path),
+        "lines_read": lines_read,
+        "imported": imported,
+        "skipped_missing_uid": skipped_missing,
+        "skipped_invalid": skipped_invalid,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
 
 
 def cmd_embed_dna(args: argparse.Namespace) -> int:
@@ -2669,9 +4285,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 collisions.append({"family": nm, "faces": peers})
         conn.close()
 
-    out = {k: v for k, v in rec.items() if k not in ("silhouette_blob", "aliases", "dna_emb_mixed", "dna_emb_upper", "dino_emb") and not isinstance(v, (bytes, bytearray))}
+    out = {k: v for k, v in rec.items() if k not in ("silhouette_blob", "aliases", "dna_emb_mixed", "dna_emb_upper", "dino_emb", "fontrec_emb_latin", "fontrec_emb_ja", "attr_vec_blob") and not isinstance(v, (bytes, bytearray))}
     out["has_dna_embedding"] = bool(rec.get("dna_emb_mixed"))
     out["has_dino_embedding"] = bool(rec.get("dino_emb"))
+    out["has_fontrec_latin_embedding"] = bool(rec.get("fontrec_emb_latin"))
+    out["has_fontrec_ja_embedding"] = bool(rec.get("fontrec_emb_ja"))
+    if rec.get("attr_vec_blob") and not rec.get("attr_vec_json"):
+        out["attr_vec"] = _attr_blob_to_dict(rec.get("attr_vec_blob"))
     for jkey, out_key in (
         ("style_tags_json", "style_tags"),
         ("all_names_json", "all_names"),
@@ -2683,6 +4303,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         ("visual_moods_json", "visual_moods"),
         ("visual_defining_json", "visual_defining"),
         ("dna_style_json", "dna_style"),
+        ("attr_vec_json", "attr_vec"),
+        ("anime_roles_json", "anime_roles"),
+        ("vi_craft_flaws_json", "vi_craft_flaws"),
     ):
         if jkey in out and isinstance(out[jkey], str):
             out[out_key] = json.loads(out.pop(jkey))
@@ -2728,6 +4351,11 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         q_sil_cmp = q_sil
     q_sil_norm = q_sil_cmp / max(1e-6, float(np.linalg.norm(q_sil_cmp)))
 
+    db_cols = _faces_columns(conn)
+    has_fr_col = "fontrec_emb_latin" in db_cols
+    has_craft_col = "vi_craft_score" in db_cols
+    has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
+
     # Fetch candidate pool
     where_clauses = ["stroke_ratio IS NOT NULL", "silhouette_blob IS NOT NULL", "case_behavior != 'symbol_or_nonlatin'"]
     params: list[Any] = []
@@ -2744,6 +4372,20 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         params.append(args.style)
     if args.nfd_safe:
         where_clauses.append("nfd_safe = 1")
+    if getattr(args, "canonical_only", False) and has_cluster_col:
+        where_clauses.append("(is_canonical_in_cluster = 1 OR is_canonical_in_cluster IS NULL)")
+    if getattr(args, "min_vi_craft", None) is not None and has_craft_col:
+        where_clauses.append("vi_craft_score >= ?")
+        params.append(float(args.min_vi_craft))
+
+    opt_select = []
+    if has_fr_col:
+        opt_select.append("fontrec_emb_latin")
+    if has_craft_col:
+        opt_select.append("vi_craft_score")
+    if has_cluster_col:
+        opt_select.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    opt_sql = (", " + ", ".join(opt_select)) if opt_select else ""
 
     cols = ", ".join(FEATURE_NAMES)
     sql = (
@@ -2752,7 +4394,7 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         f"style_primary, style_tags_json, weight_bucket, is_italic_measured, "
         f"anatomy_json, diacritic_quality, use_case_roles_json, cap_scale, avg_advance_em, punct_flags_json, summary_text, "
         f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_use, visual_tags_json, visual_moods_json, visual_description, visual_source, "
-        f"dna_emb_mixed, dna_emb_upper, dna_cat, dino_emb, silhouette_blob, {cols} "
+        f"dna_emb_mixed, dna_emb_upper, dna_cat, dino_emb, silhouette_blob{opt_sql}, {cols} "
         f"FROM faces WHERE {' AND '.join(where_clauses)}"
     )
     rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -2837,7 +4479,7 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         if cfid is not None and int(cfid) in remote_fid_rank:
             r_boosts[i] = 0.22 / float(min(4, remote_fid_rank[int(cfid)]))
 
-    # Neural visual embeddings: FontDNA-V2 (256D) + DINOv2 (384D when available)
+    # Neural visual embeddings: FontDNA-V2 (256D) + fontrec (512D) + DINOv2 (384D when available)
     dna_col = "dna_emb_upper" if src_allcaps else "dna_emb_mixed"
     q_dna = None
     if src.get(dna_col):
@@ -2848,6 +4490,16 @@ def cmd_match_font(args: argparse.Namespace) -> int:
     elif src.get("primary_path") and Path(src["primary_path"]).exists():
         q_dna, _, _ = _embed_font_dna(src["primary_path"], int(src.get("face_idx") or 0), upper=src_allcaps)
 
+    q_fr = None
+    if has_fr_col:
+        if src.get("fontrec_emb_latin"):
+            v = np.frombuffer(src["fontrec_emb_latin"], dtype=np.float16).astype(np.float32)
+            nrm = float(np.linalg.norm(v))
+            if v.shape[0] == 512 and nrm > 0.1 and np.isfinite(nrm):
+                q_fr = v / nrm
+        elif src.get("primary_path") and Path(src["primary_path"]).exists():
+            q_fr = _embed_font_fontrec(src["primary_path"], int(src.get("face_idx") or 0), script="latin")
+
     q_dino = None
     if src.get("dino_emb"):
         v = np.frombuffer(src["dino_emb"], dtype=np.float16).astype(np.float32)
@@ -2856,6 +4508,7 @@ def cmd_match_font(args: argparse.Namespace) -> int:
             q_dino = v / nrm
 
     dna_sims = np.full(len(rows), np.nan, dtype=np.float32)
+    fr_sims = np.full(len(rows), np.nan, dtype=np.float32)
     dino_sims = np.full(len(rows), np.nan, dtype=np.float32)
     if q_dna is not None:
         valid_idx = [i for i, r in enumerate(rows) if r.get(dna_col)]
@@ -2863,6 +4516,12 @@ def cmd_match_font(args: argparse.Namespace) -> int:
             Ed = np.vstack([np.frombuffer(rows[i][dna_col], dtype=np.float16).astype(np.float32) for i in valid_idx])
             Ed = Ed / np.maximum(1e-6, np.linalg.norm(Ed, axis=1, keepdims=True))
             dna_sims[valid_idx] = Ed @ q_dna
+    if q_fr is not None and has_fr_col:
+        valid_fr = [i for i, r in enumerate(rows) if r.get("fontrec_emb_latin")]
+        if valid_fr:
+            Ef = np.vstack([np.frombuffer(rows[i]["fontrec_emb_latin"], dtype=np.float16).astype(np.float32) for i in valid_fr])
+            Ef = Ef / np.maximum(1e-6, np.linalg.norm(Ef, axis=1, keepdims=True))
+            fr_sims[valid_fr] = Ef @ q_fr
     if q_dino is not None:
         valid_di = [i for i, r in enumerate(rows) if r.get("dino_emb")]
         if valid_di:
@@ -2873,18 +4532,41 @@ def cmd_match_font(args: argparse.Namespace) -> int:
     phys_idx = [FEATURE_NAMES.index(k) for k in PHYS_FEATURES]
     phys_dist = np.linalg.norm(Fn[:, phys_idx] - q_norm[phys_idx], axis=1) / math.sqrt(float(np.sum(FEATURE_WEIGHTS[phys_idx] ** 2)))
 
-    use_neural = bool(q_dna is not None and np.isfinite(dna_sims).sum() >= max(10, len(rows) // 4))
+    craft_bonus = np.zeros(len(rows), dtype=np.float32)
+    if has_craft_col:
+        for i, r in enumerate(rows):
+            cv = r.get("vi_craft_score")
+            if cv is not None:
+                craft_bonus[i] = 0.025 * ((float(cv) - 70.0) / 100.0)
+
+    min_pool = max(10, len(rows) // 4)
+    use_dna = bool(q_dna is not None and np.isfinite(dna_sims).sum() >= min_pool)
+    use_fr = bool(q_fr is not None and np.isfinite(fr_sims).sum() >= min_pool)
+    use_dino = bool(q_dino is not None and np.isfinite(dino_sims).sum() >= min_pool)
+    use_neural = use_dna or use_fr
     if use_neural:
         dna_d = np.where(np.isfinite(dna_sims), 1.0 - dna_sims, 0.55)
-        if np.isfinite(dino_sims).sum() >= max(10, len(rows) // 4):
-            dino_d = np.where(np.isfinite(dino_sims), 1.0 - dino_sims, dna_d)
+        fr_d = np.where(np.isfinite(fr_sims), 1.0 - fr_sims, 0.55)
+        dino_d = np.where(np.isfinite(dino_sims), 1.0 - dino_sims, dna_d if use_dna else fr_d)
+        if use_dna and use_fr and use_dino:
+            neural_d = 0.45 * dna_d + 0.35 * fr_d + 0.20 * dino_d
+            scoring_mode = "neural_dna_fontrec_dino"
+        elif use_dna and use_fr:
+            neural_d = 0.55 * dna_d + 0.45 * fr_d
+            scoring_mode = "neural_dna_fontrec"
+        elif use_fr:
+            neural_d = fr_d
+            scoring_mode = "neural_fontrec"
+        elif use_dna and use_dino:
             neural_d = 0.62 * dna_d + 0.38 * dino_d
+            scoring_mode = "neural_dna_dino"
         else:
             neural_d = dna_d
-        dist = np.maximum(0.0, 0.62 * neural_d + 0.25 * phys_dist + 0.13 * v_dists + 0.60 * v_pens - r_boosts)
+            scoring_mode = "neural_dna"
+        dist = np.maximum(0.0, 0.62 * neural_d + 0.25 * phys_dist + 0.13 * v_dists + 0.60 * v_pens - r_boosts - craft_bonus)
     else:
-        # Fallback when ONNX embeddings not yet computed
-        dist = np.maximum(0.0, 0.50 * df + 0.25 * (ds * 2.5) + 0.35 * v_dists + v_pens - r_boosts)
+        scoring_mode = "morph_visual"
+        dist = np.maximum(0.0, 0.50 * df + 0.25 * (ds * 2.5) + 0.35 * v_dists + v_pens - r_boosts - craft_bonus)
 
     # Strict --text char coverage check (with fallback only if < args.top complete fonts exist)
     order = np.argsort(dist)
@@ -2936,7 +4618,11 @@ def cmd_match_font(args: argparse.Namespace) -> int:
                 "shape_dist": round(float(ds[idx]), 4),
                 "visual_dist": round(float(v_dists[idx]), 4),
                 "dna_sim": round(float(dna_sims[idx]), 4) if np.isfinite(dna_sims[idx]) else None,
+                "fontrec_sim": round(float(fr_sims[idx]), 4) if np.isfinite(fr_sims[idx]) else None,
                 "dino_sim": round(float(dino_sims[idx]), 4) if np.isfinite(dino_sims[idx]) else None,
+                "vi_craft_score": r.get("vi_craft_score"),
+                "style_cluster_id": r.get("style_cluster_id"),
+                "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
                 "recommended_ass_fn": ass_fn,
                 "recommended_ass_bold": -1 if any(k in sub_low for k in ("bold", "heavy", "black", "demi", "semibold")) else 0,
                 "recommended_ass_italic": -1 if any(k in sub_low for k in ("italic", "oblique", "slant")) else 0,
@@ -3002,7 +4688,7 @@ def cmd_match_font(args: argparse.Namespace) -> int:
 
     out = {
         "match_quality": match_quality,
-        "scoring_mode": "neural_dna_dino" if (use_neural and np.isfinite(dino_sims).sum() >= max(10, len(rows) // 4)) else ("neural_dna" if use_neural else "morph_visual"),
+        "scoring_mode": scoring_mode,
         "query_source": {
             "family_id1": src.get("family_id1"),
             "path": src.get("primary_path"),
@@ -3034,6 +4720,10 @@ def cmd_search(args: argparse.Namespace) -> int:
     db_path = resolve_db_path(args.db)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
+    db_cols = _faces_columns(conn)
+    has_roles_col = "anime_roles_json" in db_cols
+    has_craft_col = "vi_craft_score" in db_cols
+    has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
 
     where = ["case_behavior != 'symbol_or_nonlatin'"]
     params: list[Any] = []
@@ -3043,6 +4733,11 @@ def cmd_search(args: argparse.Namespace) -> int:
         where.append("case_behavior IN ('mixed', 'small_caps')")
     if args.nfd_safe:
         where.append("nfd_safe = 1")
+    if getattr(args, "canonical_only", False) and has_cluster_col:
+        where.append("(is_canonical_in_cluster = 1 OR is_canonical_in_cluster IS NULL)")
+    if getattr(args, "min_vi_craft", None) is not None and has_craft_col:
+        where.append("vi_craft_score >= ?")
+        params.append(float(args.min_vi_craft))
     if args.style:
         where.append("style_primary = ?")
         params.append(args.style)
@@ -3071,6 +4766,13 @@ def cmd_search(args: argparse.Namespace) -> int:
     if args.role:
         where.append("use_case_roles_json LIKE ?")
         params.append(f'%"{args.role}"%')
+    if getattr(args, "anime_role", None):
+        if has_roles_col:
+            where.append("anime_roles_json LIKE ?")
+            params.append(f'%"{args.anime_role}"%')
+        else:
+            where.append("use_case_roles_json LIKE ?")
+            params.append(f'%"{args.anime_role}"%')
     if args.require_em_dash:
         where.append("punct_flags_json LIKE '%\"em_dash\": true%'")
     if args.crisp_diacritics:
@@ -3090,16 +4792,17 @@ def cmd_search(args: argparse.Namespace) -> int:
         params.extend([q, q, q, q, q])
 
     fts_scores: dict[str, float] = {}
+    expanded_vibe_tokens: list[str] = []
     if args.vibe:
-        tokens = [re.sub(r'[^a-zA-Z0-9_-]', '', w) for w in args.vibe.split()]
-        tokens = [t for t in tokens if len(t) >= 2]
-        if tokens:
-            fts_q = " OR ".join(f'"{t}"' for t in tokens)
-            for fuid, bm in conn.execute(
-                "SELECT face_uid, bm25(faces_fts) FROM faces_fts WHERE faces_fts MATCH ? LIMIT 400",
-                (fts_q,),
-            ).fetchall():
-                fts_scores[fuid] = float(bm)
+        expanded_vibe_tokens = _expand_vi_vibe_query(args.vibe)
+        if expanded_vibe_tokens:
+            fts_q = " OR ".join('"' + t.replace('"', "") + '"' for t in expanded_vibe_tokens if t.replace('"', ""))
+            if fts_q:
+                for fuid, bm in conn.execute(
+                    "SELECT face_uid, bm25(faces_fts) FROM faces_fts WHERE faces_fts MATCH ? LIMIT 400",
+                    (fts_q,),
+                ).fetchall():
+                    fts_scores[fuid] = float(bm)
             if fts_scores:
                 placeholders = ",".join("?" for _ in fts_scores)
                 where.append(f"face_uid IN ({placeholders})")
@@ -3107,12 +4810,21 @@ def cmd_search(args: argparse.Namespace) -> int:
             else:
                 where.append("1=0")
 
+    opt_cols = []
+    if has_roles_col:
+        opt_cols.append("anime_roles_json")
+    if has_craft_col:
+        opt_cols.extend(["vi_craft_score", "vi_craft_flaws_json", "vi_craft_source"])
+    if has_cluster_col:
+        opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
+
     sql = (
         f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, typo_family_id16, "
         f"vi_count, vi_status, nfd_safe, case_behavior, vi_clip_win, style_primary, style_tags_json, "
         f"weight_bucket, slant_deg, stroke_ratio, edge_roughness, speckle_holes, tip_roundness, serif_flare, "
         f"anatomy_json, diacritic_quality, use_case_roles_json, cap_scale, avg_advance_em, punct_flags_json, summary_text, "
-        f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_use, visual_tags_json, visual_moods_json, visual_description, visual_source "
+        f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_use, visual_tags_json, visual_moods_json, visual_description, visual_source{opt_sql} "
         f"FROM faces WHERE {' AND '.join(where)} ORDER BY vi_count DESC, nfd_safe DESC, family_id1 ASC LIMIT ?"
     )
     params.append(args.top * 4 if not fts_scores else 400)
@@ -3134,7 +4846,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             continue
         seen.add(key)
         ass_fn, warn = _safe_ass_fn(r, cmap)
-        results.append({
+        item = {
             "face_uid": r["face_uid"],
             "recommended_ass_fn": ass_fn,
             "collision_warning": warn,
@@ -3164,7 +4876,20 @@ def cmd_search(args: argparse.Namespace) -> int:
             "vi_count": r["vi_count"],
             "nfd_safe": bool(r["nfd_safe"]),
             "case_behavior": r["case_behavior"],
-        })
+        }
+        if r.get("anime_roles_json"):
+            item["anime_roles"] = _safe_json_list(r.get("anime_roles_json"))
+        if r.get("vi_craft_score") is not None:
+            item["vi_craft_score"] = r["vi_craft_score"]
+        if r.get("vi_craft_flaws_json"):
+            item["vi_craft_flaws"] = _safe_json_list(r.get("vi_craft_flaws_json"))
+        if r.get("vi_craft_source"):
+            item["vi_craft_source"] = r["vi_craft_source"]
+        if r.get("style_cluster_id") is not None:
+            item["style_cluster_id"] = r["style_cluster_id"]
+        if r.get("is_canonical_in_cluster") is not None:
+            item["is_canonical_in_cluster"] = bool(r["is_canonical_in_cluster"])
+        results.append(item)
         if len(results) >= args.top:
             break
 
@@ -3178,12 +4903,15 @@ def cmd_search(args: argparse.Namespace) -> int:
             verify_libass=args.verify_libass,
         )
 
-    print(json.dumps({
+    out_sr: dict[str, Any] = {
         "count": len(results),
         "results": results,
         "contact_sheet": str(Path(args.contact_sheet).resolve()) if args.contact_sheet else None,
         "libass_verification": libass_reports if libass_reports else None,
-    }, ensure_ascii=False, indent=2))
+    }
+    if expanded_vibe_tokens:
+        out_sr["expanded_vibe_tokens"] = expanded_vibe_tokens
+    print(json.dumps(out_sr, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -3315,6 +5043,14 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     mu, sd = _load_stats(conn)
+    db_cols = _faces_columns(conn)
+    script = getattr(args, "script", "latin") or "latin"
+    variant = getattr(args, "variant", "fp16") or "fp16"
+    no_fontrec = bool(getattr(args, "no_fontrec", False))
+    fr_col = "fontrec_emb_ja" if script in ("ja", "zh", "ko") else "fontrec_emb_latin"
+    has_fr_col = fr_col in db_cols
+    has_craft_col = "vi_craft_score" in db_cols
+    has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
 
     img_feats, src_img = _extract_image_probe_features(Path(args.image), invert=args.invert)
     img_keys = list(img_feats.keys())
@@ -3327,7 +5063,7 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     if getattr(args, "remote", False):
         try:
             client, compact_fn = _load_typesetting_client()
-            res = client.identify_image(args.image, k=8, script="latin")
+            res = client.identify_image(args.image, k=8, script=script)
             fams = res.get("families") or []
             fids = [int(f["family"]["id"]) for f in fams if (f.get("family") or {}).get("id")]
             cached = {}
@@ -3364,7 +5100,9 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         except Exception as exc:
             remote_error = f"{type(exc).__name__}: {exc}"
 
-    where = ["stroke_ratio IS NOT NULL", "vi_fake_cmap = 0", "case_behavior != 'symbol_or_nonlatin'"]
+    where = ["stroke_ratio IS NOT NULL", "vi_fake_cmap = 0"]
+    if script == "latin":
+        where.append("case_behavior != 'symbol_or_nonlatin'")
     params: list[Any] = []
     if args.vi_only:
         where.append("vi_count = 134")
@@ -3373,6 +5111,20 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     if args.style:
         where.append("style_primary = ?")
         params.append(args.style)
+    if getattr(args, "canonical_only", False) and has_cluster_col:
+        where.append("(is_canonical_in_cluster = 1 OR is_canonical_in_cluster IS NULL)")
+    if getattr(args, "min_vi_craft", None) is not None and has_craft_col:
+        where.append("vi_craft_score >= ?")
+        params.append(float(args.min_vi_craft))
+
+    opt_cols = []
+    if has_fr_col:
+        opt_cols.append(fr_col)
+    if has_craft_col:
+        opt_cols.append("vi_craft_score")
+    if has_cluster_col:
+        opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
 
     cols = ", ".join(img_keys)
     rows = [
@@ -3381,13 +5133,17 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, typo_family_id16, "
             f"vi_count, nfd_safe, case_behavior, style_primary, style_tags_json, weight_bucket, slant_deg, "
             f"anatomy_json, diacritic_quality, use_case_roles_json, cap_scale, avg_advance_em, punct_flags_json, summary_text, "
-            f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_tags_json, visual_moods_json, visual_description, visual_source, dna_emb_mixed, dna_emb_upper, {cols} "
+            f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_tags_json, visual_moods_json, visual_description, visual_source, dna_emb_mixed, dna_emb_upper{opt_sql}, {cols} "
             f"FROM faces WHERE {' AND '.join(where)}",
             params,
         ).fetchall()
     ]
     cmap = _collision_map(conn)
     conn.close()
+
+    if not rows:
+        print("ERROR: no candidate fonts matched hard filters", file=sys.stderr)
+        return 2
 
     q_vec = np.array([img_feats[k] for k in img_keys], dtype=np.float32)
     mu_sub = mu[key_indices]
@@ -3399,23 +5155,52 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     Fn = ((F - mu_sub) / sd_sub) * w_sub
     morph_dist = np.linalg.norm(Fn - q_norm, axis=1) / math.sqrt(float(np.sum(w_sub ** 2)))
 
-    q_img_dna = _embed_image_dna(Path(args.image), invert=args.invert)
-    dna_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
-    if q_img_dna is not None:
-        for col_d in ("dna_emb_mixed", "dna_emb_upper"):
-            v_idx = [i for i, r in enumerate(rows) if r.get(col_d)]
-            if v_idx:
-                Ed = np.vstack([np.frombuffer(rows[i][col_d], dtype=np.float16).astype(np.float32) for i in v_idx])
-                Ed = Ed / np.maximum(1e-6, np.linalg.norm(Ed, axis=1, keepdims=True))
-                sims_c = Ed @ q_img_dna
-                for k_i, r_i in enumerate(v_idx):
-                    if not np.isfinite(dna_sims_img[r_i]) or sims_c[k_i] > dna_sims_img[r_i]:
-                        dna_sims_img[r_i] = sims_c[k_i]
+    # Primary: fontrec offline embedding when DB & model available
+    fr_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
+    q_img_fr = None
+    min_pool = max(10, len(rows) // 4)
+    if not no_fontrec and has_fr_col:
+        v_fr_idx = [i for i, r in enumerate(rows) if r.get(fr_col)]
+        if len(v_fr_idx) >= min_pool:
+            q_img_fr = _embed_image_fontrec(Path(args.image), variant=variant)
+            if q_img_fr is not None:
+                Ef = np.vstack([np.frombuffer(rows[i][fr_col], dtype=np.float16).astype(np.float32) for i in v_fr_idx])
+                Ef = Ef / np.maximum(1e-6, np.linalg.norm(Ef, axis=1, keepdims=True))
+                fr_sims_img[v_fr_idx] = Ef @ q_img_fr
 
-    if q_img_dna is not None and np.isfinite(dna_sims_img).sum() >= max(10, len(rows) // 4):
-        base_dist = (0.65 * np.where(np.isfinite(dna_sims_img), 1.0 - dna_sims_img, 0.6) + 0.35 * morph_dist).astype(np.float64)
+    use_fontrec = bool(q_img_fr is not None and np.isfinite(fr_sims_img).sum() >= min_pool)
+
+    q_img_dna = None
+    dna_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
+    if not use_fontrec:
+        q_img_dna = _embed_image_dna(Path(args.image), invert=args.invert)
+        if q_img_dna is not None:
+            for col_d in ("dna_emb_mixed", "dna_emb_upper"):
+                v_idx = [i for i, r in enumerate(rows) if r.get(col_d)]
+                if v_idx:
+                    Ed = np.vstack([np.frombuffer(rows[i][col_d], dtype=np.float16).astype(np.float32) for i in v_idx])
+                    Ed = Ed / np.maximum(1e-6, np.linalg.norm(Ed, axis=1, keepdims=True))
+                    sims_c = Ed @ q_img_dna
+                    for k_i, r_i in enumerate(v_idx):
+                        if not np.isfinite(dna_sims_img[r_i]) or sims_c[k_i] > dna_sims_img[r_i]:
+                            dna_sims_img[r_i] = sims_c[k_i]
+
+    craft_bonus = np.zeros(len(rows), dtype=np.float64)
+    if has_craft_col:
+        for i, r in enumerate(rows):
+            cv = r.get("vi_craft_score")
+            if cv is not None:
+                craft_bonus[i] = 0.02 * ((float(cv) - 70.0) / 100.0)
+
+    if use_fontrec:
+        base_dist = np.maximum(0.0, (0.82 * np.where(np.isfinite(fr_sims_img), 1.0 - fr_sims_img, 0.65) + 0.18 * morph_dist).astype(np.float64) - craft_bonus)
+        scoring_mode = "fontrec_morph"
+    elif q_img_dna is not None and np.isfinite(dna_sims_img).sum() >= min_pool:
+        base_dist = np.maximum(0.0, (0.65 * np.where(np.isfinite(dna_sims_img), 1.0 - dna_sims_img, 0.6) + 0.35 * morph_dist).astype(np.float64) - craft_bonus)
+        scoring_mode = "neural_dna_morph"
     else:
-        base_dist = morph_dist.astype(np.float64)
+        base_dist = np.maximum(0.0, morph_dist.astype(np.float64) - craft_bonus)
+        scoring_mode = "morph_only"
 
     if remote_fid_rank or remote_tokens:
         eff_dist = base_dist.copy()
@@ -3455,7 +5240,11 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             "face_uid": r["face_uid"],
             "distance": round(float(eff_dist[idx]), 4),
             "morph_distance": round(float(morph_dist[idx]), 4),
+            "fontrec_sim": round(float(fr_sims_img[idx]), 4) if np.isfinite(fr_sims_img[idx]) else None,
             "dna_sim": round(float(dna_sims_img[idx]), 4) if np.isfinite(dna_sims_img[idx]) else None,
+            "vi_craft_score": r.get("vi_craft_score"),
+            "style_cluster_id": r.get("style_cluster_id"),
+            "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
             "remote_family_hit": bool(cfid is not None and int(cfid) in remote_fid_rank),
             "recommended_ass_fn": ass_fn,
             "collision_warning": warn,
@@ -3496,6 +5285,8 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         )
 
     out_payload: dict[str, Any] = {
+        "scoring_mode": scoring_mode,
+        "script": script,
         "measured_image_features": img_feats,
         "candidates": results,
         "contact_sheet": str(Path(args.contact_sheet).resolve()) if args.contact_sheet else None,
@@ -3506,6 +5297,178 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         if remote_error:
             out_payload["remote_error"] = remote_error
     print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_match_attrs(args: argparse.Namespace) -> int:
+    """Zero-GPU cross-script (e.g. JP->VI) and attribute-based font retrieval over 24-D attr_vec."""
+    target_attrs: dict[str, float] = {}
+    if getattr(args, "preset", None):
+        pname = str(args.preset).strip()
+        if pname not in ATTR_PRESETS:
+            print(json.dumps({"error": f"unknown preset '{pname}'", "available_presets": sorted(ATTR_PRESETS.keys())}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        target_attrs.update(ATTR_PRESETS[pname])
+    if getattr(args, "attrs", None):
+        try:
+            parsed = json.loads(args.attrs)
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: invalid --attrs JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(parsed, dict):
+            print("ERROR: --attrs must be a JSON object mapping attr name -> 0..100", file=sys.stderr)
+            return 2
+        for k, v in parsed.items():
+            if k in ATTR_24_NAMES:
+                try:
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        target_attrs[k] = max(0.0, min(100.0, fv))
+                except (TypeError, ValueError):
+                    continue
+    if not target_attrs:
+        print(json.dumps({"error": "specify --preset or --attrs with at least one valid ATTR_24_NAMES key", "available_presets": sorted(ATTR_PRESETS.keys()), "attr_names": list(ATTR_24_NAMES)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    q_keys = [k for k in ATTR_24_NAMES if k in target_attrs]
+    q_idx = [ATTR_24_NAMES.index(k) for k in q_keys]
+    q_vec = np.array([target_attrs[k] / 100.0 for k in q_keys], dtype=np.float32)
+    q_norm = max(1e-6, float(np.linalg.norm(q_vec)))
+
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    db_cols = _faces_columns(conn)
+    has_attr_col = "attr_vec_blob" in db_cols
+    has_roles_col = "anime_roles_json" in db_cols
+    has_craft_col = "vi_craft_score" in db_cols
+    has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
+
+    where = ["stroke_ratio IS NOT NULL", "case_behavior != 'symbol_or_nonlatin'"]
+    params: list[Any] = []
+    if args.vi_only:
+        where.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if args.no_allcaps:
+        where.append("case_behavior IN ('mixed', 'small_caps')")
+    if getattr(args, "canonical_only", False) and has_cluster_col:
+        where.append("(is_canonical_in_cluster = 1 OR is_canonical_in_cluster IS NULL)")
+    if getattr(args, "min_vi_craft", None) is not None and has_craft_col:
+        where.append("vi_craft_score >= ?")
+        params.append(float(args.min_vi_craft))
+
+    opt_cols = []
+    if has_attr_col:
+        opt_cols.append("attr_vec_blob")
+    if has_roles_col:
+        opt_cols.append("anime_roles_json")
+    if has_craft_col:
+        opt_cols.append("vi_craft_score")
+    if has_cluster_col:
+        opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
+
+    feat_sql = ", ".join(FEATURE_NAMES)
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, typo_family_id16, "
+        f"vi_count, nfd_safe, case_behavior, style_primary, style_tags_json, weight_bucket, slant_deg, "
+        f"anatomy_json, diacritic_quality, use_case_roles_json, cap_scale, avg_advance_em, punct_flags_json, summary_text, "
+        f"visual_class, visual_subclass, visual_tags_json, visual_moods_json, visual_description, visual_source{opt_sql}, {feat_sql} "
+        f"FROM faces WHERE {' AND '.join(where)}",
+        params,
+    ).fetchall()]
+    cmap = _collision_map(conn)
+    conn.close()
+
+    if not rows:
+        print("ERROR: no candidate fonts matched hard filters", file=sys.stderr)
+        return 2
+
+    M = np.zeros((len(rows), len(q_idx)), dtype=np.float32)
+    stored_cnt = 0
+    for i, r in enumerate(rows):
+        blob = r.get("attr_vec_blob") if has_attr_col else None
+        if blob and len(blob) == len(ATTR_24_NAMES) * 4:
+            full_v = np.frombuffer(blob, dtype=np.float32)
+            M[i] = full_v[q_idx]
+            stored_cnt += 1
+        else:
+            bdict = _bootstrap_attr_vec_from_row(r)
+            M[i] = np.array([bdict[k] / 100.0 for k in q_keys], dtype=np.float32)
+
+    m_norms = np.maximum(1e-6, np.linalg.norm(M, axis=1))
+    cos_sim = (M @ q_vec) / (m_norms * q_norm)
+    l2_dist = np.linalg.norm(M - q_vec[None, :], axis=1) / math.sqrt(float(len(q_idx)))
+    # Combined partial distance (lower is better): emphasizes both exact level (L2) and directional profile (cosine)
+    dist = 0.65 * l2_dist + 0.35 * (1.0 - np.clip(cos_sim, -1.0, 1.0))
+    if has_craft_col:
+        for i, r in enumerate(rows):
+            cv = r.get("vi_craft_score")
+            if cv is not None:
+                dist[i] = max(0.0, float(dist[i]) - 0.03 * ((float(cv) - 70.0) / 100.0))
+
+    order = np.argsort(dist)
+    results = []
+    seen = set()
+    for idx in order:
+        r = rows[int(idx)]
+        if args.text:
+            missing = _check_text_in_tt(r["primary_path"], r["face_idx"], args.text)
+            if missing:
+                continue
+        key = ((r["family_id1"] or "").casefold(), r["weight_bucket"])
+        if key in seen:
+            continue
+        seen.add(key)
+        ass_fn, warn = _safe_ass_fn(r, cmap)
+        matched_attrs = {k: round(float(M[int(idx), j] * 100.0), 1) for j, k in enumerate(q_keys)}
+        results.append({
+            "face_uid": r["face_uid"],
+            "distance": round(float(dist[idx]), 4),
+            "attr_cosine": round(float(cos_sim[idx]), 4),
+            "attr_l2": round(float(l2_dist[idx]), 4),
+            "matched_attrs": matched_attrs,
+            "recommended_ass_fn": ass_fn,
+            "collision_warning": warn,
+            "family_id1": r["family_id1"],
+            "subfamily_id2": r["subfamily_id2"],
+            "primary_path": r["primary_path"],
+            "face_idx": r["face_idx"],
+            "style_primary": r["style_primary"],
+            "weight_bucket": r["weight_bucket"],
+            "case_behavior": r["case_behavior"],
+            "vi_count": r["vi_count"],
+            "vi_craft_score": r.get("vi_craft_score"),
+            "anime_roles": _safe_json_list(r.get("anime_roles_json")) if r.get("anime_roles_json") else [],
+            "style_cluster_id": r.get("style_cluster_id"),
+            "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
+            "cap_scale": r.get("cap_scale"),
+            "diacritic_quality": r.get("diacritic_quality"),
+            "visual_description": r.get("visual_description"),
+            "visual_source": r.get("visual_source"),
+        })
+        if len(results) >= args.top:
+            break
+
+    libass_reports = []
+    if args.contact_sheet and results:
+        libass_reports = _save_contact_sheet(
+            Path(args.contact_sheet),
+            None,
+            results,
+            args.text or DEFAULT_VI_PANGRAM,
+            verify_libass=args.verify_libass,
+        )
+
+    print(json.dumps({
+        "preset": getattr(args, "preset", None),
+        "query_attrs": target_attrs,
+        "attr_source": "stored_blob" if stored_cnt >= len(rows) // 2 else "mixed_bootstrap",
+        "stored_attr_faces": stored_cnt,
+        "count": len(results),
+        "candidates": results,
+        "contact_sheet": str(Path(args.contact_sheet).resolve()) if args.contact_sheet else None,
+        "libass_verification": libass_reports if libass_reports else None,
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -3547,6 +5510,25 @@ def cmd_stats(args: argparse.Namespace) -> int:
         dino_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE dino_emb IS NOT NULL").fetchone()[0]
     except sqlite3.OperationalError:
         dna_cnt, dino_cnt = 0, 0
+    try:
+        fr_lat_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE fontrec_emb_latin IS NOT NULL").fetchone()[0]
+        fr_ja_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE fontrec_emb_ja IS NOT NULL").fetchone()[0]
+    except sqlite3.OperationalError:
+        fr_lat_cnt, fr_ja_cnt = 0, 0
+    try:
+        attr_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE attr_vec_blob IS NOT NULL").fetchone()[0]
+    except sqlite3.OperationalError:
+        attr_cnt = 0
+    try:
+        craft_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE vi_craft_score IS NOT NULL").fetchone()[0]
+        vlm_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE vi_craft_source = 'vlm'").fetchone()[0]
+    except sqlite3.OperationalError:
+        craft_cnt, vlm_cnt = 0, 0
+    try:
+        cluster_cnt = conn.execute("SELECT COUNT(DISTINCT style_cluster_id) FROM faces WHERE style_cluster_id IS NOT NULL").fetchone()[0]
+        canon_vi_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE is_canonical_in_cluster = 1 AND vi_count = 134 AND vi_fake_cmap = 0").fetchone()[0]
+    except sqlite3.OperationalError:
+        cluster_cnt, canon_vi_cnt = 0, 0
     conn.close()
     print(json.dumps({
         "db": str(db_path),
@@ -3567,6 +5549,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
         "cc_families_cached": cc_cached,
         "dna_embedded_faces": dna_cnt,
         "dino_embedded_faces": dino_cnt,
+        "fontrec_latin_embedded_faces": fr_lat_cnt,
+        "fontrec_ja_embedded_faces": fr_ja_cnt,
+        "attr_vec_faces": attr_cnt,
+        "vi_craft_audited_faces": craft_cnt,
+        "vlm_enriched_faces": vlm_cnt,
+        "style_clusters": cluster_cnt,
+        "canonical_vi_faces": canon_vi_cnt,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -3661,6 +5650,8 @@ def main(argv=None) -> int:
     p_mf.add_argument("--keep-clones", action="store_true", help="Keep renamed Vietnamese clones with identical outlines")
     p_mf.add_argument("--style", choices=STYLE_VOCAB)
     p_mf.add_argument("--nfd-safe", action="store_true")
+    p_mf.add_argument("--canonical-only", action="store_true", help="Only return canonical representative per clone cluster")
+    p_mf.add_argument("--min-vi-craft", type=float, help="Minimum vi_craft_score (0..100)")
     p_mf.add_argument("--remote", action="store_true", help="Also query fonts.typesetting.cc for lang=vie semantic/visual recommendations")
     p_mf.add_argument("--top", type=int, default=12)
     p_mf.add_argument("--contact-sheet", help="Output PNG path for side-by-side visual comparison")
@@ -3673,6 +5664,7 @@ def main(argv=None) -> int:
     p_sr.add_argument("--a-story", choices=["single", "double", "caps_only"])
     p_sr.add_argument("--g-story", choices=["single_descender", "double_loop", "open_hook", "caps_only"])
     p_sr.add_argument("--role", help="Filter by use-case role (e.g. dialogue_body, cute_rounded_title, comic_sfx)")
+    p_sr.add_argument("--anime-role", help="Filter by anime role tag (e.g. horror_jagged, school_chalk, dialogue_clean)")
     p_sr.add_argument("--require-em-dash", action="store_true", help="Only fonts containing U+2014 em-dash")
     p_sr.add_argument("--crisp-diacritics", action="store_true", help="Only fonts with separated stacked Vietnamese marks")
     p_sr.add_argument("--weight", choices=["thin", "light", "regular", "semibold", "bold", "heavy"])
@@ -3681,9 +5673,11 @@ def main(argv=None) -> int:
     p_sr.add_argument("--include-non-vi", action="store_false", dest="vi_only")
     p_sr.add_argument("--no-allcaps", action="store_true")
     p_sr.add_argument("--nfd-safe", action="store_true")
+    p_sr.add_argument("--canonical-only", action="store_true", help="Only return canonical representative per clone cluster")
+    p_sr.add_argument("--min-vi-craft", type=float, help="Minimum vi_craft_score (0..100)")
     p_sr.add_argument("--min-roughness", type=float)
     p_sr.add_argument("--max-roughness", type=float)
-    p_sr.add_argument("--vibe", help="Free-text FTS5 visual vibe/description query (e.g. 'playful bubbly bold')")
+    p_sr.add_argument("--vibe", help="Free-text FTS5 visual vibe/description query (Vietnamese or English)")
     p_sr.add_argument("--mood", help="Filter by visual mood (e.g. friendly, bold, playful, warm)")
     p_sr.add_argument("--cc-tag", dest="cc_tag", help="Filter by visual tag (e.g. brush, rounded, monoline, geometric)")
     p_sr.add_argument("--subclass", help="Filter by typographic subclass (e.g. grotesk, geometric, humanist)")
@@ -3697,9 +5691,14 @@ def main(argv=None) -> int:
     p_mi = sub.add_parser("match-image", help="Find Vietnamese fonts matching a cropped sign/text image")
     p_mi.add_argument("image", help="Cropped image of source sign/text")
     p_mi.add_argument("--invert", action="store_true", help="Force light-text-on-dark polarity")
+    p_mi.add_argument("--script", choices=["latin", "ja", "ko", "zh"], default="latin")
+    p_mi.add_argument("--variant", choices=["fp16", "q8"], default="fp16")
+    p_mi.add_argument("--no-fontrec", action="store_true", help="Disable fontrec ONNX and fall back to FontDNA-V2+morph")
     p_mi.add_argument("--vi-only", action="store_true", default=True)
     p_mi.add_argument("--include-non-vi", action="store_false", dest="vi_only")
     p_mi.add_argument("--no-allcaps", action="store_true")
+    p_mi.add_argument("--canonical-only", action="store_true", help="Only return canonical representative per clone cluster")
+    p_mi.add_argument("--min-vi-craft", type=float, help="Minimum vi_craft_score (0..100)")
     p_mi.add_argument("--style", choices=STYLE_VOCAB)
     p_mi.add_argument("--remote", action="store_true", help="Also query fonts.typesetting.cc visual identifier")
     p_mi.add_argument("--text", help="Target Vietnamese text for specimen rendering")
@@ -3707,6 +5706,31 @@ def main(argv=None) -> int:
     p_mi.add_argument("--contact-sheet")
     p_mi.add_argument("--verify-libass", action="store_true")
     p_mi.add_argument("--db")
+
+    p_ma = sub.add_parser("match-attrs", help="Zero-GPU cross-script JP->VI / attribute-based font retrieval")
+    p_ma.add_argument("--attrs", help="JSON object mapping ATTR_24_NAMES keys to 0..100 target values")
+    p_ma.add_argument("--preset", choices=sorted(ATTR_PRESETS.keys()), help="Named attribute preset")
+    p_ma.add_argument("--vi-only", action="store_true", default=True)
+    p_ma.add_argument("--include-non-vi", action="store_false", dest="vi_only")
+    p_ma.add_argument("--no-allcaps", action="store_true")
+    p_ma.add_argument("--canonical-only", action="store_true")
+    p_ma.add_argument("--min-vi-craft", type=float)
+    p_ma.add_argument("--text", help="Verify exact char coverage and render on contact sheet")
+    p_ma.add_argument("--top", type=int, default=12)
+    p_ma.add_argument("--contact-sheet")
+    p_ma.add_argument("--verify-libass", action="store_true")
+    p_ma.add_argument("--db")
+
+    p_aud = sub.add_parser("audit-vi-craft", help="Deterministic local VI craftsmanship audit + 24-D attr_vec bootstrap")
+    p_aud.add_argument("--vi-only", action="store_true")
+    p_aud.add_argument("--force", action="store_true", help="Overwrite existing VLM-sourced craft/attr fields")
+    p_aud.add_argument("--db")
+
+    p_cl = sub.add_parser("cluster-clones", help="Cluster duplicate/renamed clones and elect canonical VI representative")
+    p_cl.add_argument("--threshold-fr", type=float, default=0.965)
+    p_cl.add_argument("--threshold-dna", type=float, default=0.965)
+    p_cl.add_argument("--threshold-sil", type=float, default=0.992)
+    p_cl.add_argument("--db")
 
     p_enr = sub.add_parser("enrich-cc", help="Enrich local DB with visual descriptions/tags from fonts.typesetting.cc")
     p_enr.add_argument("--password", help="Site password (or set ASS_STUDIO_FONTS_PASSWORD / saved config)")
@@ -3721,9 +5745,20 @@ def main(argv=None) -> int:
     p_exp.add_argument("--force", action="store_true")
     p_exp.add_argument("--db")
 
-    p_imp = sub.add_parser("import-embeddings", help="Import FontDNA-V2 & DINOv2 .npz embeddings into SQLite")
+    p_imp = sub.add_parser("import-embeddings", help="Import FontDNA-V2, fontrec, & optional DINOv2 .npz embeddings into SQLite")
     p_imp.add_argument("npz", help="Path to embeddings.npz from Colab GPU")
     p_imp.add_argument("--db")
+
+    p_evlm = sub.add_parser("export-vlm-sheets", help="Export 3-panel RGB specimen sheets zip for VLM enrichment")
+    p_evlm.add_argument("--out", required=True, help="Output zip path")
+    p_evlm.add_argument("--scope", choices=["weak", "vi-full", "all"], default="weak")
+    p_evlm.add_argument("--limit", type=int)
+    p_evlm.add_argument("--force", action="store_true")
+    p_evlm.add_argument("--db")
+
+    p_ivlm = sub.add_parser("import-vlm-enrichment", help="Validate and import VLM enrichment JSONL into SQLite")
+    p_ivlm.add_argument("--jsonl", required=True, help="Path to vlm_enrichment.jsonl")
+    p_ivlm.add_argument("--db")
 
     p_dna = sub.add_parser("embed-dna", help="Incrementally compute FontDNA-V2 embeddings locally on CPU")
     p_dna.add_argument("--model", help="Path to glyphdna.onnx")
@@ -3731,6 +5766,17 @@ def main(argv=None) -> int:
     p_dna.add_argument("--threads", type=int, default=2)
     p_dna.add_argument("--vi-only", action="store_true")
     p_dna.add_argument("--db")
+
+    p_fr = sub.add_parser("embed-fontrec", help="Incrementally compute seproDev/fontrec 512-D embeddings locally via ONNX")
+    p_fr.add_argument("--model", help="Path to fontrec ONNX weights")
+    p_fr.add_argument("--variant", choices=["fp16", "q8"], default="fp16")
+    p_fr.add_argument("--download-model", action="store_true", help="Lazy-download fontrec weights via models/fontrec/manifest.json")
+    p_fr.add_argument("--threads", type=int, default=2)
+    p_fr.add_argument("--script", choices=["latin", "ja", "both"], default="both")
+    p_fr.add_argument("--vi-only", action="store_true")
+    p_fr.add_argument("--limit", type=int)
+    p_fr.add_argument("--force", action="store_true")
+    p_fr.add_argument("--db")
 
     p_st = sub.add_parser("stats", help="Show database health and collection statistics")
     p_st.add_argument("--db")
@@ -3752,9 +5798,15 @@ def main(argv=None) -> int:
             None: "python3 scripts/font_db.py stats --compact",
             "inspect": "python3 scripts/font_db.py inspect /path/to/font.ttf --compact",
             "match-font": "python3 scripts/font_db.py match-font /path/to/orig.ttf --text 'Đêm Hè' --compact",
-            "search": "python3 scripts/font_db.py search --vibe 'playful rounded' --no-allcaps --compact",
+            "search": "python3 scripts/font_db.py search --vibe 'kinh dị' --no-allcaps --compact",
             "match-image": "python3 scripts/font_db.py match-image sign_crop.png --text 'Đêm Hè' --compact",
+            "match-attrs": "python3 scripts/font_db.py match-attrs --preset horror_sign --compact",
+            "audit-vi-craft": "python3 scripts/font_db.py audit-vi-craft --compact",
+            "cluster-clones": "python3 scripts/font_db.py cluster-clones --compact",
             "embed-dna": "python3 scripts/font_db.py embed-dna --download-model --compact",
+            "embed-fontrec": "python3 scripts/font_db.py embed-fontrec --variant q8 --download-model --compact",
+            "export-vlm-sheets": "python3 scripts/font_db.py export-vlm-sheets --out vlm_sheets.zip --scope weak --compact",
+            "import-vlm-enrichment": "python3 scripts/font_db.py import-vlm-enrichment --jsonl vlm_enrichment.jsonl --compact",
             "stats": "python3 scripts/font_db.py stats --compact",
         },
     )
@@ -3768,10 +5820,16 @@ def main(argv=None) -> int:
         "match-font": cmd_match_font,
         "search": cmd_search,
         "match-image": cmd_match_image,
+        "match-attrs": cmd_match_attrs,
+        "audit-vi-craft": cmd_audit_vi_craft,
+        "cluster-clones": cmd_cluster_clones,
         "enrich-cc": cmd_enrich_cc,
         "export-specimens": cmd_export_specimens,
         "import-embeddings": cmd_import_embeddings,
+        "export-vlm-sheets": cmd_export_vlm_sheets,
+        "import-vlm-enrichment": cmd_import_vlm_enrichment,
         "embed-dna": cmd_embed_dna,
+        "embed-fontrec": cmd_embed_fontrec,
         "stats": cmd_stats,
         "label": cmd_label,
     }
