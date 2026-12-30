@@ -435,11 +435,14 @@ class _TransformersBackend:
         if model_cls is None:
             raise RuntimeError("Installed transformers lacks AutoModelForImageTextToText / Qwen3VLForConditionalGeneration")
 
+        load_dtype: Any = "auto"
+        if torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+            load_dtype = torch.float16
         load_kwargs: dict[str, Any] = {"device_map": "auto", "cache_dir": cache_dir}
         try:
-            self.model = model_cls.from_pretrained(model_id, dtype="auto", **load_kwargs).eval()
+            self.model = model_cls.from_pretrained(model_id, dtype=load_dtype, **load_kwargs).eval()
         except TypeError:
-            self.model = model_cls.from_pretrained(model_id, torch_dtype="auto", **load_kwargs).eval()
+            self.model = model_cls.from_pretrained(model_id, torch_dtype=load_dtype, **load_kwargs).eval()
 
     def generate_batch(self, items: list[tuple[Any, str]]) -> list[str]:
         torch = self.torch
