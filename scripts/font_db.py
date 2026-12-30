@@ -3325,17 +3325,20 @@ def _render_vlm_3panel_sheet(row: dict[str, Any]) -> Image.Image | None:
     d.text((14, 9), hdr[:150], fill=(235, 240, 248), font=lbl_ft)
 
     # Panel 1: Latin anatomy
-    d.rectangle([12, 42, W - 12, 224], fill=(255, 255, 255), outline=(205, 212, 222))
-    d.text((22, 49), "PANEL 1: LATIN ANATOMY (UPPER / LOWER / DIGITS)", fill=(70, 82, 102), font=lbl_ft)
-    d.text((24, 68), "ABCDEFGHIJKLMN OPQRSTUVWXYZ", fill=(18, 20, 24), font=ft_lat)
-    d.text((24, 120), "abcdefghijklmn opqrstuvwxyz", fill=(18, 20, 24), font=ft_lat)
-    d.text((24, 170), "0123456789 Hamburgefonstiv &@%", fill=(18, 20, 24), font=ft_lat)
+    try:
+        d.rectangle([12, 42, W - 12, 224], fill=(255, 255, 255), outline=(205, 212, 222))
+        d.text((22, 49), "PANEL 1: LATIN ANATOMY (UPPER / LOWER / DIGITS)", fill=(70, 82, 102), font=lbl_ft)
+        d.text((24, 68), "ABCDEFGHIJKLMN OPQRSTUVWXYZ", fill=(18, 20, 24), font=ft_lat)
+        d.text((24, 120), "abcdefghijklmn opqrstuvwxyz", fill=(18, 20, 24), font=ft_lat)
+        d.text((24, 170), "0123456789 Hamburgefonstiv &@%", fill=(18, 20, 24), font=ft_lat)
 
-    # Panel 2: VI stacked diacritics + punctuation
-    d.rectangle([12, 236, W - 12, 404], fill=(255, 255, 255), outline=(205, 212, 222))
-    d.text((22, 243), "PANEL 2: VIETNAMESE STACKED DIACRITICS & PUNCTUATION", fill=(70, 82, 102), font=lbl_ft)
-    d.text((24, 268), "Đđ Ăă Ââ Êê Ôô Ơơ Ưư", fill=(18, 20, 24), font=ft_vi)
-    d.text((24, 330), "Ậ Ằ Ề Ỗ Ự  —  !  ?  “…”  ệ ổ ự", fill=(18, 20, 24), font=ft_vi)
+        # Panel 2: VI stacked diacritics + punctuation
+        d.rectangle([12, 236, W - 12, 404], fill=(255, 255, 255), outline=(205, 212, 222))
+        d.text((22, 243), "PANEL 2: VIETNAMESE STACKED DIACRITICS & PUNCTUATION", fill=(70, 82, 102), font=lbl_ft)
+        d.text((24, 268), "Đđ Ăă Ââ Êê Ôô Ơơ Ưư", fill=(18, 20, 24), font=ft_vi)
+        d.text((24, 330), "Ậ Ằ Ề Ỗ Ự  —  !  ?  “…”  ệ ổ ự", fill=(18, 20, 24), font=ft_vi)
+    except OSError:
+        return None
 
     # Panel 3: 24px dialogue + 72px \bord4 sign preview
     d.rectangle([12, 416, W - 12, 588], fill=(82, 88, 98), outline=(55, 60, 70))
