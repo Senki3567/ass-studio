@@ -3056,8 +3056,11 @@ def _fontrec_cache_paths(db_path: Path | str | None) -> tuple[Path, Path] | None
     )
 
 
-def _fontrec_cache_fingerprint(conn: sqlite3.Connection) -> tuple[int, int, str, str]:
-    """Compute cache invalidation fingerprint `(faces_fontrec_count, keys_count, max_updated_at, schema_version)`."""
+def _fontrec_cache_fingerprint(
+    conn: sqlite3.Connection,
+    db_path: Path | str | None = None,
+) -> tuple[int, int, str, str, int, int, int, int]:
+    """Compute cache invalidation fingerprint including DB + WAL stat for in-place update/swap safety."""
     cols = _faces_columns(conn)
     has_lat = "fontrec_emb_latin" in cols
     has_ja = "fontrec_emb_ja" in cols
@@ -3086,7 +3089,36 @@ def _fontrec_cache_fingerprint(conn: sqlite3.Connection) -> tuple[int, int, str,
         keys_cnt = 0
         max_upd = ""
 
-    return (faces_fr_cnt, keys_cnt, max_upd, f"{SCHEMA_VERSION}:v{FONTREC_CACHE_VERSION}")
+    db_mtime_ns = 0
+    db_size = 0
+    wal_mtime_ns = 0
+    wal_size = 0
+    if db_path is not None:
+        s = str(db_path).strip()
+        if s and s != ":memory:" and not s.startswith("file::memory:"):
+            try:
+                st = os.stat(s)
+                db_mtime_ns = int(st.st_mtime_ns)
+                db_size = int(st.st_size)
+            except OSError:
+                pass
+            try:
+                st_w = os.stat(s + "-wal")
+                wal_mtime_ns = int(st_w.st_mtime_ns)
+                wal_size = int(st_w.st_size)
+            except OSError:
+                pass
+
+    return (
+        faces_fr_cnt,
+        keys_cnt,
+        max_upd,
+        f"{SCHEMA_VERSION}:v{FONTREC_CACHE_VERSION}",
+        db_mtime_ns,
+        db_size,
+        wal_mtime_ns,
+        wal_size,
+    )
 
 
 def _invalidate_fontrec_cache(db_path: Path | str | None) -> None:
@@ -3113,7 +3145,7 @@ def _load_or_build_fontrec_cache(
     Gracefully falls back to in-memory scan when DB is `:memory:` or directory is read-only.
     Returns `(mat_fp16, face_uids, script_keys, cache_hit)`.
     """
-    fp = list(_fontrec_cache_fingerprint(conn))
+    fp = list(_fontrec_cache_fingerprint(conn, db_path))
     paths = _fontrec_cache_paths(db_path)
     if paths is not None:
         npy_path, meta_path = paths
@@ -5956,28 +5988,44 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     pure_fontrec = (mode == "fontrec") or (cv2 is None)
     has_preproc = bool(crop is not None or abs(rotate_deg) > 1e-6 or (color_hex and str(color_hex).strip()) or threshold is not None or invert)
 
-    if pure_fontrec:
-        raw_rgb = np.array(Image.open(str(args.image)).convert("RGB"), dtype=np.uint8)
-        preproc_rgb = _preprocess_fontrec_image(
-            raw_rgb,
-            crop=crop,
-            rotate_deg=rotate_deg,
-            color_hex=color_hex,
-            color_range=color_range,
-            threshold=threshold,
-            invert=invert,
-        )
-        src_img = Image.fromarray(preproc_rgb, mode="RGB")
-        img_feats: dict[str, float] = {}
-        img_keys: list[str] = []
-        key_indices: list[int] = []
-        mu = sd = None
-    else:
-        mu, sd = _load_stats(conn)
-        img_feats, src_img = _extract_image_probe_features(Path(args.image), invert=invert)
-        if has_preproc:
+    img_feats: dict[str, float] = {}
+    img_keys: list[str] = []
+    key_indices: list[int] = []
+    mu = sd = None
+
+    try:
+        if not pure_fontrec:
+            try:
+                mu, sd = _load_stats(conn)
+                img_feats, src_img = _extract_image_probe_features(Path(args.image), invert=invert)
+                if has_preproc:
+                    preproc_rgb = _preprocess_fontrec_image(
+                        np.array(src_img, dtype=np.uint8),
+                        crop=crop,
+                        rotate_deg=rotate_deg,
+                        color_hex=color_hex,
+                        color_range=color_range,
+                        threshold=threshold,
+                        invert=invert,
+                    )
+                    src_img = Image.fromarray(preproc_rgb, mode="RGB")
+                img_keys = list(img_feats.keys())
+                key_indices = [FEATURE_NAMES.index(k) for k in img_keys]
+            except ValueError as probe_exc:
+                if mode == "auto":
+                    # Graceful fallback to pure fontrec when raw cv2 probe fails (e.g. noisy frame before --crop/--color)
+                    pure_fontrec = True
+                    img_feats = {}
+                    img_keys = []
+                    key_indices = []
+                    mu = sd = None
+                else:
+                    raise probe_exc
+
+        if pure_fontrec:
+            raw_rgb = np.array(Image.open(str(args.image)).convert("RGB"), dtype=np.uint8)
             preproc_rgb = _preprocess_fontrec_image(
-                np.array(src_img, dtype=np.uint8),
+                raw_rgb,
                 crop=crop,
                 rotate_deg=rotate_deg,
                 color_hex=color_hex,
@@ -5986,8 +6034,10 @@ def cmd_match_image(args: argparse.Namespace) -> int:
                 invert=invert,
             )
             src_img = Image.fromarray(preproc_rgb, mode="RGB")
-        img_keys = list(img_feats.keys())
-        key_indices = [FEATURE_NAMES.index(k) for k in img_keys]
+    except ValueError as exc:
+        conn.close()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     remote_info: list[dict[str, Any]] = []
     remote_error: str | None = None
@@ -6128,33 +6178,39 @@ def cmd_match_image(args: argparse.Namespace) -> int:
                     invert=invert,
                 )
                 if q_img_fr is not None:
-                    q_norm_fr = float(np.linalg.norm(q_img_fr))
-                    if q_norm_fr > 1e-6:
-                        q_unit = (q_img_fr / q_norm_fr).astype(np.float32)
+                    q_arr = np.asarray(q_img_fr, dtype=np.float32).ravel()
+                    q_norm_fr = float(np.linalg.norm(q_arr)) if q_arr.size > 0 else 0.0
+                    if not (
+                        q_arr.size > 0
+                        and np.all(np.isfinite(q_arr))
+                        and q_norm_fr > 1e-6
+                        and mat_fp16.shape[1] == q_arr.shape[0]
+                    ):
+                        q_img_fr = None
                     else:
-                        q_unit = q_img_fr.astype(np.float32)
-                    if script in ("auto", "all"):
-                        sims_all = (mat_fp16.astype(np.float32) @ q_unit).tolist()
-                        iter_uids, iter_keys, iter_sims = cache_uids, cache_keys, sims_all
-                    else:
-                        sel_mask = np.fromiter((sk == script for sk in cache_keys), dtype=bool, count=len(cache_keys))
-                        if sel_mask.any():
-                            sims_sel = (mat_fp16[sel_mask].astype(np.float32) @ q_unit).tolist()
-                            sel_pos = np.flatnonzero(sel_mask)
-                            iter_uids = [cache_uids[int(j)] for j in sel_pos]
-                            iter_keys = [cache_keys[int(j)] for j in sel_pos]
-                            iter_sims = sims_sel
+                        q_unit = (q_arr / q_norm_fr).astype(np.float32)
+                        if script in ("auto", "all"):
+                            sims_all = (mat_fp16.astype(np.float32) @ q_unit).tolist()
+                            iter_uids, iter_keys, iter_sims = cache_uids, cache_keys, sims_all
                         else:
-                            iter_uids, iter_keys, iter_sims = [], [], []
-                    best_sim = [-2.0] * len(rows)
-                    for uid, sk, s in zip(iter_uids, iter_keys, iter_sims):
-                        ri = uid_to_row_idx.get(uid)
-                        if ri is not None and s > best_sim[ri]:
-                            best_sim[ri] = s
-                            fr_matched_keys[ri] = sk
-                    for ri, s in enumerate(best_sim):
-                        if s > -1.5:
-                            fr_sims_img[ri] = s
+                            sel_mask = np.fromiter((sk == script for sk in cache_keys), dtype=bool, count=len(cache_keys))
+                            if sel_mask.any():
+                                sims_sel = (mat_fp16[sel_mask].astype(np.float32) @ q_unit).tolist()
+                                sel_pos = np.flatnonzero(sel_mask)
+                                iter_uids = [cache_uids[int(j)] for j in sel_pos]
+                                iter_keys = [cache_keys[int(j)] for j in sel_pos]
+                                iter_sims = sims_sel
+                            else:
+                                iter_uids, iter_keys, iter_sims = [], [], []
+                        best_sim = [-2.0] * len(rows)
+                        for uid, sk, s in zip(iter_uids, iter_keys, iter_sims):
+                            ri = uid_to_row_idx.get(uid)
+                            if ri is not None and s > best_sim[ri]:
+                                best_sim[ri] = s
+                                fr_matched_keys[ri] = sk
+                        for ri, s in enumerate(best_sim):
+                            if s > -1.5:
+                                fr_sims_img[ri] = s
     conn.close()
 
     use_fontrec = bool(q_img_fr is not None and int(np.isfinite(fr_sims_img).sum()) >= min_pool_fr)

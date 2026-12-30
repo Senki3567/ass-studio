@@ -1694,6 +1694,18 @@ class TestFontDbV2(unittest.TestCase):
             # 4. Subsequent load hits updated cache
             _, _, _, hit4 = font_db._load_or_build_fontrec_cache(conn, db_p)
             self.assertTrue(hit4)
+
+            # 4b. In-place UPDATE faces SET fontrec_emb_latin = ? invalidates cache even when row count is unchanged
+            v3 = np.zeros(512, dtype=np.float32); v3[2] = 1.0
+            conn.execute(
+                "UPDATE faces SET fontrec_emb_latin = ? WHERE face_uid = ?",
+                (v3.astype(np.float16).tobytes(), "c1:0"),
+            )
+            conn.commit()
+            mat5, uids5, keys5, hit5 = font_db._load_or_build_fontrec_cache(conn, db_p)
+            self.assertFalse(hit5)
+            lat_idx = [i for i, k in enumerate(keys5) if k == "latin"][0]
+            self.assertGreater(float(mat5[lat_idx, 2]), 0.99)
             conn.close()
 
             # 5. Graceful fallback on :memory: DB (no files written)
@@ -1729,6 +1741,63 @@ class TestFontDbV2(unittest.TestCase):
             finally:
                 os.chmod(ro_dir, 0o755)
                 conn_ro.close()
+
+    def test_match_image_qa_guards_bad_vectors_bad_preproc_and_auto_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "qa_guards.sqlite"
+            conn = _make_base_db(db_p)
+            v1 = np.zeros(512, dtype=np.float32); v1[0] = 1.0
+            _insert_synthetic_face(
+                conn, "g1:0", family="GuardFont", primary_path=str(DEJAVU_SANS),
+                fontrec_emb_latin=v1.astype(np.float16).tobytes(),
+            )
+            conn.commit()
+            conn.close()
+
+            # Solid white image (no text components -> _extract_image_probe_features raises ValueError)
+            blank = td_p / "blank.png"
+            Image.new("RGB", (120, 40), (255, 255, 255)).save(blank)
+
+            def _mk_args(**kw):
+                base = dict(
+                    db=str(db_p), image=str(blank), crop=None, rotate=0.0,
+                    color=None, color_range=35.0, threshold=None, invert=False,
+                    mode="fontrec", script="auto", variant="fp16", no_fontrec=False,
+                    vi_only=True, no_allcaps=False, canonical_only=False,
+                    min_vi_craft=None, source_root=None, license=None,
+                    available_only=False, style=None, remote=False, text=None,
+                    top=5, contact_sheet=None, verify_libass=False,
+                )
+                base.update(kw)
+                return argparse.Namespace(**base)
+
+            # 1. Zero-norm, NaN, and dim-mismatched query vectors must be rejected (rc=2 in pure fontrec)
+            for bad_q in (
+                np.zeros(512, dtype=np.float32),
+                np.full(512, np.nan, dtype=np.float32),
+                np.ones(256, dtype=np.float32),
+            ):
+                with mock.patch.object(font_db, "_embed_image_fontrec", return_value=bad_q):
+                    rc, _ = _capture_call(font_db.cmd_match_image, _mk_args(mode="fontrec"))
+                self.assertEqual(rc, 2)
+
+            # 2. Bad preprocessing args return clean rc=2 instead of raw traceback
+            for bad_kw in (
+                {"crop": "bad_crop"},
+                {"color": "not_hex"},
+                {"threshold": 999},
+            ):
+                rc, _ = _capture_call(font_db.cmd_match_image, _mk_args(**bad_kw))
+                self.assertEqual(rc, 2)
+
+            # 3. In --mode auto, when raw cv2 probe fails ("No text components"), fall back gracefully to fontrec_only
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=v1):
+                rc, out = _capture_call(font_db.cmd_match_image, _mk_args(mode="auto"))
+            self.assertEqual(rc, 0)
+            res = json.loads(out)
+            self.assertEqual(res["scoring_mode"], "fontrec_only")
+            self.assertEqual(res["candidates"][0]["family_id1"], "GuardFont")
 
 
 if __name__ == "__main__":
