@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""Unit & integration tests for Font Intelligence DB v2 (fontrec, 24-D attrs, VI craft, clustering, VLM, MCP)."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import font_db  # noqa: E402
+import colab_bridge  # noqa: E402
+import ass_studio_mcp  # noqa: E402
+import studio_check  # noqa: E402
+
+FONT_DB_CLI = SCRIPTS / "font_db.py"
+EMBED_WORKER = SCRIPTS / "colab_embed_worker.py"
+VLM_WORKER = SCRIPTS / "colab_workers" / "font_vlm_enrich_worker.py"
+MANIFEST_PATH = ROOT / "models" / "fontrec" / "manifest.json"
+DEJAVU_SANS = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+DEJAVU_SERIF = Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf")
+DEJAVU_MONO = Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+
+NEW_FACES_COLUMNS = (
+    "fontrec_emb_latin",
+    "fontrec_emb_ja",
+    "attr_vec_blob",
+    "attr_vec_json",
+    "anime_roles_json",
+    "vi_craft_score",
+    "vi_craft_flaws_json",
+    "vi_craft_source",
+    "style_cluster_id",
+    "is_canonical_in_cluster",
+)
+
+EXPECTED_FTS_COLUMNS = [
+    "face_uid",
+    "family_id1",
+    "cc_family_name",
+    "visual_class",
+    "visual_subclass",
+    "visual_tags_json",
+    "visual_moods_json",
+    "visual_description",
+    "summary_text",
+]
+
+
+def _make_unit_vec(dim: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    v = rng.standard_normal(dim).astype(np.float32)
+    v /= np.linalg.norm(v)
+    return v
+
+
+def _make_silhouette(seed: int, dim: int = font_db.SIL_DIM) -> bytes:
+    rng = np.random.default_rng(seed)
+    arr = rng.integers(10, 250, size=dim, dtype=np.uint8)
+    return arr.tobytes()
+
+
+def _insert_synthetic_face(
+    conn: sqlite3.Connection,
+    face_uid: str,
+    *,
+    family: str = "SynthFont",
+    subfamily: str = "Regular",
+    primary_path: str | None = None,
+    face_idx: int = 0,
+    vi_count: int = 134,
+    vi_fake_cmap: int = 0,
+    vi_clip_win: int = 0,
+    has_kern: int = 1,
+    has_gpos_mark: int = 1,
+    digits: int = 10,
+    cjk_count: int = 0,
+    case_behavior: str = "mixed",
+    style_primary: str = "sans_humanist",
+    weight_bucket: str = "regular",
+    diacritic_quality: str = "crisp_separated",
+    punct_flags: dict | None = None,
+    anatomy: dict | None = None,
+    visual_class: str = "sans",
+    visual_subclass: str = "humanist-sans",
+    visual_tags: list[str] | None = None,
+    visual_moods: list[str] | None = None,
+    visual_description: str = "Clean neutral sans typeface.",
+    visual_source: str = "cc_catalog",
+    anime_roles: list[str] | None = None,
+    summary_text: str = "VI 134/134 clean sans",
+    silhouette_blob: bytes | None = None,
+    stroke_ratio: float = 0.14,
+    slant_deg: float = 0.0,
+    edge_roughness: float = 1.0,
+    speckle_holes: float = 0.0,
+    serif_flare: float = 0.0,
+    tip_roundness: float = 0.3,
+    pixel_o_score: float = 0.0,
+    width_ratio: float = 0.78,
+    baseline_jitter: float = 0.0,
+    ink_components: float = 1.0,
+    o_hv_contrast: float = 1.08,
+    o_circularity: float = 0.88,
+    mono_cv: float = 0.25,
+    ink_density: float = 0.35,
+    x_height_ratio: float = 0.72,
+    stroke_cv: float = 0.12,
+    fontrec_emb_latin: bytes | None = None,
+    fontrec_emb_ja: bytes | None = None,
+    dna_emb_mixed: bytes | None = None,
+    attr_vec_dict: dict[str, float] | None = None,
+    vi_craft_score: float | None = None,
+    vi_craft_source: str | None = None,
+    style_cluster_id: str | None = None,
+    is_canonical_in_cluster: int | None = None,
+) -> None:
+    if primary_path is None:
+        primary_path = str(DEJAVU_SANS) if DEJAVU_SANS.is_file() else ""
+    if punct_flags is None:
+        punct_flags = {"em_dash": True, "ellipsis": True, "curly_quotes": True, "percent": True}
+    if anatomy is None:
+        anatomy = {"a_story": "double", "g_story": "single", "O_shape": "round", "terminal_shape": "square", "stroke_modulation": "low_contrast"}
+    if silhouette_blob is None:
+        silhouette_blob = _make_silhouette(abs(hash(face_uid)) % (2**31))
+    sha, fidx_s = (face_uid.split(":", 1) + ["0"])[:2]
+    attr_blob = font_db._attr_dict_to_blob(attr_vec_dict) if attr_vec_dict is not None else None
+    attr_json = json.dumps(attr_vec_dict, ensure_ascii=False) if attr_vec_dict is not None else None
+    conn.execute(
+        """
+        INSERT INTO faces (
+            face_uid, sha256, face_idx, primary_path, container_type,
+            family_id1, subfamily_id2, full_name_id4, ps_name_id6, typo_family_id16, typo_subfamily_id17, all_names_json,
+            vi_count, vi_status, vi_missing, has_d_stroke, has_horn, vi_fake_cmap,
+            combining_count, has_gpos_mark, has_gsub_ccmp, has_kern, nfd_safe,
+            ascii_upper, ascii_lower, digits, punct_count, cjk_count, legacy_encoding_hint,
+            case_behavior, case_iou, win_ascent, win_descent, typo_ascender, typo_descender, upem,
+            vi_ymax, vi_ymin, vi_clip_win, os2_weight, post_italic_angle, panose_json, panose_valid,
+            cap_h_px, x_height_ratio, width_ratio, stroke_ratio, stroke_cv, slant_deg,
+            baseline_jitter, edge_roughness, speckle_holes, ink_components, serif_flare,
+            tip_roundness, o_hv_contrast, o_circularity, pixel_o_score, mono_cv, ink_density,
+            silhouette_blob, style_primary, style_tags_json, weight_bucket, is_italic_measured,
+            anatomy_json, diacritic_quality, use_case_roles_json, cap_scale, avg_advance_em,
+            punct_flags_json, summary_text, cc_family_id, cc_family_name,
+            visual_class, visual_subclass, visual_use, visual_tags_json, visual_moods_json,
+            visual_defining_json, visual_description, visual_source, render_error,
+            dna_emb_mixed, fontrec_emb_latin, fontrec_emb_ja,
+            attr_vec_blob, attr_vec_json, anime_roles_json,
+            vi_craft_score, vi_craft_flaws_json, vi_craft_source,
+            style_cluster_id, is_canonical_in_cluster
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            face_uid, sha, int(face_idx), primary_path, "ttf",
+            family, subfamily, f"{family} {subfamily}", family.replace(" ", ""), family, subfamily, "{}",
+            vi_count, "full" if vi_count == 134 and not vi_fake_cmap else "partial", "", 1, 1, vi_fake_cmap,
+            8, has_gpos_mark, 1, has_kern, 1,
+            26, 26, digits, 20, cjk_count, None,
+            case_behavior, 0.2, 1000, 250, 800, -200, 1000,
+            950, -200, vi_clip_win, 400, 0.0, "[]", 0,
+            90.0, x_height_ratio, width_ratio, stroke_ratio, stroke_cv, slant_deg,
+            baseline_jitter, edge_roughness, speckle_holes, ink_components, serif_flare,
+            tip_roundness, o_hv_contrast, o_circularity, pixel_o_score, mono_cv, ink_density,
+            silhouette_blob, style_primary, "[]", weight_bucket, 0,
+            json.dumps(anatomy), diacritic_quality, "[]", 0.72, 0.55,
+            json.dumps(punct_flags), summary_text, None, None,
+            visual_class, visual_subclass, "", json.dumps(visual_tags or []), json.dumps(visual_moods or []),
+            "[]", visual_description, visual_source, None,
+            dna_emb_mixed, fontrec_emb_latin, fontrec_emb_ja,
+            attr_blob, attr_json, json.dumps(anime_roles or []),
+            vi_craft_score, "[]", vi_craft_source,
+            style_cluster_id, is_canonical_in_cluster,
+        ),
+    )
+
+
+def _init_meta_stats(conn: sqlite3.Connection) -> None:
+    mu = [0.0] * len(font_db.FEATURE_NAMES)
+    sd = [1.0] * len(font_db.FEATURE_NAMES)
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_mean', ?)", (json.dumps(mu),))
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_std', ?)", (json.dumps(sd),))
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)", (font_db.SCHEMA_VERSION,))
+    conn.commit()
+
+
+def _make_base_db(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    font_db.init_db(conn)
+    _init_meta_stats(conn)
+    return conn
+
+
+def _capture_call(fn, *args, **kwargs) -> tuple[int, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = fn(*args, **kwargs)
+    return rc, buf.getvalue()
+
+
+def _load_vlm_worker_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("font_vlm_enrich_worker", str(VLM_WORKER))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_embed_worker_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("colab_embed_worker", str(EMBED_WORKER))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestFontDbV2(unittest.TestCase):
+    def test_schema_migration_idempotency_fresh_and_prev2(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Fresh DB: init_db run twice
+            fresh = Path(td) / "fresh.sqlite"
+            conn = sqlite3.connect(str(fresh))
+            font_db.init_db(conn)
+            font_db.init_db(conn)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(faces)").fetchall()}
+            for c in NEW_FACES_COLUMNS:
+                self.assertIn(c, cols)
+            fts_cols = [r[1] for r in conn.execute("PRAGMA table_info(faces_fts)").fetchall()]
+            self.assertEqual(fts_cols, EXPECTED_FTS_COLUMNS)
+            self.assertEqual(len(fts_cols), 9)
+            idxs = {r[1] for r in conn.execute("PRAGMA index_list(faces)").fetchall()}
+            self.assertIn("idx_faces_cluster", idxs)
+            self.assertIn("idx_faces_vi_craft", idxs)
+            conn.close()
+
+            # Simulated pre-v2 DB lacking the 10 v2 columns and visual/dna columns
+            prev2 = Path(td) / "prev2.sqlite"
+            c2 = sqlite3.connect(str(prev2))
+            c2.executescript(
+                """
+                CREATE TABLE faces (
+                    face_uid TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    face_idx INTEGER NOT NULL,
+                    primary_path TEXT NOT NULL,
+                    family_id1 TEXT,
+                    vi_count INTEGER,
+                    vi_status TEXT,
+                    vi_fake_cmap INTEGER,
+                    case_behavior TEXT,
+                    style_primary TEXT,
+                    weight_bucket TEXT,
+                    summary_text TEXT
+                );
+                CREATE VIRTUAL TABLE faces_fts USING fts5(
+                    face_uid UNINDEXED,
+                    family_id1,
+                    cc_family_name,
+                    visual_class,
+                    visual_subclass,
+                    visual_tags_json,
+                    visual_moods_json,
+                    visual_description,
+                    summary_text
+                );
+                """
+            )
+            font_db.init_db(c2)
+            font_db.init_db(c2)
+            cols2 = {r[1] for r in c2.execute("PRAGMA table_info(faces)").fetchall()}
+            for c in NEW_FACES_COLUMNS:
+                self.assertIn(c, cols2)
+            fts_cols2 = [r[1] for r in c2.execute("PRAGMA table_info(faces_fts)").fetchall()]
+            self.assertEqual(fts_cols2, EXPECTED_FTS_COLUMNS)
+            idxs2 = {r[1] for r in c2.execute("PRAGMA index_list(faces)").fetchall()}
+            self.assertIn("idx_faces_cluster", idxs2)
+            self.assertIn("idx_faces_vi_craft", idxs2)
+            c2.close()
+
+    def test_fontrec_manifest_integrity(self):
+        self.assertTrue(MANIFEST_PATH.is_file())
+        man = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(man["schema"], "ass-studio.model-manifest.v1")
+        self.assertEqual(man["env_override"], "ASS_STUDIO_FONTREC_MODEL")
+        self.assertEqual(man["default_variant"], "fp16")
+        hex64 = re.compile(r"^[0-9a-f]{64}$")
+        self.assertRegex(man["sha256"], hex64)
+        self.assertEqual(man["filename"], "fontrec_fp16.onnx")
+        self.assertEqual(man["size_bytes"], 176394892)
+
+        variants = man["variants"]
+        self.assertIn("fp16", variants)
+        self.assertIn("q8", variants)
+        self.assertEqual(variants["fp16"]["sha256"], man["sha256"])
+        self.assertEqual(variants["fp16"]["size_bytes"], man["size_bytes"])
+        self.assertRegex(variants["q8"]["sha256"], hex64)
+        self.assertEqual(variants["q8"]["size_bytes"], 88989819)
+        self.assertEqual(variants["q8"]["filename"], "fontrec_q8.onnx")
+
+    def test_fontrec_windows_geometry_and_worker_parity(self):
+        embed_mod = _load_embed_worker_module()
+
+        # 1. Short horizontal image -> padded with border mean to (128, 512, 3)
+        short = np.full((64, 100, 3), 210, dtype=np.uint8)
+        short[10:54, 20:80] = 30
+        wins_s = font_db._fontrec_windows(short)
+        self.assertEqual(len(wins_s), 1)
+        self.assertEqual(wins_s[0].shape, (128, 512, 3))
+        self.assertEqual(wins_s[0].dtype, np.uint8)
+        # Right padded area should match border mean (~210)
+        self.assertGreater(float(wins_s[0][:, 400:].mean()), 200.0)
+        # Worker parity
+        w_short = embed_mod._fontrec_windows(Image.fromarray(short, mode="RGB"))
+        self.assertEqual(len(w_short), 1)
+        np.testing.assert_array_equal(wins_s[0], w_short[0])
+
+        # 2. Wide image -> multiple overlapping 512px windows
+        wide = np.full((128, 1200, 3), 255, dtype=np.uint8)
+        wide[:, 100:200] = 0
+        wide[:, 1000:1100] = 128
+        wins_w = font_db._fontrec_windows(wide)
+        self.assertGreaterEqual(len(wins_w), 4)
+        for win in wins_w:
+            self.assertEqual(win.shape, (128, 512, 3))
+        w_wide = embed_mod._fontrec_windows(Image.fromarray(wide, mode="RGB"))
+        self.assertEqual(len(wins_w), len(w_wide))
+        np.testing.assert_array_equal(wins_w[-1], w_wide[-1])
+
+        # 3. Tall vertical image (h > 1.4*w) -> rotated 90 deg CCW before scaling
+        tall = np.full((240, 80, 3), 240, dtype=np.uint8)
+        tall[:40, :] = 10  # top strip -> after 90 deg CCW rot, moves to LEFT strip
+        wins_t = font_db._fontrec_windows(tall)
+        self.assertEqual(len(wins_t), 1)
+        self.assertEqual(wins_t[0].shape, (128, 512, 3))
+        # Dark strip should now be near x=0..64, light near x=250..350
+        self.assertLess(float(wins_t[0][:, :40].mean()), 60.0)
+        self.assertGreater(float(wins_t[0][:, 200:300].mean()), 200.0)
+        w_tall = embed_mod._fontrec_windows(Image.fromarray(tall, mode="RGB"))
+        np.testing.assert_array_equal(wins_t[0], w_tall[0])
+
+        # 4. 2D grayscale & RGBA accepted cleanly
+        gray2d = np.full((64, 120), 180, dtype=np.uint8)
+        self.assertEqual(font_db._fontrec_windows(gray2d)[0].shape, (128, 512, 3))
+        rgba = np.full((64, 120, 4), 180, dtype=np.uint8)
+        self.assertEqual(font_db._fontrec_windows(rgba)[0].shape, (128, 512, 3))
+
+    def test_attr_24_names_cross_worker_equality(self):
+        vlm_mod = _load_vlm_worker_module()
+        self.assertEqual(len(font_db.ATTR_24_NAMES), 24)
+        self.assertEqual(tuple(font_db.ATTR_24_NAMES), tuple(vlm_mod.ATTR_24_NAMES))
+        self.assertEqual(tuple(font_db.ANIME_ROLE_VOCAB), tuple(vlm_mod.ANIME_ROLES))
+
+    def test_synth_visual_description_no_caps_only_story_bug(self):
+        row = {
+            "style_primary": "sans_geometric",
+            "weight_bucket": "bold",
+            "case_behavior": "all_caps",
+            "anatomy_json": json.dumps({"a_story": "caps_only", "g_story": "caps_only", "O_shape": "round", "terminal_shape": "square", "stroke_modulation": "monoline"}),
+        }
+        _, _, _, _, desc = font_db._synth_visual_description(row)
+        self.assertNotIn("caps_only-story", desc)
+        self.assertIn("uppercase-only", desc.lower())
+
+    def test_match_image_and_match_font_fontrec_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_path = td_p / "fr.sqlite"
+            conn = _make_base_db(db_path)
+
+            q_vec = _make_unit_vec(512, 101)
+            # Create 12 faces so min_pool = max(10, 12//4) = 10 is satisfied
+            for i in range(12):
+                if i == 7:
+                    emb = q_vec.astype(np.float16).tobytes()
+                else:
+                    emb = _make_unit_vec(512, 200 + i).astype(np.float16).tobytes()
+                _insert_synthetic_face(
+                    conn,
+                    f"aaaa{i:08d}:0",
+                    family=f"TestFont{i:02d}",
+                    primary_path=str(DEJAVU_SANS),
+                    fontrec_emb_latin=emb,
+                    vi_craft_score=85.0 if i == 7 else 60.0,
+                )
+            conn.commit()
+            conn.close()
+
+            crop = td_p / "probe.png"
+            im = Image.new("RGB", (400, 100), (255, 255, 255))
+            ft = ImageFont.truetype(str(DEJAVU_SANS), 64)
+            ImageDraw.Draw(im).text((16, 16), "HELLO", fill=(0, 0, 0), font=ft)
+            im.save(crop)
+
+            # 1. match-image with mocked fontrec embedding -> picks TestFont07 #1
+            args_img = argparse.Namespace(
+                db=str(db_path), image=str(crop), invert=False, remote=False,
+                script="latin", variant="fp16", no_fontrec=False,
+                vi_only=False, no_allcaps=False, style=None,
+                canonical_only=False, min_vi_craft=None, top=5,
+                text=None, contact_sheet=None, verify_libass=False,
+            )
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=q_vec):
+                rc, out = _capture_call(font_db.cmd_match_image, args_img)
+            self.assertEqual(rc, 0)
+            res = json.loads(out)
+            self.assertEqual(res["scoring_mode"], "fontrec_morph")
+            self.assertEqual(res["candidates"][0]["family_id1"], "TestFont07")
+            self.assertGreater(res["candidates"][0]["fontrec_sim"], 0.99)
+
+            # 2. match-image with --no-fontrec -> falls back cleanly
+            args_img_nofr = argparse.Namespace(**{**vars(args_img), "no_fontrec": True})
+            with mock.patch.object(font_db, "_embed_image_dna", return_value=None):
+                rc, out = _capture_call(font_db.cmd_match_image, args_img_nofr)
+            self.assertEqual(rc, 0)
+            res_fb = json.loads(out)
+            self.assertEqual(res_fb["scoring_mode"], "morph_only")
+            self.assertIsNone(res_fb["candidates"][0]["fontrec_sim"])
+
+            # 3. match-image when fontrec model returns None -> fallback cleanly
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=None), \
+                 mock.patch.object(font_db, "_embed_image_dna", return_value=None):
+                rc, out = _capture_call(font_db.cmd_match_image, args_img)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["scoring_mode"], "morph_only")
+
+            # 4. match-font with mocked fontrec embedding -> TestFont07 #1, neural_fontrec
+            args_mf = argparse.Namespace(
+                db=str(db_path), source=str(DEJAVU_SANS), face_idx=0,
+                vi_mode="any", allow_allcaps=True, allow_missing_chars=False,
+                exclude_self=False, keep_clones=True, style=None, nfd_safe=False,
+                text=None, top=5, contact_sheet=None, verify_libass=False, remote=False,
+                canonical_only=False, min_vi_craft=None,
+            )
+            with mock.patch.object(font_db, "_embed_font_fontrec", return_value=q_vec), \
+                 mock.patch.object(font_db, "_embed_font_dna", return_value=(None, None, None)):
+                rc, out = _capture_call(font_db.cmd_match_font, args_mf)
+            self.assertEqual(rc, 0)
+            res_mf = json.loads(out)
+            self.assertEqual(res_mf["scoring_mode"], "neural_fontrec")
+            self.assertEqual(res_mf["candidates"][0]["family_id1"], "TestFont07")
+            self.assertGreater(res_mf["candidates"][0]["fontrec_sim"], 0.99)
+
+            # 5. match-font fallback when fontrec unavailable
+            with mock.patch.object(font_db, "_embed_font_fontrec", return_value=None), \
+                 mock.patch.object(font_db, "_embed_font_dna", return_value=(None, None, None)):
+                rc, out = _capture_call(font_db.cmd_match_font, args_mf)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["scoring_mode"], "morph_visual")
+
+    def test_audit_vi_craft_flaws_bootstrap_and_vlm_preservation(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_path = td_p / "audit.sqlite"
+            conn = _make_base_db(db_path)
+
+            # Good face
+            _insert_synthetic_face(conn, "good0001:0", family="GoodSans", primary_path=str(DEJAVU_SANS))
+            # Flawed face: vi_clip_win=1, missing em_dash, merged_marks
+            _insert_synthetic_face(
+                conn,
+                "bad00001:0",
+                family="BadClip",
+                primary_path=str(DEJAVU_SANS),
+                vi_clip_win=1,
+                punct_flags={"em_dash": False, "ellipsis": True, "curly_quotes": True, "percent": True},
+                diacritic_quality="merged_marks:Ậ",
+            )
+            # Fake cmap face
+            _insert_synthetic_face(conn, "fake0001:0", family="FakeFont", vi_fake_cmap=1, primary_path=str(DEJAVU_SANS))
+            # Existing VLM-audited face -> must be preserved unless --force
+            _insert_synthetic_face(
+                conn,
+                "vlm00001:0",
+                family="VlmVerified",
+                primary_path=str(DEJAVU_SANS),
+                vi_craft_score=97.5,
+                vi_craft_source="vlm",
+                attr_vec_dict={k: 55.0 for k in font_db.ATTR_24_NAMES},
+            )
+            conn.commit()
+            conn.close()
+
+            # Direct \bord4 fusion unit check with huge dilation kernel -> flags bord4_fusion
+            big_k = np.ones((29, 29), dtype=np.uint8)
+            r_row = {
+                "primary_path": str(DEJAVU_SANS),
+                "face_idx": 0,
+                "vi_count": 134,
+                "vi_fake_cmap": 0,
+                "vi_clip_win": 0,
+                "has_kern": 1,
+                "has_gpos_mark": 1,
+                "digits": 10,
+                "diacritic_quality": "crisp_separated",
+                "punct_flags_json": json.dumps({"em_dash": True, "ellipsis": True, "curly_quotes": True, "percent": True}),
+                "render_error": None,
+            }
+            fused_sc, fused_flaws = font_db._audit_single_vi_craft(r_row, big_k, big_k)
+            self.assertTrue(any(f.startswith("bord4_fusion:") for f in fused_flaws), fused_flaws)
+            self.assertLess(fused_sc, 85.0)
+
+            # Run audit-vi-craft without --force
+            args = argparse.Namespace(db=str(db_path), vi_only=False, force=False)
+            rc, out = _capture_call(font_db.cmd_audit_vi_craft, args)
+            self.assertEqual(rc, 0)
+            rep = json.loads(out)
+            self.assertEqual(rep["audited_faces"], 3)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            rows = {r["face_uid"]: dict(r) for r in conn.execute("SELECT * FROM faces").fetchall()}
+            conn.close()
+
+            self.assertEqual(rows["fake0001:0"]["vi_craft_score"], 0.0)
+            self.assertIn("fake_cmap", json.loads(rows["fake0001:0"]["vi_craft_flaws_json"]))
+            bad_flaws = json.loads(rows["bad00001:0"]["vi_craft_flaws_json"])
+            self.assertIn("gdi_clip_win", bad_flaws)
+            self.assertIn("missing_em_dash", bad_flaws)
+            self.assertLess(rows["bad00001:0"]["vi_craft_score"], rows["good0001:0"]["vi_craft_score"])
+            # Heuristic attr_vec bootstrapped
+            self.assertIsNotNone(rows["good0001:0"]["attr_vec_blob"])
+            self.assertEqual(len(rows["good0001:0"]["attr_vec_blob"]), len(font_db.ATTR_24_NAMES) * 4)
+            # VLM face untouched
+            self.assertEqual(rows["vlm00001:0"]["vi_craft_source"], "vlm")
+            self.assertEqual(rows["vlm00001:0"]["vi_craft_score"], 97.5)
+
+            # Run with --force -> overwrites vlm face
+            args_f = argparse.Namespace(db=str(db_path), vi_only=False, force=True)
+            rc, _ = _capture_call(font_db.cmd_audit_vi_craft, args_f)
+            self.assertEqual(rc, 0)
+            conn = sqlite3.connect(str(db_path))
+            src_after = conn.execute("SELECT vi_craft_source FROM faces WHERE face_uid='vlm00001:0'").fetchone()[0]
+            conn.close()
+            self.assertEqual(src_after, "heuristic")
+
+    def test_cluster_clones_merge_and_canonical_election(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "clones.sqlite"
+            conn = _make_base_db(db_path)
+
+            sil_a = _make_silhouette(11)
+            sil_b = _make_silhouette(999)
+            fr_a = _make_unit_vec(512, 11).astype(np.float16).tobytes()
+            fr_b = _make_unit_vec(512, 999).astype(np.float16).tobytes()
+
+            # Clone pair: identical silhouettes & fontrec vectors; fake/non-VI vs low-craft VI vs high-craft VI
+            _insert_synthetic_face(conn, "cl_nonvi:0", family="CloneNonVI", vi_count=0, vi_fake_cmap=0, vi_craft_score=99.0, silhouette_blob=sil_a, fontrec_emb_latin=fr_a)
+            _insert_synthetic_face(conn, "cl_fake:0", family="CloneFake", vi_count=134, vi_fake_cmap=1, vi_craft_score=99.0, silhouette_blob=sil_a, fontrec_emb_latin=fr_a)
+            _insert_synthetic_face(conn, "cl_low:0", family="CloneLow", vi_count=134, vi_fake_cmap=0, vi_craft_score=65.0, vi_clip_win=1, has_kern=0, punct_flags={"em_dash": False}, silhouette_blob=sil_a, fontrec_emb_latin=fr_a)
+            _insert_synthetic_face(conn, "cl_best:0", family="CloneBest", vi_count=134, vi_fake_cmap=0, vi_craft_score=92.0, vi_clip_win=0, has_kern=1, punct_flags={"em_dash": True}, silhouette_blob=sil_a, fontrec_emb_latin=fr_a)
+
+            # Distinct face
+            _insert_synthetic_face(conn, "dist_01:0", family="DistinctFont", vi_count=134, vi_fake_cmap=0, vi_craft_score=80.0, silhouette_blob=sil_b, fontrec_emb_latin=fr_b, stroke_ratio=0.32, slant_deg=12.0)
+            conn.commit()
+            conn.close()
+
+            args = argparse.Namespace(db=str(db_path), threshold_fr=0.96, threshold_dna=0.97, threshold_sil=0.985)
+            rc, out = _capture_call(font_db.cmd_cluster_clones, args)
+            self.assertEqual(rc, 0)
+            rep = json.loads(out)
+            self.assertEqual(rep["style_clusters"], 2)
+            self.assertEqual(rep["multi_face_clone_clusters"], 1)
+            self.assertEqual(rep["deduplicated_clones"], 3)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            rows = {r["face_uid"]: dict(r) for r in conn.execute("SELECT face_uid, style_cluster_id, is_canonical_in_cluster FROM faces").fetchall()}
+            conn.close()
+
+            # All 4 clones share one cluster ID; DistinctFont has another
+            clone_cids = {rows[u]["style_cluster_id"] for u in ("cl_nonvi:0", "cl_fake:0", "cl_low:0", "cl_best:0")}
+            self.assertEqual(len(clone_cids), 1)
+            self.assertNotEqual(next(iter(clone_cids)), rows["dist_01:0"]["style_cluster_id"])
+            # Canonical election picks cl_best:0
+            self.assertEqual(rows["cl_best:0"]["is_canonical_in_cluster"], 1)
+            for u in ("cl_nonvi:0", "cl_fake:0", "cl_low:0"):
+                self.assertEqual(rows[u]["is_canonical_in_cluster"], 0)
+            self.assertEqual(rows["dist_01:0"]["is_canonical_in_cluster"], 1)
+
+    def test_match_attrs_preset_partial_and_filters(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "attrs.sqlite"
+            conn = _make_base_db(db_path)
+
+            horror_vec = {k: 10.0 for k in font_db.ATTR_24_NAMES}
+            horror_vec.update(font_db.ATTR_PRESETS["horror_sign"])
+            dlg_vec = {k: 10.0 for k in font_db.ATTR_24_NAMES}
+            dlg_vec.update(font_db.ATTR_PRESETS["dialogue_clean"])
+
+            _insert_synthetic_face(conn, "hor_canon:0", family="HorrorCanon", attr_vec_dict=horror_vec, vi_craft_score=88.0, is_canonical_in_cluster=1)
+            _insert_synthetic_face(conn, "hor_clone:0", family="HorrorClone", attr_vec_dict=horror_vec, vi_craft_score=40.0, is_canonical_in_cluster=0)
+            _insert_synthetic_face(conn, "dlg_clean:0", family="DialogueClean", attr_vec_dict=dlg_vec, vi_craft_score=94.0, is_canonical_in_cluster=1)
+            conn.commit()
+            conn.close()
+
+            # Preset horror_sign with --canonical-only & --min-vi-craft 70
+            args_h = argparse.Namespace(
+                db=str(db_path), preset="horror_sign", attrs=None,
+                vi_only=True, no_allcaps=False, canonical_only=True, min_vi_craft=70.0,
+                text=None, top=5, contact_sheet=None, verify_libass=False,
+            )
+            rc, out = _capture_call(font_db.cmd_match_attrs, args_h)
+            self.assertEqual(rc, 0)
+            res_h = json.loads(out)
+            self.assertEqual(res_h["candidates"][0]["family_id1"], "HorrorCanon")
+            fams_h = [c["family_id1"] for c in res_h["candidates"]]
+            self.assertNotIn("HorrorClone", fams_h)
+
+            # Partial attrs matching dialogue_clean
+            args_d = argparse.Namespace(
+                db=str(db_path), preset=None,
+                attrs=json.dumps({"dialogue_readability": 96, "calm_neutral": 85, "horror_jagged": 0}),
+                vi_only=True, no_allcaps=False, canonical_only=False, min_vi_craft=None,
+                text=None, top=5, contact_sheet=None, verify_libass=False,
+            )
+            rc, out = _capture_call(font_db.cmd_match_attrs, args_d)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["candidates"][0]["family_id1"], "DialogueClean")
+
+    def test_vi_vibe_expansion_and_anime_role_fts(self):
+        # All 7 required Vietnamese phrases must expand to non-empty English/tag tokens
+        phrases = ("cổ trang", "kinh dị", "truyện tranh", "dễ thương", "nét cọ", "phấn bảng", "nghiêm túc")
+        for ph in phrases:
+            toks = font_db._expand_vi_vibe_query(ph)
+            self.assertGreaterEqual(len(toks), 3, f"Phrase {ph!r} did not expand: {toks}")
+            # Must contain at least one ASCII synonym token from VI_VIBE_SYNONYMS
+            self.assertTrue(any(t in font_db.VI_VIBE_SYNONYMS[ph] for t in toks), f"{ph}: {toks}")
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "vibe.sqlite"
+            conn = _make_base_db(db_path)
+            _insert_synthetic_face(
+                conn, "role_hor:0", family="SpookySign",
+                visual_tags=["horror", "jagged", "distressed"],
+                visual_moods=["dark", "scary"],
+                anime_roles=["horror_jagged"],
+                vi_craft_score=85.0,
+            )
+            _insert_synthetic_face(
+                conn, "role_cute:0", family="BubblePop",
+                visual_tags=["cute", "rounded", "playful"],
+                visual_moods=["friendly", "playful"],
+                anime_roles=["cute_rounded_title"],
+                vi_craft_score=90.0,
+            )
+            font_db._rebuild_fts(conn)
+            conn.close()
+
+            # Verify FTS search for Vietnamese vibe "kinh dị" hits SpookySign
+            p = subprocess.run(
+                [sys.executable, str(FONT_DB_CLI), "search", "--vibe", "kinh dị", "--db", str(db_path), "--top", "5"],
+                capture_output=True, text=True, check=True,
+            )
+            res_v = json.loads(p.stdout)
+            self.assertGreaterEqual(res_v["count"], 1)
+            self.assertEqual(res_v["results"][0]["family_id1"], "SpookySign")
+
+            # Verify --anime-role matches via FTS concat in visual_tags_json (9 cols preserved)
+            p2 = subprocess.run(
+                [sys.executable, str(FONT_DB_CLI), "search", "--anime-role", "cute_rounded_title", "--db", str(db_path), "--top", "5"],
+                capture_output=True, text=True, check=True,
+            )
+            res_r = json.loads(p2.stdout)
+            self.assertEqual(res_r["count"], 1)
+            self.assertEqual(res_r["results"][0]["family_id1"], "BubblePop")
+
+    def test_export_specimens_and_import_embeddings_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_path = td_p / "emb.sqlite"
+            conn = _make_base_db(db_path)
+            _insert_synthetic_face(conn, "lat01:0", family="LatFont", primary_path=str(DEJAVU_SANS), cjk_count=0)
+            _insert_synthetic_face(conn, "cjk01:0", family="CjkFont", primary_path=str(DEJAVU_SANS), cjk_count=500)
+            _insert_synthetic_face(conn, "bad01:0", family="BadVecFont", primary_path=str(DEJAVU_SANS), cjk_count=0)
+            conn.commit()
+            conn.close()
+
+            spec_zip = td_p / "specimens.zip"
+            args_exp = argparse.Namespace(db=str(db_path), out=str(spec_zip), vi_only=False, force=True)
+            rc, out = _capture_call(font_db.cmd_export_specimens, args_exp)
+            self.assertEqual(rc, 0)
+            self.assertTrue(spec_zip.is_file())
+            with zipfile.ZipFile(spec_zip, "r") as zf:
+                man = json.loads(zf.read("manifest.json"))
+                self.assertGreaterEqual(len(man), 2)
+                by_uid = {m["face_uid"]: m for m in man}
+                self.assertTrue(by_uid["lat01:0"]["fr"])
+                self.assertEqual(by_uid["lat01:0"]["fr_ja"], [])
+                # All exported fr PNGs exist in zip
+                for pth in by_uid["lat01:0"]["fr"]:
+                    self.assertIn(pth, zf.namelist())
+
+            # Import embeddings with valid + malformed (zero-norm & NaN) vectors
+            v_lat = _make_unit_vec(512, 7)
+            v_ja = _make_unit_vec(512, 8)
+            v_zero = np.zeros(512, dtype=np.float32)
+            v_nan = np.full(512, np.nan, dtype=np.float32)
+            npz_path = td_p / "embeddings.npz"
+            np.savez(
+                npz_path,
+                uids=np.array(["lat01:0", "cjk01:0", "bad01:0"]),
+                fontrec_latin=np.stack([v_lat, v_zero, v_nan]).astype(np.float16),
+                fontrec_ja=np.stack([v_zero, v_ja, v_nan]).astype(np.float16),
+            )
+            args_imp = argparse.Namespace(db=str(db_path), npz=str(npz_path))
+            rc, out = _capture_call(font_db.cmd_import_embeddings, args_imp)
+            self.assertEqual(rc, 0)
+            imp = json.loads(out)
+            self.assertEqual(imp["fontrec_latin_imported"], 1)
+            self.assertEqual(imp["fontrec_ja_imported"], 1)
+
+            conn = sqlite3.connect(str(db_path))
+            r_lat = conn.execute("SELECT fontrec_emb_latin, fontrec_emb_ja FROM faces WHERE face_uid='lat01:0'").fetchone()
+            r_cjk = conn.execute("SELECT fontrec_emb_latin, fontrec_emb_ja FROM faces WHERE face_uid='cjk01:0'").fetchone()
+            r_bad = conn.execute("SELECT fontrec_emb_latin, fontrec_emb_ja FROM faces WHERE face_uid='bad01:0'").fetchone()
+            conn.close()
+            self.assertIsNotNone(r_lat[0])
+            self.assertEqual(len(r_lat[0]), 512 * 2)
+            self.assertIsNone(r_lat[1])  # zero-norm guarded
+            self.assertIsNone(r_cjk[0])  # zero-norm guarded
+            self.assertIsNotNone(r_cjk[1])
+            self.assertIsNone(r_bad[0])  # NaN guarded
+            self.assertIsNone(r_bad[1])
+
+    def test_export_vlm_sheets_and_import_vlm_enrichment(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_path = td_p / "vlm.sqlite"
+            conn = _make_base_db(db_path)
+            _insert_synthetic_face(conn, "v_ok:0", family="OkFont", primary_path=str(DEJAVU_SANS), visual_source="local_synth")
+            _insert_synthetic_face(conn, "v_fake:0", family="FakeCmapFont", primary_path=str(DEJAVU_SANS), vi_fake_cmap=1, visual_source="local_synth")
+            _insert_synthetic_face(conn, "v_clip:0", family="ClippedFont", primary_path=str(DEJAVU_SANS), vi_clip_win=1, visual_source="local_synth")
+            conn.commit()
+            conn.close()
+
+            sheets_zip = td_p / "vlm_sheets.zip"
+            args_ex = argparse.Namespace(db=str(db_path), out=str(sheets_zip), scope="weak", limit=10, force=False)
+            rc, out = _capture_call(font_db.cmd_export_vlm_sheets, args_ex)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["sheets_exported"], 3)
+
+            with zipfile.ZipFile(sheets_zip, "r") as zf:
+                man = json.loads(zf.read("manifest.json"))
+                self.assertEqual(len(man), 3)
+                im = Image.open(io.BytesIO(zf.read(man[0]["sheet_path"])))
+                self.assertEqual(im.mode, "RGB")
+                self.assertEqual(im.size, (1120, 600))
+
+            # Prepare JSONL: ok (out-of-range clamped), fake (score forced 0), clip (capped/penalized), missing uid, invalid JSON
+            jsonl_p = td_p / "vlm_enrichment.jsonl"
+            records = [
+                json.dumps({
+                    "face_uid": "v_ok:0",
+                    "model": "Qwen3-VL-8B",
+                    "visual_class": "sans",
+                    "visual_subclass": "humanist-sans",
+                    "visual_tags": ["clean-vlm-tag"],
+                    "visual_moods": ["calm"],
+                    "anime_roles": ["dialogue_clean"],
+                    "visual_description": "UniqueVLMSentinel crisp dialogue font.",
+                    "attr_vec": {"weight_visual": 150.0, "horror_jagged": -25.0, "dialogue_readability": 92.0},
+                    "vi_craft_score": 120.0,
+                    "vi_bord4_clean": True,
+                    "vi_mark_weight_match": 0.9,
+                    "vi_flaws": [],
+                    "vi_audit_notes": "Clean.",
+                }),
+                json.dumps({
+                    "face_uid": "v_fake:0",
+                    "model": "Qwen3-VL-8B",
+                    "vi_craft_score": 95.0,
+                    "vi_bord4_clean": True,
+                    "vi_flaws": [],
+                    "attr_vec": {"weight_visual": 50.0},
+                }),
+                json.dumps({
+                    "face_uid": "v_clip:0",
+                    "model": "Qwen3-VL-8B",
+                    "vi_craft_score": 92.0,
+                    "vi_bord4_clean": False,
+                    "vi_flaws": [],
+                    "attr_vec": {"weight_visual": 50.0},
+                }),
+                json.dumps({"face_uid": "missing_uid:0", "vi_craft_score": 80.0}),
+                "{not valid json",
+            ]
+            jsonl_p.write_text("\n".join(records) + "\n", encoding="utf-8")
+
+            args_im = argparse.Namespace(db=str(db_path), jsonl=str(jsonl_p))
+            rc, out = _capture_call(font_db.cmd_import_vlm_enrichment, args_im)
+            self.assertEqual(rc, 0)
+            imp = json.loads(out)
+            self.assertEqual(imp["imported"], 3)
+            self.assertEqual(imp["skipped_missing_uid"], 1)
+            self.assertEqual(imp["skipped_invalid"], 1)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            rows = {r["face_uid"]: dict(r) for r in conn.execute("SELECT * FROM faces").fetchall()}
+            fts_hit = conn.execute("SELECT face_uid FROM faces_fts WHERE faces_fts MATCH 'UniqueVLMSentinel'").fetchall()
+            conn.close()
+
+            # Clamping 0..100 verified
+            ok_attr = json.loads(rows["v_ok:0"]["attr_vec_json"])
+            self.assertEqual(ok_attr["weight_visual"], 100.0)
+            self.assertEqual(ok_attr["horror_jagged"], 0.0)
+            self.assertEqual(rows["v_ok:0"]["vi_craft_score"], 100.0)
+            self.assertEqual(rows["v_ok:0"]["vi_craft_source"], "vlm")
+            # Hard penalties preserved
+            self.assertEqual(rows["v_fake:0"]["vi_craft_score"], 0.0)
+            self.assertIn("fake_cmap", json.loads(rows["v_fake:0"]["vi_craft_flaws_json"]))
+            self.assertLessEqual(rows["v_clip:0"]["vi_craft_score"], 75.0)
+            clip_flaws = json.loads(rows["v_clip:0"]["vi_craft_flaws_json"])
+            self.assertIn("gdi_clip_win", clip_flaws)
+            self.assertIn("bord4_fusion:vlm", clip_flaws)
+            # FTS rebuilt
+            self.assertEqual([r[0] for r in fts_hit], ["v_ok:0"])
+
+    def test_colab_workers_cli_json_extraction_and_bridge(self):
+        # 1. Zero heavy top-level imports in colab_embed_worker.py & font_vlm_enrich_worker.py
+        probe = (
+            "import sys; sys.path.insert(0, 'scripts'); "
+            "import colab_embed_worker; "
+            "import importlib.util; "
+            "s=importlib.util.spec_from_file_location('vw', 'scripts/colab_workers/font_vlm_enrich_worker.py'); "
+            "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+            "bad=[k for k in ('torch','transformers','vllm','onnxruntime','google.genai') if k in sys.modules]; "
+            "assert not bad, bad; print('CLEAN')"
+        )
+        p_imp = subprocess.run([sys.executable, "-c", probe], cwd=str(ROOT), capture_output=True, text=True, check=True)
+        self.assertEqual(p_imp.stdout.strip(), "CLEAN")
+
+        # 2. --help & --schema for both workers
+        for script in (EMBED_WORKER, VLM_WORKER):
+            p_h = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, check=True)
+            self.assertIn("--schema", p_h.stdout)
+            p_s = subprocess.run([sys.executable, str(script), "--schema"], capture_output=True, text=True, check=True)
+            sj = json.loads(p_s.stdout)
+            self.assertEqual(sj["schema"], "ass-studio.cli-schema.v1")
+
+        # 3. VLM JSON extraction: <think> tags, code fences, decoy braces, clamping, role filtering
+        vlm = _load_vlm_worker_module()
+        payload = {
+            "visual_class": "Display",
+            "visual_subclass": "Brush",
+            "visual_tags": ["Brush", "brush", "Dry"],
+            "visual_moods": ["Intense"],
+            "anime_roles": ["brush_action", "invalid_role_xyz"],
+            "visual_description": "  Bold  brush  strokes.  ",
+            "attr_vec": {k: (150.0 if i == 0 else (-10.0 if i == 1 else 50.0)) for i, k in enumerate(vlm.ATTR_24_NAMES)},
+            "vi_craft_score": 140.0,
+            "vi_bord4_clean": "true",
+            "vi_mark_weight_match": 1.8,
+            "vi_flaws": ["none", "NONE"],
+            "vi_audit_notes": "Ok",
+        }
+        noisy = (
+            "<think>Maybe {decoy: 1} and {invalid json here}</think>\n"
+            "Note {not json} prefix.\n```json\n"
+            + json.dumps(payload)
+            + "\n```\nTrailing {another: decoy}."
+        )
+        parsed = vlm.parse_and_validate_enrichment(noisy, face_uid="u1:0", model="test-vlm")
+        self.assertEqual(parsed["attr_vec"][vlm.ATTR_24_NAMES[0]], 100.0)
+        self.assertEqual(parsed["attr_vec"][vlm.ATTR_24_NAMES[1]], 0.0)
+        self.assertEqual(parsed["vi_craft_score"], 100.0)
+        self.assertEqual(parsed["vi_mark_weight_match"], 1.0)
+        self.assertTrue(parsed["vi_bord4_clean"])
+        self.assertEqual(parsed["anime_roles"], ["brush_action"])
+        self.assertEqual(parsed["visual_tags"], ["brush", "dry"])
+        self.assertEqual(parsed["visual_description"], "Bold brush strokes.")
+
+        # 4. --resume trailing-newline guard
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            zpath = td_p / "sheets.zip"
+            im = Image.new("RGB", (64, 64), (255, 255, 255))
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("vlm/0.png", buf.getvalue())
+                zf.writestr("vlm/1.png", buf.getvalue())
+                zf.writestr("manifest.json", json.dumps([
+                    {"idx": 0, "face_uid": "done:0", "sheet_path": "vlm/0.png"},
+                    {"idx": 1, "face_uid": "todo:0", "sheet_path": "vlm/1.png"},
+                ]))
+            out_j = td_p / "out.jsonl"
+            # Intentionally omit trailing newline
+            out_j.write_text(json.dumps({"face_uid": "done:0", "model": "m"}), encoding="utf-8")
+
+            class _FakeBackend:
+                def __init__(self, *a, **kw):
+                    pass
+                def generate_batch(self, items):
+                    return [json.dumps(payload)] * len(items)
+
+            with mock.patch.object(vlm, "_TransformersBackend", _FakeBackend), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = vlm.main([str(zpath), str(out_j), "--backend", "transformers", "--resume", "--compact"])
+            self.assertEqual(rc, 0)
+            lines = out_j.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[0])["face_uid"], "done:0")
+            self.assertEqual(json.loads(lines[1])["face_uid"], "todo:0")
+
+        # 5. colab_bridge.py run font-vlm --dry-run
+        self.assertIn("font-vlm", colab_bridge.WORKER_REGISTRY)
+        p_br = subprocess.run(
+            [sys.executable, str(SCRIPTS / "colab_bridge.py"), "run", "font-vlm", "--dry-run", "--compact", "--", "sheets.zip", "out.jsonl"],
+            capture_output=True, text=True, check=True,
+        )
+        br_j = json.loads(p_br.stdout)
+        self.assertTrue(br_j["dry_run"])
+        self.assertEqual(br_j["worker"], "font-vlm")
+        self.assertEqual(br_j["forwarded_args"], ["sheets.zip", "out.jsonl"])
+
+    def test_mcp_and_studio_check_registration(self):
+        self.assertIn("match_attrs", ass_studio_mcp.TOOL_CATALOG["ass_font"]["actions"])
+        self.assertIn("run_font_vlm", ass_studio_mcp.TOOL_CATALOG["ass_colab"]["actions"])
+        err = json.loads(ass_studio_mcp.dispatch_ass_font("match_attrs"))
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "missing_arg")
+
+        env = studio_check.inspect_environment(probe=False)
+        self.assertIn("font_assets", env)
+        self.assertIn("fontrec_onnx", env["font_assets"])
+        self.assertIn("available", env["font_assets"]["fontrec_onnx"])
+        self.assertIn("manifest_available", env["font_assets"]["fontrec_onnx"])
+
+
+if __name__ == "__main__":
+    unittest.main()
