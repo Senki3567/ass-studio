@@ -431,7 +431,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     parser = _build_parser()
-    args = parser.parse_args(cli_args)
+    try:
+        args = parser.parse_args(cli_args)
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        return int(exc.code) if isinstance(exc.code, int) else 2
 
     if args.schema:
         print(json.dumps(EMBED_WORKER_SCHEMA, indent=2, ensure_ascii=False), flush=True)
