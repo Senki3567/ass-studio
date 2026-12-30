@@ -67,8 +67,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {
-        "description": "FontDB inspect/search/match-font/match-image/match-glyphs/match-attrs and M7.1 Vietnamese font patch/verify/tweak.",
-        "actions": ["inspect", "search", "match_font", "match_image", "match_glyphs", "match_attrs", "vi_patch", "verify", "tweak"],
+        "description": "FontDB inspect/search/match-font/match-image/match-glyphs/match-attrs/embed-fontrec and M7.1 Vietnamese font patch/verify/tweak.",
+        "actions": ["inspect", "search", "match_font", "match_image", "match_glyphs", "match_attrs", "embed_fontrec", "vi_patch", "verify", "tweak"],
     },
     "ass_colab": {
         "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, cleanplate, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, font_vlm, vector).",
@@ -1141,7 +1141,17 @@ def dispatch_ass_font(
     canonical_only: bool = False,
     min_vi_craft: float | None = None,
     script: str | None = None,
+    scripts: str | list[str] | None = None,
+    crop: str | list[int] | None = None,
+    rotate: float | None = None,
+    color: str | None = None,
+    color_range: float | None = None,
+    threshold: int | None = None,
+    invert: bool = False,
+    mode: str | None = None,
+    vi_only: bool = False,
     anime_role: str | None = None,
+    extra_args: list[str] | None = None,
     compact: bool = True,
 ) -> str:
     bad = _require_action("ass_font", action)
@@ -1189,6 +1199,21 @@ def dispatch_ass_font(
         if not image_path:
             return _err_json("missing_arg", "image_path is required for match_image", field_path="$.image_path")
         argv = ["match-image", image_path]
+        crop_str = _coerce_roi_str(crop)
+        if crop_str:
+            argv.extend(["--crop", crop_str])
+        if rotate is not None:
+            argv.extend(["--rotate", str(rotate)])
+        if color:
+            argv.extend(["--color", color])
+        if color_range is not None:
+            argv.extend(["--color-range", str(color_range)])
+        if threshold is not None:
+            argv.extend(["--threshold", str(threshold)])
+        if invert:
+            argv.append("--invert")
+        if mode:
+            argv.extend(["--mode", mode])
         if text:
             argv.extend(["--text", text])
         if script:
@@ -1203,6 +1228,23 @@ def dispatch_ass_font(
             argv.extend(["--contact-sheet", out_sheet])
         if verify_libass:
             argv.append("--verify-libass")
+        if extra_args:
+            argv.extend(extra_args)
+        return _run_cli("font_db.py", argv, compact=compact, inject_compact_flag=False)
+    if action == "embed_fontrec":
+        argv = ["embed-fontrec"]
+        if scripts is not None:
+            scripts_str = (
+                ",".join(str(s).strip() for s in scripts if str(s).strip())
+                if isinstance(scripts, (list, tuple))
+                else str(scripts).strip()
+            )
+            if scripts_str:
+                argv.extend(["--scripts", scripts_str])
+        if vi_only:
+            argv.append("--vi-only")
+        if extra_args:
+            argv.extend(extra_args)
         return _run_cli("font_db.py", argv, compact=compact, inject_compact_flag=False)
     if action == "match_glyphs":
         glyph_args = list(extra_args or [])
