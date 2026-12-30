@@ -11,7 +11,7 @@ Standard specification for **Tier 2 — User-Guided Vietnamese Diacritic & Glyph
 | **Core Actions** | `plan --profile auto` → `patch --scope sign --save-recipe` → `verify` | Inspect QA sheets → map feedback to `tweak --profile / --set` (4 levels) or `export-svg` → VectorCraft → `--rebuild --verify-sheet` |
 | **Exit Criteria** | `win_locked=True`, `base_px_diff=0`, `collisions=0`, full glyph coverage | Resolves targeted visual flaws without breaking any of the 4 technical invariants |
 
-> If starting directly from an original font without a `recipe.json`, run a quick Tier-1 bootstrap first (use `typesetting_fonts.py detect frame.png --identify` first if the source font family is unknown):
+> If starting directly from an original font without a `recipe.json`, run a quick Tier-1 bootstrap first (use `font_db.py match-image` if the source font family is unknown):
 > ```bash
 > python3 scripts/font_vi_patch.py patch /path/to/orig.ttf --scope sign --text "Câu đích" --profile auto \
 >   --out-font /path/to/Fonts/Orig_VI.ttf --save-recipe /path/to/Fonts/sign_recipe.json

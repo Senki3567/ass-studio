@@ -37,7 +37,7 @@
 | **Layer D — Orchestrators & Bridges** | 1-shot high-level gates (prefer first) | `studio_pipeline.py`, `ass_studio_mcp.py`, `colab_bridge.py`, `studio_check.py` |
 | **Layer A — Visual & Measurement Primitives** | Deterministic *cover probe/reconstruct/snap-mask, fit-box, blur match, numeric burn diagnostics, 2× burn-in / all-unique-sheet* inspection | `sign_cover.py`, `video_frames.py`, `visual_evidence.py`, `blur_match.py`, `shot_detect.py`, `scan_layout_overflow.py`, `libass_render.py` |
 | **Layer B — ASS & Geometry Core Primitives** | Hash-locked `.ass` structure ops & pure vector math | `ass_tools.py`, `ass_organize.py`, `ass_optimize.py`, `shape_ops.py`, `craft_bridge.py`, `sdf_matcap.py` |
-| **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `audio_timing.py`, `font_db.py`, `typesetting_fonts.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py`, `typesetting_subs.py` |
+| **Layer C — Batch / FBF Automation Engines** | Invoke only for **multi-frame** or **multi-glyph** repetition | `motion_track.py`, `motion_studio.py`, `motion_fit.py`, `surface_warp.py`, `object_clip.py`, `audio_timing.py`, `font_db.py`, `font_vi_patch.py`, `font_pack.py`, `cel_font.py`, `ocr_worker.py`, `alignment/sub_align.py`, `kfx_inspect.py` |
 
 <details>
 <summary><strong>Internal Modules (Do not invoke directly — direct execution returns an `internal_module` JSON pointing to the entry point)</strong></summary>
@@ -46,7 +46,7 @@
 - **`surface_warp.py` submodules**: `surface_warp_core.py`, `surface_warp_shading.py`, `surface_warp_diagnose.py`, `surface_warp_mesh.py`, `surface_warp_ribbon.py`.
 - **`object_clip.py` submodules**: `object_clip_perception.py`, `object_clip_temporal.py`.
 - **`font_vi_patch.py` & font QA submodules**: `font_render.py`, `font_vi_profiles.py`, `font_outline_utils.py`, `font_vi_geometry.py`, `font_vi_ff_ops.py` (FontForge worker), `font_vi_qa.py`.
-- **`alignment/sub_align.py` & archive submodules**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`, `typesetting_subs_mcp.py`.
+- **`alignment/sub_align.py` submodules**: `alignment/ass_parser.py`, `alignment/mapping.py`, `alignment/text_utils.py`.
 - **Colab GPU workers** (invoked via `colab_bridge.py`, except offline `external_depth_png` mode): `colab_workers/*`, `colab_embed_worker.py`, `colab_vector_worker.py`.
 
 </details>
@@ -257,17 +257,12 @@ python3 scripts/object_clip.py qa --masks /path/to/masks.json --out-dir /path/to
 ### C.4 Font Intelligence, 2-Tier Vietnamese Localization (M7.1) & Cel-Ink
 
 ```bash
-# Local DB + FontDNA-V2 (manifest lazy-download) & fonts.typesetting.cc catalog (all support --schema --compact)
+# Local DB + FontDNA-V2 / fontrec (manifest lazy-download; all support --schema --compact)
 python3 scripts/font_db.py inspect /path/to/font_or_family --compact
 python3 scripts/font_db.py embed-dna --vi-only --download-model --compact
-python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --remote --contact-sheet /path/to/compare.png --verify-libass --compact
+python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --contact-sheet /path/to/compare.png --verify-libass --compact
 python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích" --compact
-python3 scripts/font_db.py match-image /path/to/sign_crop.png --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact
-python3 scripts/typesetting_fonts.py search --describe "hand-painted dry brush strokes energetic" --lang vie --verify-vi --compact
-python3 scripts/typesetting_fonts.py detect /path/to/frame.png --identify --max-lines 4 --compact
-python3 scripts/typesetting_fonts.py preview <id1> <id2> --text "Câu tiếng Việt đích" --out /path/to/preview.png --compact
-python3 scripts/typesetting_fonts.py ass-fonts /path/to/episode.ass --compact
-python3 scripts/typesetting_fonts.py download <family_id> --mode hero --out ~/.local/share/fonts --compact
+python3 scripts/font_db.py match-image /path/to/sign_crop.png --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact
 
 # Tier 1 (batch VI patching) & Tier 2 (interactive refinement) + Cel-Ink + Subset/ASS2TTF
 python3 scripts/font_vi_patch.py --list-profiles --compact
@@ -281,16 +276,12 @@ python3 scripts/font_pack.py subset /path/to/ep.ass --font-dir /path/to/Fonts --
 python3 scripts/cel_font.py /path/to/orig.ttf --out /path/to/orig_cel.ttf --wobble-px 0.8 --step-px 4 --seed 42 --strip-hinting --compact
 ```
 
-### C.5 OCR, EN–VI Alignment, Karaoke & Subtitle Archives
+### C.5 OCR, EN–VI Alignment & Karaoke
 
 ```bash
 python3 scripts/ocr_worker.py --schema --compact
 python3 scripts/alignment/sub_align.py --schema --compact
 python3 scripts/kfx_inspect.py /path/to/karaoke.ass --only-suspects --compact
-# Set env var ASS_STUDIO_SUBS_PASSWORD (or log in once to store a chmod 600 token)
-python3 scripts/typesetting_subs.py login --password <PASS> --compact
-python3 scripts/typesetting_subs.py search "<anime_title>" --compact
-python3 scripts/typesetting_subs.py download 123 --output /path/to/subs --compact
 ```
 
 ### C.6 Colab GPU Offload Workers (Invoked via `colab_bridge.py` or Offline)

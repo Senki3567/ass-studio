@@ -337,8 +337,8 @@ class TestAgentFirstContracts(unittest.TestCase):
             "video_frames.py", "visual_evidence.py", "shot_detect.py", "scan_layout_overflow.py", "libass_render.py",
             "ass_tools.py", "ass_organize.py", "ass_optimize.py", "shape_ops.py", "craft_bridge.py",
             "motion_track.py", "motion_studio.py", "motion_fit.py", "surface_warp.py", "object_clip.py",
-            "font_db.py", "typesetting_fonts.py", "font_vi_patch.py", "font_pack.py", "cel_font.py",
-            "ocr_worker.py", "alignment/sub_align.py", "kfx_inspect.py", "typesetting_subs.py",
+            "font_db.py", "font_vi_patch.py", "font_pack.py", "cel_font.py",
+            "ocr_worker.py", "alignment/sub_align.py", "kfx_inspect.py",
         ]
         for ep in all_entrypoints:
             proc = _run_script(ep, "--schema", "--compact")
@@ -355,13 +355,10 @@ class TestAgentFirstContracts(unittest.TestCase):
             ("font_vi_patch.py", ["qa", "--schema", "--compact"]),
             ("font_db.py", ["match-font", "--schema", "--compact"]),
             ("font_db.py", ["search", "--schema", "--compact"]),
-            ("typesetting_fonts.py", ["search", "--schema", "--compact"]),
-            ("typesetting_fonts.py", ["detect", "--schema", "--compact"]),
             ("font_pack.py", ["subset", "--schema", "--compact"]),
             ("font_pack.py", ["ass2ttf", "--schema", "--compact"]),
             ("ocr_worker.py", ["preflight", "--schema", "--compact"]),
             ("ocr_worker.py", ["batch-extract", "--schema", "--compact"]),
-            ("typesetting_subs.py", ["search", "--schema", "--compact"]),
             ("craft_bridge.py", ["render-compare", "--schema", "--compact"]),
             ("alignment/sub_align.py", ["sanitize-sync", "--schema", "--compact"]),
         ]
@@ -408,7 +405,7 @@ class TestAgentFirstContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="standalone_af_") as td:
             iso = Path(td) / "scripts"
             iso.mkdir()
-            for name in ("cel_font.py", "font_pack.py", "motion_fit.py", "typesetting_subs.py", "ocr_worker.py", "craft_bridge.py"):
+            for name in ("cel_font.py", "font_pack.py", "motion_fit.py", "ocr_worker.py", "craft_bridge.py"):
                 shutil.copyfile(SCRIPTS_DIR / name, iso / name)
                 p = subprocess.run(
                     [sys.executable, str(iso / name), "--schema", "--compact"],

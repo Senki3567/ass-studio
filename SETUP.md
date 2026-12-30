@@ -71,7 +71,6 @@ So the agent can draw directly in your open app window (letting you watch edits 
 
 | MCP Server | Purpose in `ass-studio` |
 |---|---|
-| **`typesetting-subs`** *(bundled in repo)* | Search & download reference fansubs and font lists from `subs.typesetting.cc` (`scripts/typesetting_subs_mcp.py`). |
 | **`anilist`** (`npx -y anilist-mcp`) | Look up official anime/character names, gender, relationships, pronouns/register, OP/ED staff credits, and SeaDex `alID`. |
 | **`memory`** (`npx -y @modelcontextprotocol/server-memory`) | Persist cross-episode `series_bible` terminology, character pronouns, and recurring sign styles across sessions. |
 | **`huggingface`** | Browse/fetch personal cloud subtitle & font archives (`hf_fs`) without hand-written HTTP scrapers. |
@@ -119,13 +118,6 @@ Replace `<PROJECTS_DIR>`, `<MEDIA_DIR>`, `<HOME>`, and `<SKILL_ROOT>` with your 
         "--automation-read-root", "<MEDIA_DIR>",
         "--automation-read-root", "<HOME>/Documents/ArtCraft/Agents",
         "--automation-write-root", "<PROJECTS_DIR>"
-      ]
-    },
-    "typesetting-subs": {
-      "command": "uv",
-      "args": [
-        "run", "--with", "mcp<2", "python3",
-        "<SKILL_ROOT>/scripts/typesetting_subs_mcp.py"
       ]
     },
     "anilist": {
@@ -196,4 +188,49 @@ Then inside your AI chat session, confirm live MCP wiring:
 | PhotoCraft cannot open project files on `/media/...` | Only one read root (e.g. `Desktop`) was configured | Repeat `--automation-read-root /media/<user>` in `photocraft` args |
 | VectorCraft ignores the open desktop window | `--automation-read-root` or `--headless` was passed, or GUI AI toggle is off | Set VectorCraft args to `["mcp"]` and enable **Preferences → AI Integrations** |
 | HikariSub tools like `typeset_check` or `visual_sample_frame_color` are missing | Progressive profile lazy-loads tool groups | Call `search_tools({ "group": "typeset" })` or `search_tools({ "group": "visual" })` first |
-| Snap app fails with `os error 13` / `Permission denied` on `/tmp` | Snap AppArmor confinement | Move exchange files to `~/snap/<app>/current/ass_studio_work/` |
+| `Snap app fails with os error 13 / Permission denied on /tmp` | Snap AppArmor confinement | Move exchange files to `~/snap/<app>/current/ass_studio_work/` |
+
+---
+
+## 6. Optional Components vs. Data You Build Locally
+
+Everything below separates **optional installs** from **local runtime data** stored outside the repo (`~/.local/share/ass-studio/` and `~/.cache/ass-studio/` — never committed to git or overwritten by `sync_skill.sh`).
+
+### Optional Components (Install Only What You Use)
+- **Colab GPU offload**: pass `--with-colab` to `bash scripts/sync_skill.sh` and connect `colab-mcp` only if offloading heavy vision/audio/font-embedding jobs.
+- **Native Desktop MCP apps**: `hikarisub`, `photocraft`, `effectcraft`, `vectorcraft` (Section 2 & 4). Core ASS editing/QC works headlessly via Python fallbacks if omitted.
+- **Domain MCPs**: `anilist`, `memory`, `huggingface` (bring your own accounts/datasets).
+- **Read-only subagents**: pass `--with-agents` to `sync_skill.sh`.
+- **Optional Python libraries**: `onnxruntime` (neural font matching & local vision), `uharfbuzz`, `vtracer`, `picosvg`, `skia-pathops`, `pyclipr`, `shapely`.
+- **Optional local extensions**: private scripts or password-gated catalog clients belong in `~/.local/share/ass-studio/personal/` (override via `ASS_STUDIO_PERSONAL_DIR`), not inside the repo.
+
+### Local Data You Build on Your Machine (Required for Best Font Search)
+1. **Build `font_intel.sqlite` from your own fonts** (measures true Unicode Vietnamese coverage, fake cmaps, `nfd_safe`, `cap_scale`, anatomy, and FTS5 index):
+   ```bash
+   python3 scripts/font_db.py index --font-dir ~/.local/share/fonts --workers 4
+   # Add extra/external folders safely without pruning existing roots:
+   python3 scripts/font_db.py index --font-dir /path/to/more/fonts --append --workers 4
+   ```
+2. **Audit diacritics & cluster renamed clones** (zero GPU):
+   ```bash
+   python3 scripts/font_db.py audit-vi-craft
+   python3 scripts/font_db.py cluster-clones
+   python3 scripts/font_db.py stats --compact
+   ```
+3. **Download optional ONNX models & compute neural embeddings** (improves `match-image` and `match-font`; without ONNX both fall back cleanly to morphology + FTS5):
+   ```bash
+   pip install onnxruntime
+   # Small library (CPU):
+   python3 scripts/font_db.py embed-fontrec --vi-only --variant fp16 --download-model --threads 4
+   python3 scripts/font_db.py embed-dna --vi-only --download-model --threads 4
+   # Large library (thousands of fonts — use GPU/Colab instead of CPU):
+   python3 scripts/font_db.py export-specimens --out work/specimens.zip
+   # Run scripts/colab_embed_worker.py on GPU, then:
+   python3 scripts/font_db.py import-embeddings work/embeddings.npz
+   ```
+4. **Verify font search works on your machine**:
+   ```bash
+   python3 scripts/font_db.py search --vibe "bold rounded playful" --canonical-only --top 5 --compact
+   python3 scripts/font_db.py match-attrs --preset horror_sign --canonical-only --top 5 --compact
+   ```
+   *(If you store fonts on a removable drive, `font_db.py` tracks `file_available` and scopes pruning only to mounted `--font-dir` paths; pass `--available-only` to hide unplugged entries.)*

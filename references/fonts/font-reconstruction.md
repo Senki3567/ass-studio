@@ -17,7 +17,7 @@ When an existing font file (`.ttf`/`.otf`/`.ttc`) lacks Vietnamese diacritics an
 
 ### Core Engineering Rules of the M7.1 Engine
 1. **Tier-0 Lookup & Routing (`plan --profile auto`)**:
-   - If a verified Vietnamese version already exists in the local DB (`USE_EXISTING_VI`), on `fonts.typesetting.cc`, or in `https://vietfont.vn/cua-hang/rows.json?n=2045`, use it directly (still verify `cap_scale` and `usWinAscent`).
+   - If a verified Vietnamese version already exists in the local DB (`USE_EXISTING_VI`) or an open-license catalog (e.g. `https://vietfont.vn`), use it directly (still verify `cap_scale` and `usWinAscent`).
    - For `GO_SIGN_PATCH` / `CONDITIONAL_SIGN_PATCH` (both `glyf` TTF and non-CID `CFF` OTF), `analyze_font_profile()` selects among 10 profiles (`standard_sans`, `high_contrast_serif`, `script_italic`, `condensed_narrow`, `wide_heavy_display`, `hollow_outline` with 3D `hollow_shadow_dx/dy`, `distressed_textured` with `erode_and_speckle`, `allcaps_compact`, `hairline_light`, `angular_pixel_display` covering 8-bit `pixel_grid` and Blackletter with `0x00D0` `eth_verify`). Always run boolean union welding (`font_vi_ff_ops.py`), byte-lock `OS/2.usWinAscent/Descent` + `hhea`, and preserve the `ITALIC` flag (`0x0001`).
    - **Never use neural raster-to-trace or LLM-generated SVG curves** (`FontDiffuser`, `VQ-Font`, `StarVector`, `VecGlypher`): they produce jagged nodes, self-intersections, and broken stem weights.
    - For CID-keyed `CFF`, broken `cmap`, or ultra-thin chalk/rough fonts (`edge_roughness >= 1.20` + `stroke_ratio <= 0.08`, e.g., `DK Crayon Crumble`), route to Mode C (`render-p1` `\p1`) or a `FontDNA-V2` twin.

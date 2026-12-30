@@ -21,7 +21,7 @@ For full studio speed and accuracy, also install and wire these native MCP serve
 - **VectorCraft** (`vectorcraft-cli mcp` — keep plain without `--automation-read-root` to stay connected to GUI) — vector logos, analytical Bézier offset/ribbon, 3D Extrude, and Font Tier-2.
 - **PhotoCraft** (`photocraft-cli mcp --automation-read-root <dir> --automation-write-root <dir>`, no `--headless`) — AI subject cutouts for Anime Lineart-First `C(s)` clipping, direct WorkPath SVG, and `contentAwareFill` cleanplates.
 - **EffectCraft** (`effectcraft-cli mcp --automation-read-root <dir> --automation-write-root <dir>`, no `--headless`) — `objectMatte.*` / SAM 2.1 Roto, planar & 3D camera tracking, Puppet/Null rigs, audio KFX, Rec.709 scopes, and Dual-Diff Critic.
-- **Domain MCPs** *(optional)*: `typesetting-subs` (bundled), `anilist`, `memory`, `huggingface`, `colab-mcp`.
+- **Domain MCPs** *(optional)*: `anilist`, `memory`, `huggingface`, `colab-mcp` (plus any user-configured subtitle archive MCP).
 
 Verify everything after reloading MCP:
 ```bash

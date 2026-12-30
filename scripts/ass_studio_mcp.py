@@ -51,12 +51,11 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["qc", "deliver_gate", "series_qc", "span_detect", "lint_tags", "timing_qc", "font_audit", "style_torture", "fbf_audit", "kfx_inspect", "compare", "probe_env"],
     },
     "ass_edit": {
-        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, run local audio_timing (SubWave waveform/Lazy retime/smart-split), EN-VI sub_align / ocr_worker, or search/download subtitle archives.",
+        "description": "Inspect ASS, field-scoped patch, sync FBF, optimize FBF/gradients, subset fonts, compile ass2ttf, organize Actor taxonomy & folds, run local audio_timing (SubWave waveform/Lazy retime/smart-split), or run EN-VI sub_align / ocr_worker.",
         "actions": [
             "inspect", "patch", "sync_fbf", "optimize", "font_subset", "ass2ttf", "mux_preflight",
             "organize", "organize_wrap", "organize_lint", "inspect_folds", "strip_folds",
             "audio_timing", "sub_align", "ocr_worker",
-            "subs_search", "subs_anime", "subs_episode", "subs_download",
         ],
     },
     "ass_visual": {
@@ -520,23 +519,6 @@ def dispatch_ass_edit(
         if force:
             argv.append("--force")
         return _run_cli("ass_organize.py", argv, compact=compact)
-    if action == "subs_search":
-        if not query:
-            return _err_json("missing_arg", "query is required for subs_search", field_path="$.query")
-        return _run_cli("typesetting_subs.py", ["search", query], compact=compact)
-    if action == "subs_anime":
-        if aid is None:
-            return _err_json("missing_arg", "aid is required for subs_anime", field_path="$.aid")
-        return _run_cli("typesetting_subs.py", ["anime", str(aid)], compact=compact)
-    if action == "subs_episode":
-        if eid is None:
-            return _err_json("missing_arg", "eid is required for subs_episode", field_path="$.eid")
-        return _run_cli("typesetting_subs.py", ["episode", str(eid)], compact=compact)
-    if action == "subs_download":
-        if fid is None:
-            return _err_json("missing_arg", "fid is required for subs_download", field_path="$.fid")
-        argv = ["download", str(fid), "--output", output_path or out_dir or "."]
-        return _run_cli("typesetting_subs.py", argv, compact=compact)
     if action == "mux_preflight":
         if not ass_path:
             return _err_json("missing_arg", "ass_path is required for mux_preflight", field_path="$.ass_path")

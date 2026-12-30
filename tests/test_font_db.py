@@ -14,8 +14,8 @@ import font_db  # noqa: E402
 
 DB_PATH = font_db.resolve_db_path(None)
 CLI = SCRIPTS / "font_db.py"
-CC_CLI = SCRIPTS / "typesetting_fonts.py"
 FONTS_DIR = Path.home() / ".local/share/fonts"
+CC_CLI = Path.home() / ".local/share/ass-studio/personal/typesetting_fonts.py"
 
 
 def run_cli(*args):

@@ -1,15 +1,14 @@
 # Font Selection, Glyph Auditing & Font Package Management
 
-> **Quick-Start**: Never guess fonts from filenames or `PANOSE` · search local inventory with `font_db.py match-font` / `search --compact`, search the web catalog with `typesetting_fonts.py search --lang vie --compact`, and always audit Vietnamese glyphs + fallbacks via `ass_tools.py font-audit --compact`.
+> **Quick-Start**: Never guess fonts from filenames or `PANOSE` · search local inventory with `font_db.py match-font` / `match-image` / `match-attrs` / `search --compact`, and always audit Vietnamese glyphs + fallbacks via `ass_tools.py font-audit --compact`.
 
 Read this when selecting fonts for signs, dialogue, or karaoke, replacing a source font missing Vietnamese diacritics, fixing fallbacks, or preparing attachments. If the user requires reconstructing exact glyphs from footage, switch to [font-reconstruction.md](font-reconstruction.md); a lookalike font cannot replace reconstruction.
 
-## Parallel Architecture: Local DB (`font_db.py`) ⇄ Web Catalog (`typesetting_fonts.py`)
+## Local Architecture: `font_db.py` (`font_intel.sqlite`)
 
-Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces in `~/.local/share/fonts/` found 58.1% with blank/default `PANOSE`, 575 `all-caps`, 169 `vi_fake_cmap`, and 27 family-name collisions between accented and unaccented variants). Combine both linked tools:
+Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces in `~/.local/share/fonts/` found 58.1% with blank/default `PANOSE`, 575 `all-caps`, 169 `vi_fake_cmap`, and 27 family-name collisions between accented and unaccented variants). Use `font_db.py` as the portable local engine (optional external catalog clients placed in `$ASS_STUDIO_PERSONAL_DIR` or `~/.local/share/ass-studio/personal/` are loaded lazily when running `--remote` or `enrich-cc`):
 
-- **`scripts/font_db.py` (Local DB `font_intel.sqlite`)**: Covers **locally installed fonts** (3,420 faces with full 134/134 Vietnamese diacritics, 3,421 faces with 256-D `FontDNA-V2` + optional `seproDev/fontrec` FP16 neural embeddings, 100% indexed with `visual_description`/`visual_tags`/`visual_moods` + FTS5 + `anatomy` + `cap_scale`/`avg_advance_em` + `libass.so.9` rendering). Auto-invokes ONNX from `.venv`, so run directly with `python3 scripts/font_db.py ...`. (`models/fontrec/manifest.json` resolves `models/fontrec/fontrec_fp16.onnx`, overridable via `ASS_STUDIO_FONTREC_MODEL`.)
-- **`scripts/typesetting_fonts.py` (Web `https://fonts.typesetting.cc`)**: Covers hundreds of thousands of online fonts (natural-language `--describe --lang vie` search, frame text detection/identification `detect --identify`, lightweight `/subset` Vietnamese previews without downloading full fonts, `.ass` auditing, and downloads). **Every `search`, `family`, and `identify` result automatically cross-checks `font_intel.sqlite` and tags `installed_locally` + `local_faces` (`\fn`, `Bold`, `cap_scale`, `path`)** so you immediately know what is already on disk.
+- **`scripts/font_db.py` (Local DB `font_intel.sqlite`)**: Covers **locally installed fonts** (including optional multi-root/external font dirs via `--append`, `source_root`, `license`, `file_available`, `--source-root`, `--license`, `--available-only`, `FontDNA-V2` + `seproDev/fontrec` FP16 neural embeddings, `visual_description`/`visual_tags`/`visual_moods` + FTS5 + `anatomy` + `cap_scale`/`avg_advance_em` + `libass.so.9` rendering). Auto-invokes ONNX from `.venv`, so run directly with `python3 scripts/font_db.py ...`. (`models/fontrec/manifest.json` resolves `fontrec_fp16.onnx`, overridable via `ASS_STUDIO_FONTREC_MODEL`.)
 
 ### Font Selection & Replacement Workflows by Scenario
 
@@ -30,27 +29,21 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
    - Check **`match_quality`**:
      - `high` (`dna_sim >= 0.85`): strong local match available; pick directly from local DB.
      - `medium` (`0.75–0.85`): verify on the `cap_scale`-normalized contact sheet and cross-check `remote_vi_recommendations`.
-     - `low_recommend_remote` (`< 0.75`): local library lacks this style → use `remote_vi_recommendations` and preview Vietnamese text with `typesetting_fonts.py preview --text`.
+     - `low_recommend_remote` (`< 0.75`): local library lacks this style → consult `remote_vi_recommendations` if an optional catalog client is configured.
 
 3. **Flow B — Search by Intent / Visual Vibe (Local FTS5 + Web Semantic `describe`)**:
    ```bash
    # Local inventory (instant, ready to use; supports English & Vietnamese --vibe + --anime-role)
    python3 scripts/font_db.py search --vibe "chữ tròn dễ thương nét cọ" --anime-role sign_title --canonical-only --min-vi-craft 0.7 --no-allcaps --text "Câu tiếng Việt đích"
    python3 scripts/font_db.py search --mood friendly --cc-tag brush-stroke --crisp-diacritics --no-allcaps
-
-   # Web catalog lang=vie (auto-tags installed_locally to prefer installed fonts)
-   python3 scripts/typesetting_fonts.py search --describe "hand-painted dry brush strokes energetic" --lang vie --verify-vi
    ```
 
 4. **Flow C — Anime Frame / Sign Crop (Offline `fontrec` + `FontDNA-V2`) & Zero-GPU Cross-Script JP→VI (`match-attrs`)**:
    ```bash
-   # Full uncropped frame: auto-detect text lines & identify fonts (tags installed_locally)
-   python3 scripts/typesetting_fonts.py detect /path/to/frame.png --identify --max-lines 4
-
    # Cropped text line: offline fontrec + FontDNA-V2 match (pass --no-fontrec to force FontDNA-only)
    python3 scripts/font_db.py match-image /path/to/sign_crop.png \
-     --script ja --variant regular --canonical-only --min-vi-craft 0.7 \
-     --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
+     --script ja --variant fp16 --canonical-only --min-vi-craft 0.7 \
+     --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
 
    # Zero-GPU cross-script JP->VI retrieval from structured attributes or presets
    python3 scripts/font_db.py match-attrs --preset cute_rounded_jp \
@@ -60,24 +53,9 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
      --vi-only --canonical-only --text "Câu tiếng Việt đích" --verify-libass
    ```
 
-5. **Flow D — Preview, Audit & Download Online Fonts Missing Locally**:
-   ```bash
-   # Check GPOS/GSUB and Latin Extended Additional (Vietnamese) coverage
-   python3 scripts/typesetting_fonts.py info <family_id>
-
-   # Render exact Vietnamese copy via /subset (~5KB, no full font download)
-   python3 scripts/typesetting_fonts.py preview <id1> <id2> --text "Câu tiếng Việt đích" --out /path/to/preview.png
-
-   # Audit font names, variants, and faux bold in an .ass file
-   python3 scripts/typesetting_fonts.py ass-fonts /path/to/episode.ass
-
-   # Download SFNT or zip once approved (then run index + enrich-cc + embed-dna)
-   python3 scripts/typesetting_fonts.py download <family_id> --mode hero --out ~/.local/share/fonts
-   ```
-
-6. **Flow E — Must Keep Original Font Missing Vietnamese (2-Tier: Automated Draft → Interactive Refinement)**:
+5. **Flow E — Must Keep Original Font Missing Vietnamese (2-Tier: Automated Draft → Interactive Refinement)**:
    - **Tier E1 — Automated Draft Patching (`font_vi_patch.py` M7.1 inside `ass-studio`)**:
-     1. **Check Tier 0 First**: Query `font_db.py`, `typesetting_fonts.py search`, and `https://vietfont.vn/cua-hang/rows.json?n=2045` (if a clean localized version exists — `USE_EXISTING_VI` — use it after checking `cap_scale` and `usWinAscent`).
+     1. **Check Tier 0 First**: Query `font_db.py` (or open-license VI sources such as `https://vietfont.vn`) to see if a clean localized version already exists (`USE_EXISTING_VI` — verify `cap_scale` and `usWinAscent`).
      2. **Route & Patch (`--profile auto --scope sign`)**:
         ```bash
         python3 scripts/font_vi_patch.py plan /path/to/orig.ttf --ass episode.ass --style Sign_Title --profile auto

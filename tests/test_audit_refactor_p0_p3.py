@@ -139,15 +139,14 @@ class TestAssToolsAndMCP(unittest.TestCase):
             synced_txt = out.read_text(encoding="utf-8")
             self.assertIn("Dialogue: 0,ActorA,0:00:02.00,0:00:03.00,Default", synced_txt)
 
-    def test_mcp_six_tools_subs_routing_and_error_truncation(self):
+    def test_mcp_six_tools_and_error_truncation(self):
         import ass_studio_mcp
 
         self.assertEqual(
             set(ass_studio_mcp.TOOL_CATALOG.keys()),
             {"ass_qc", "ass_edit", "ass_visual", "ass_motion", "ass_font", "ass_colab"},
         )
-        for sub_act in ("subs_search", "subs_anime", "subs_episode", "subs_download"):
-            self.assertIn(sub_act, ass_studio_mcp.TOOL_CATALOG["ass_edit"]["actions"])
+        self.assertNotIn("subs_search", ass_studio_mcp.TOOL_CATALOG["ass_edit"]["actions"])
 
         # Long stderr/stdout from CLI must be capped <= 4100 chars
         fake_proc = mock.MagicMock(returncode=1, stdout="A" * 10000, stderr="B" * 10000)
@@ -161,13 +160,6 @@ class TestAssToolsAndMCP(unittest.TestCase):
 
 
 class TestFontLocalizationKfxAndSurfaceCore(unittest.TestCase):
-    def test_typesetting_subs_mcp_importable_without_mcp_and_lazy_client(self):
-        import typesetting_subs_mcp
-
-        self.assertIsNone(typesetting_subs_mcp._CLIENT)
-        self.assertTrue(callable(typesetting_subs_mcp.search_anime))
-        self.assertTrue(callable(typesetting_subs_mcp.download_subtitle_file))
-
     def test_font_vi_profiles_and_outline_utils(self):
         import font_vi_profiles
         import font_outline_utils
@@ -359,7 +351,7 @@ class TestFontLocalizationKfxAndSurfaceCore(unittest.TestCase):
             iso.mkdir()
             for name in (
                 "cel_font.py", "font_pack.py", "motion_fit.py",
-                "typesetting_subs.py", "ocr_worker.py", "craft_bridge.py",
+                "ocr_worker.py", "craft_bridge.py",
             ):
                 shutil.copyfile(SCRIPTS_DIR / name, iso / name)
                 p = subprocess.run(

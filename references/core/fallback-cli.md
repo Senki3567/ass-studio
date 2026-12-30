@@ -10,6 +10,5 @@
 | **Foreground Prior Masks (No PhotoCraft / EffectCraft)** | `photocraft` (`select.subject` + `refineEdge`) · `effectcraft` (`objectMatte.*` / `roto.*`) | `python3 scripts/object_clip.py segment --frames-dir frames/ --backend onnx\|grabcut\|color\|diff --lineart-first ...` | [fbf-object-clip.md](../typeset-motion/fbf-object-clip.md) |
 | **Karaoke / KFX Inspection & Legacy Lua Automation** | `hikarisub` (`karaoke.*`, `effects.*`, `automation.{macros,run}`; `run_macro` plugins-only) | `python3 scripts/kfx_inspect.py karaoke.ass --compact` · `aegisub-cli` | [karaoke-design.md](../karaoke/karaoke-design.md) · [aegisub-cli.md](../karaoke/aegisub-cli.md) |
 | **Font Collection & Mux Preflight** | `hikarisub` (`fonts.audit`, `fonts.collect`, `mux.*`) | `python3 scripts/font_pack.py mux-preflight ep.ass --font-dir Fonts/ --compact` | [full-scale-series-production.md](../qc-delivery/full-scale-series-production.md) |
-| **Reference Subtitle Lookup** | `typesetting-subs` MCP · `huggingface` MCP | `python3 scripts/typesetting_subs.py --help` | [user-subtitle-archives.md](../localization/user-subtitle-archives.md) |
 
 Full 29-script CLI catalog (only open first 40 lines or run `--schema --compact`): [cli-reference.md](cli-reference.md).
