@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 import ctypes as C
 import ctypes.util
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -1727,10 +1728,20 @@ def init_db(conn: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS face_fontrec_keys (
+            face_uid TEXT NOT NULL,
+            script_key TEXT NOT NULL,
+            emb BLOB NOT NULL,
+            model_tag TEXT DEFAULT '',
+            updated_at TEXT DEFAULT '',
+            PRIMARY KEY (face_uid, script_key)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_faces_vi ON faces(vi_status, vi_fake_cmap, case_behavior);
         CREATE INDEX IF NOT EXISTS idx_faces_style ON faces(style_primary, weight_bucket);
         CREATE INDEX IF NOT EXISTS idx_aliases_norm ON family_aliases(alias_norm);
         CREATE INDEX IF NOT EXISTS idx_files_sha ON font_files(sha256);
+        CREATE INDEX IF NOT EXISTS idx_face_fontrec_keys_script ON face_fontrec_keys(script_key);
     """)
     # Idempotent migration for existing DBs lacking visual_* columns
     existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(faces)").fetchall()}
@@ -1771,6 +1782,9 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_vi_craft ON faces(vi_craft_score)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_source_root ON faces(source_root)")
     conn.commit()
+
+
+ensure_schema = init_db
 
 
 def _infer_source_root(path_str: str | None) -> str:
@@ -2223,13 +2237,34 @@ FONTREC_H = 128
 FONTREC_W = 512
 FONTREC_SIZES = (48, 96)
 FONTREC_REFERENCE_TEXTS: dict[str, list[str]] = {
+    "vi": [
+        "Đêm Hè rực rỡ Quán cà phê",
+        "TIẾNG VIỆT ẮT HẲN ĐẸP 1479",
+        "Phở bò đặc biệt Ước mơ ỡm ờ",
+    ],
     "latin": ["Hamburgefonstiv", "THE QUICK BROWN FOX", "Quirky Jaguar Rugby 1479&@"],
     "ja": ["あいうえおかきくけこ", "東京駅で待ってるアイウ", "さきふそらり言令直骨"],
     "ko": ["가나다라마바사아", "한국어 글꼴 테스트", "차초하호자조치츠"],
     "zhs": ["我们的世界很大", "天地玄黄宇宙洪荒", "言糸令直骨化次底将"],
     "zht": ["我們的世界很大", "電視節目字幕", "言糸令直骨化次底將"],
+    "cyrillic": [
+        "Съешь ещё этих мягких булок",
+        "ПРИВЕТ МИР КИРИЛЛИЦА 1479",
+        "Жизнь прекрасна ёжик щука",
+    ],
 }
-FONTREC_SCRIPTS = {"latin": ("latin",), "ja": ("ja",), "ko": ("ko",), "zh": ("zhs", "zht")}
+FONTREC_SCRIPTS: dict[str, tuple[str, ...]] = {
+    "vi": ("vi",),
+    "latin": ("latin",),
+    "ja": ("ja",),
+    "ko": ("ko",),
+    "zh": ("zhs", "zht"),
+    "cyrillic": ("cyrillic",),
+}
+FONTREC_XHEIGHT_PROBE_CACHE: dict[tuple[str, int, int], float | None] = {}
+FONTREC_CACHE_VERSION = 1
+_FONTREC_PREPROC_MAX_DIM = 8192
+_FONTREC_PREPROC_MAX_PIXELS = 16_000_000
 _FONTREC_SESS_CACHE: dict[str, Any] = {}
 LOCAL_VENV_SITE_CANDIDATES = (
     Path(__file__).resolve().parent.parent / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
@@ -2693,8 +2728,143 @@ def _embed_text_granite(text: str, *, threads: int = 2, auto_download: bool = Fa
         return None
 
 
+def _parse_crop_spec(crop: tuple[int, int, int, int] | list[int] | str | None) -> tuple[int, int, int, int] | None:
+    """Parse crop specification `(x, y, w, h)` or `'x,y,w,h'`."""
+    if crop is None:
+        return None
+    if isinstance(crop, str):
+        raw = crop.strip()
+        if not raw:
+            return None
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) != 4:
+            raise ValueError(f"Invalid crop spec {crop!r}; expected 'x,y,w,h'")
+        vals = [int(round(float(p))) for p in parts]
+    elif isinstance(crop, (tuple, list)) and len(crop) == 4:
+        vals = [int(round(float(p))) for p in crop]
+    else:
+        raise ValueError(f"Invalid crop spec {crop!r}; expected (x, y, w, h) or 'x,y,w,h'")
+    x, y, w, h = vals
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Crop width and height must be positive, got w={w}, h={h}")
+    return (x, y, w, h)
+
+
+def _parse_hex_rgb(color_hex: str) -> tuple[int, int, int]:
+    """Parse '#RRGGBB', 'RRGGBB', or '#RGB'/'RGB' into (r, g, b)."""
+    s = str(color_hex).strip()
+    if s.startswith("#"):
+        s = s[1:]
+    if len(s) == 3 and all(c in "0123456789abcdefABCDEF" for c in s):
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6 or not all(c in "0123456789abcdefABCDEF" for c in s):
+        raise ValueError(f"Invalid hex color {color_hex!r}; expected '#RRGGBB' or 'RRGGBB'")
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _preprocess_fontrec_image(
+    img_rgb: np.ndarray | Image.Image,
+    *,
+    crop: tuple[int, int, int, int] | list[int] | str | None = None,
+    rotate_deg: float = 0.0,
+    color_hex: str | None = None,
+    color_range: float = 35.0,
+    threshold: int | None = None,
+    invert: bool = False,
+) -> np.ndarray:
+    """Pure PIL + numpy image preprocessing before `_fontrec_windows` (zero cv2).
+
+    Order: crop -> rotate (expand=True, border-mean fill) -> color_hex key -> threshold -> invert.
+    """
+    if isinstance(img_rgb, Image.Image):
+        img = np.asarray(img_rgb.convert("RGB"), dtype=np.uint8)
+    else:
+        arr = np.asarray(img_rgb)
+        if arr.ndim == 2:
+            img = np.repeat(arr[..., None], 3, axis=2)
+        elif arr.ndim == 3 and arr.shape[2] >= 3:
+            img = arr[:, :, :3]
+        else:
+            raise ValueError(f"Expected 2D or 3D RGB image array, got shape {arr.shape}")
+        img = np.ascontiguousarray(img, dtype=np.uint8)
+
+    ih, iw = img.shape[:2]
+    if ih < 1 or iw < 1:
+        raise ValueError("Input image is empty")
+
+    # 1. Optional crop (clamped safely to image bounds)
+    crop_box = _parse_crop_spec(crop)
+    if crop_box is not None:
+        cx, cy, cw, ch = crop_box
+        x0 = max(0, min(iw - 1, cx))
+        y0 = max(0, min(ih - 1, cy))
+        x1 = max(x0 + 1, min(iw, cx + cw))
+        y1 = max(y0 + 1, min(ih, cy + ch))
+        img = np.ascontiguousarray(img[y0:y1, x0:x1], dtype=np.uint8)
+        ih, iw = img.shape[:2]
+
+    # 2. Optional rotation via PIL (expand=True, border-mean fill, safe canvas guard)
+    rot = float(rotate_deg or 0.0)
+    if abs(rot) > 1e-6:
+        rad = math.radians(rot)
+        c_abs = abs(math.cos(rad))
+        s_abs = abs(math.sin(rad))
+        est_w = iw * c_abs + ih * s_abs
+        est_h = iw * s_abs + ih * c_abs
+        if (
+            est_w > _FONTREC_PREPROC_MAX_DIM
+            or est_h > _FONTREC_PREPROC_MAX_DIM
+            or (est_w * est_h) > _FONTREC_PREPROC_MAX_PIXELS
+        ):
+            raise ValueError(
+                f"Rotated canvas ({int(est_w)}x{int(est_h)}) exceeds safe limits "
+                f"(max dim {_FONTREC_PREPROC_MAX_DIM}, max pixels {_FONTREC_PREPROC_MAX_PIXELS})"
+            )
+        border = np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]], axis=0)
+        fill_rgb = tuple(int(round(v)) for v in border.mean(axis=0))
+        pil_rot = Image.fromarray(img, mode="RGB").rotate(
+            rot,
+            resample=Image.Resampling.BICUBIC,
+            expand=True,
+            fillcolor=fill_rgb,
+        )
+        img = np.ascontiguousarray(np.asarray(pil_rot, dtype=np.uint8))
+
+    # 3. Optional color-key isolation (vietfonts.github.io Euclidean RGB distance formula)
+    if color_hex is not None and str(color_hex).strip():
+        tr, tg, tb = _parse_hex_rgb(str(color_hex))
+        cr = max(0.0, float(color_range))
+        diff = img.astype(np.float32) - np.array([tr, tg, tb], dtype=np.float32)
+        dist = np.sqrt(np.mean(diff * diff, axis=2))
+        mask = dist <= cr
+        out = np.full_like(img, 255, dtype=np.uint8)
+        out[mask] = 0
+        img = out
+
+    # 4. Optional luminance threshold (0..255): luminance < threshold -> black 0, else white 255
+    if threshold is not None:
+        thr = int(threshold)
+        if thr < 0 or thr > 255:
+            raise ValueError(f"threshold must be in 0..255, got {thr}")
+        lum = (
+            0.299 * img[:, :, 0].astype(np.float32)
+            + 0.587 * img[:, :, 1].astype(np.float32)
+            + 0.114 * img[:, :, 2].astype(np.float32)
+        )
+        mask = lum < float(thr)
+        out = np.full_like(img, 255, dtype=np.uint8)
+        out[mask] = 0
+        img = out
+
+    # 5. Optional invert (applied cleanly to RGB BEFORE _fontrec_windows)
+    if invert:
+        img = (255 - img).astype(np.uint8)
+
+    return np.ascontiguousarray(img, dtype=np.uint8)
+
+
 def _fontrec_windows(img_rgb: np.ndarray) -> list[np.ndarray]:
-    """Scale RGB crop to H=128 (rotating tall crops 90° CCW), then pad with border mean or slice 512px windows."""
+    """Scale RGB crop to H=128 (rotating tall crops 90° CCW), then pad with border mean or slice 512px windows (zero cv2)."""
     if img_rgb.ndim == 2:
         img = np.repeat(img_rgb[..., None], 3, axis=2)
     elif img_rgb.shape[2] == 4:
@@ -2708,8 +2878,8 @@ def _fontrec_windows(img_rgb: np.ndarray) -> list[np.ndarray]:
     if h < 1 or w < 1:
         return []
     nw = max(1, round(w * FONTREC_H / h))
-    interp = cv2.INTER_AREA if h > FONTREC_H else cv2.INTER_CUBIC
-    resized = cv2.resize(img, (nw, FONTREC_H), interpolation=interp)
+    resamp = Image.Resampling.LANCZOS if h > FONTREC_H else Image.Resampling.BICUBIC
+    resized = np.asarray(Image.fromarray(img, mode="RGB").resize((nw, FONTREC_H), resamp), dtype=np.uint8)
     if nw <= FONTREC_W:
         out = np.empty((FONTREC_H, FONTREC_W, 3), dtype=np.uint8)
         border = np.concatenate([resized[0], resized[-1], resized[:, 0], resized[:, -1]], axis=0)
@@ -2720,16 +2890,58 @@ def _fontrec_windows(img_rgb: np.ndarray) -> list[np.ndarray]:
     return [resized[:, int(x):int(x) + FONTREC_W] for x in np.linspace(0, nw - FONTREC_W, n).astype(int)]
 
 
+def _measure_font_x_height_px(font_path: str, face_idx: int, probe_size: int = 100) -> float | None:
+    """Measure tight ink height of 'x' (fallback 'H', 'o') at probe_size for x-height normalization."""
+    key = (str(font_path), int(face_idx), int(probe_size))
+    if key in FONTREC_XHEIGHT_PROBE_CACHE:
+        return FONTREC_XHEIGHT_PROBE_CACHE[key]
+    try:
+        ft = ImageFont.truetype(font_path, int(probe_size), index=int(face_idx))
+    except Exception:
+        FONTREC_XHEIGHT_PROBE_CACHE[key] = None
+        return None
+    canvas_dim = int(probe_size * 3)
+    res: float | None = None
+    for ch in ("x", "H", "o"):
+        try:
+            im = Image.new("L", (canvas_dim, canvas_dim), 0)
+            ImageDraw.Draw(im).text((probe_size // 2, probe_size // 2), ch, font=ft, fill=255)
+            arr = np.asarray(im)
+            ys = np.nonzero(arr > 5)[0]
+            if len(ys) >= 4:
+                h = int(ys.max()) - int(ys.min()) + 1
+                if h >= 4:
+                    res = float(h)
+                    break
+        except Exception:
+            continue
+    FONTREC_XHEIGHT_PROBE_CACHE[key] = res
+    return res
+
+
 def _render_fontrec_line(
     font_path: str,
     face_idx: int,
     text: str,
     size: int,
     vertical: bool = False,
+    target_x_height: int | None = 100,
 ) -> Image.Image | None:
-    """Render reference line black-on-white cropped to ink with 8px margin (matching seproDev/fontrec)."""
+    """Render reference line black-on-white cropped to ink with 8px margin (matching seproDev/fontrec).
+
+    When `target_x_height` is set (default 100), scales font size so rendered 'x' tight ink height
+    approximates `target_x_height` (clamped safely to [16, 260]). Pass `target_x_height=None` to
+    use raw `size` directly (backwards-compatible).
+    """
     try:
-        ft = ImageFont.truetype(font_path, int(size), index=int(face_idx))
+        render_size = int(size)
+        if target_x_height is not None and int(target_x_height) > 0:
+            probe_sz = 100
+            xh = _measure_font_x_height_px(font_path, int(face_idx), probe_size=probe_sz)
+            if xh is not None and xh > 0:
+                scaled = round(probe_sz * float(target_x_height) / float(xh))
+                render_size = max(16, min(260, int(scaled)))
+        ft = ImageFont.truetype(font_path, render_size, index=int(face_idx))
         em, n = int(ft.size), len(text)
         canvas_sz = (int(em * 2.5), int(em * (n * 1.3 + 2))) if vertical else (int(em * (n * 1.4 + 2)), int(em * 3.1))
         opts: dict[str, Any] = {"direction": "ttb", "features": ["vert"]} if vertical else {}
@@ -2778,12 +2990,27 @@ def _embed_image_fontrec(
     variant: str = "fp16",
     sess=None,
     model_path: Path | None = None,
+    crop: tuple[int, int, int, int] | list[int] | str | None = None,
+    rotate_deg: float = 0.0,
+    color_hex: str | None = None,
+    color_range: float = 35.0,
+    threshold: int | None = None,
+    invert: bool = False,
 ) -> np.ndarray | None:
     sess = sess or _get_fontrec_session(model_path, variant=variant)
     if sess is None:
         return None
     try:
         rgb = np.array(Image.open(str(img_path)).convert("RGB"), dtype=np.uint8)
+        rgb = _preprocess_fontrec_image(
+            rgb,
+            crop=crop,
+            rotate_deg=rotate_deg,
+            color_hex=color_hex,
+            color_range=color_range,
+            threshold=threshold,
+            invert=invert,
+        )
     except Exception:
         return None
     wins = _fontrec_windows(rgb)
@@ -2798,6 +3025,7 @@ def _embed_font_fontrec(
     variant: str = "fp16",
     sess=None,
     model_path: Path | None = None,
+    target_x_height: int | None = 100,
 ) -> np.ndarray | None:
     sess = sess or _get_fontrec_session(model_path, variant=variant)
     if sess is None:
@@ -2807,14 +3035,261 @@ def _embed_font_fontrec(
     for grp in groups:
         for txt in FONTREC_REFERENCE_TEXTS.get(grp, ()):
             for sz in FONTREC_SIZES:
-                im = _render_fontrec_line(font_path, face_idx, txt, sz)
+                txh = sz if target_x_height is not None else None
+                im = _render_fontrec_line(font_path, face_idx, txt, sz, target_x_height=txh)
                 if im is not None:
                     wins.extend(_fontrec_windows(np.array(im, dtype=np.uint8)))
     return _run_fontrec_windows_onnx(sess, wins, batch_size=8)
 
 
+def _fontrec_cache_paths(db_path: Path | str | None) -> tuple[Path, Path] | None:
+    """Return `(fp16_npy_path, meta_json_path)` next to SQLite DB, or None for `:memory:`."""
+    if db_path is None:
+        return None
+    s = str(db_path).strip()
+    if not s or s == ":memory:" or s.startswith("file::memory:"):
+        return None
+    p = Path(s)
+    return (
+        p.with_name(f"{p.stem}.fontrec.fp16.npy"),
+        p.with_name(f"{p.stem}.fontrec.meta.json"),
+    )
+
+
+def _fontrec_cache_fingerprint(
+    conn: sqlite3.Connection,
+    db_path: Path | str | None = None,
+) -> tuple[int, int, str, str, int, int, int, int]:
+    """Compute cache invalidation fingerprint including DB + WAL stat for in-place update/swap safety."""
+    cols = _faces_columns(conn)
+    has_lat = "fontrec_emb_latin" in cols
+    has_ja = "fontrec_emb_ja" in cols
+    if has_lat and has_ja:
+        faces_fr_cnt = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN fontrec_emb_latin IS NOT NULL THEN 1 ELSE 0 END) + "
+                "SUM(CASE WHEN fontrec_emb_ja IS NOT NULL THEN 1 ELSE 0 END), 0) FROM faces"
+            ).fetchone()[0]
+        )
+    elif has_lat:
+        faces_fr_cnt = int(conn.execute("SELECT COUNT(*) FROM faces WHERE fontrec_emb_latin IS NOT NULL").fetchone()[0])
+    elif has_ja:
+        faces_fr_cnt = int(conn.execute("SELECT COUNT(*) FROM faces WHERE fontrec_emb_ja IS NOT NULL").fetchone()[0])
+    else:
+        faces_fr_cnt = 0
+
+    has_keys_tbl = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_fontrec_keys'").fetchone()
+    )
+    if has_keys_tbl:
+        row = conn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM face_fontrec_keys").fetchone()
+        keys_cnt = int(row[0] or 0)
+        max_upd = str(row[1] or "")
+    else:
+        keys_cnt = 0
+        max_upd = ""
+
+    db_mtime_ns = 0
+    db_size = 0
+    wal_mtime_ns = 0
+    wal_size = 0
+    if db_path is not None:
+        s = str(db_path).strip()
+        if s and s != ":memory:" and not s.startswith("file::memory:"):
+            try:
+                st = os.stat(s)
+                db_mtime_ns = int(st.st_mtime_ns)
+                db_size = int(st.st_size)
+            except OSError:
+                pass
+            try:
+                st_w = os.stat(s + "-wal")
+                wal_mtime_ns = int(st_w.st_mtime_ns)
+                wal_size = int(st_w.st_size)
+            except OSError:
+                pass
+
+    return (
+        faces_fr_cnt,
+        keys_cnt,
+        max_upd,
+        f"{SCHEMA_VERSION}:v{FONTREC_CACHE_VERSION}",
+        db_mtime_ns,
+        db_size,
+        wal_mtime_ns,
+        wal_size,
+    )
+
+
+def _invalidate_fontrec_cache(db_path: Path | str | None) -> None:
+    """Remove sidecar fontrec cache files if present (best-effort)."""
+    paths = _fontrec_cache_paths(db_path)
+    if paths is None:
+        return
+    for p in paths:
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _load_or_build_fontrec_cache(
+    conn: sqlite3.Connection,
+    db_path: Path | str | None = None,
+) -> tuple[np.ndarray, list[str], list[str], bool]:
+    """Load contiguous float16 sidecar cache (or rebuild & persist atomically).
+
+    Combines `face_fontrec_keys` rows with backwards-compatible fallback from
+    `faces.fontrec_emb_latin` (key `"latin"`) and `faces.fontrec_emb_ja` (key `"ja"`).
+    Gracefully falls back to in-memory scan when DB is `:memory:` or directory is read-only.
+    Returns `(mat_fp16, face_uids, script_keys, cache_hit)`.
+    """
+    fp = list(_fontrec_cache_fingerprint(conn, db_path))
+    paths = _fontrec_cache_paths(db_path)
+    if paths is not None:
+        npy_path, meta_path = paths
+        if npy_path.is_file() and meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta.get("fingerprint") == fp:
+                    uids = meta.get("face_uids")
+                    skeys = meta.get("script_keys")
+                    if isinstance(uids, list) and isinstance(skeys, list) and len(uids) == len(skeys):
+                        mat = np.load(str(npy_path))
+                        if mat.ndim == 2 and mat.dtype == np.float16 and mat.shape[0] == len(uids):
+                            return mat, uids, skeys, True
+            except Exception:
+                pass
+
+    # Rebuild from SQLite
+    vecs: list[np.ndarray] = []
+    face_uids: list[str] = []
+    script_keys: list[str] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    dim: int | None = None
+
+    def _append_blob(uid: str, sk: str, blob: bytes | None) -> None:
+        nonlocal dim
+        if not blob or (uid, sk) in seen_pairs:
+            return
+        arr = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            return
+        if dim is None:
+            dim = int(arr.size)
+        elif int(arr.size) != dim:
+            return
+        nrm = float(np.linalg.norm(arr))
+        if nrm < 1e-6:
+            return
+        seen_pairs.add((uid, sk))
+        face_uids.append(uid)
+        script_keys.append(sk)
+        vecs.append((arr / nrm).astype(np.float16))
+
+    has_keys_tbl = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_fontrec_keys'").fetchone()
+    )
+    if has_keys_tbl:
+        for uid, sk, blob in conn.execute(
+            "SELECT face_uid, script_key, emb FROM face_fontrec_keys ORDER BY face_uid, script_key"
+        ).fetchall():
+            _append_blob(str(uid), str(sk), blob)
+
+    cols = _faces_columns(conn)
+    if "fontrec_emb_latin" in cols:
+        for uid, blob in conn.execute(
+            "SELECT face_uid, fontrec_emb_latin FROM faces WHERE fontrec_emb_latin IS NOT NULL"
+        ).fetchall():
+            _append_blob(str(uid), "latin", blob)
+    if "fontrec_emb_ja" in cols:
+        for uid, blob in conn.execute(
+            "SELECT face_uid, fontrec_emb_ja FROM faces WHERE fontrec_emb_ja IS NOT NULL"
+        ).fetchall():
+            _append_blob(str(uid), "ja", blob)
+
+    if vecs:
+        mat_fp16 = np.ascontiguousarray(np.vstack(vecs), dtype=np.float16)
+    else:
+        mat_fp16 = np.empty((0, dim or 512), dtype=np.float16)
+
+    if paths is not None:
+        npy_path, meta_path = paths
+        tmp_npy = npy_path.with_name(f".{npy_path.name}.{os.getpid()}.tmp")
+        tmp_meta = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
+        try:
+            with open(tmp_npy, "wb") as fh:
+                np.save(fh, mat_fp16)
+            os.replace(tmp_npy, npy_path)
+            meta_obj = {
+                "fingerprint": fp,
+                "dim": int(mat_fp16.shape[1]),
+                "rows": int(mat_fp16.shape[0]),
+                "face_uids": face_uids,
+                "script_keys": script_keys,
+            }
+            tmp_meta.write_text(json.dumps(meta_obj, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_meta, meta_path)
+        except OSError:
+            for tp in (tmp_npy, tmp_meta):
+                try:
+                    if tp.exists():
+                        tp.unlink()
+                except OSError:
+                    pass
+
+    return mat_fp16, face_uids, script_keys, False
+
+
+def _face_supports_script(row: dict[str, Any], script_key: str) -> bool:
+    """Return True if DB face row supports embedding for `script_key`."""
+    if script_key == "vi":
+        return int(row.get("vi_count") or 0) == 134 and int(row.get("vi_fake_cmap") or 0) == 0
+    if script_key == "latin":
+        return row.get("case_behavior") != "symbol_or_nonlatin"
+    if script_key in ("ja", "zh", "ko"):
+        return int(row.get("cjk_count") or 0) > 100
+    if script_key == "cyrillic":
+        return True
+    return True
+
+
+def _resolve_embed_scripts(args: argparse.Namespace) -> list[str]:
+    """Resolve target script list from `--scripts` (preferred) or legacy `--script`."""
+    raw_scripts = getattr(args, "scripts", None)
+    if raw_scripts:
+        s = str(raw_scripts).strip().lower()
+        if s == "auto":
+            return ["vi", "latin", "ja"]
+        out: list[str] = []
+        for tok in s.split(","):
+            tk = tok.strip()
+            if not tk:
+                continue
+            if tk not in FONTREC_SCRIPTS:
+                raise ValueError(f"Unsupported fontrec script {tk!r}; valid: {sorted(FONTREC_SCRIPTS)}")
+            if tk not in out:
+                out.append(tk)
+        if not out:
+            raise ValueError("Empty --scripts specification")
+        return out
+    legacy = getattr(args, "script", "both") or "both"
+    if legacy == "latin":
+        return ["latin"]
+    if legacy == "ja":
+        return ["ja"]
+    return ["latin", "ja"]
+
+
 def cmd_embed_fontrec(args: argparse.Namespace) -> int:
-    """Incrementally compute seproDev/fontrec 512-D embeddings locally via ONNX."""
+    """Incrementally compute seproDev/fontrec 512-D embeddings locally via ONNX (multi-script)."""
+    try:
+        target_scripts = _resolve_embed_scripts(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     if getattr(args, "download_model", False) and not args.model:
         try:
             resolve_fontrec_model(variant=args.variant, auto_download=True)
@@ -2839,65 +3314,94 @@ def cmd_embed_fontrec(args: argparse.Namespace) -> int:
     init_db(conn)
     conn.row_factory = sqlite3.Row
 
-    do_latin = args.script in ("latin", "both")
-    do_ja = args.script in ("ja", "both")
     conds = ["render_error IS NULL"]
     if args.vi_only:
         conds.append("vi_count = 134 AND vi_fake_cmap = 0")
-    if not args.force:
-        miss = []
-        if do_latin:
-            miss.append("(case_behavior != 'symbol_or_nonlatin' AND fontrec_emb_latin IS NULL)")
-        if do_ja:
-            miss.append("(cjk_count > 100 AND fontrec_emb_ja IS NULL)")
-        if miss:
-            conds.append(f"({' OR '.join(miss)})")
-    else:
-        allow = []
-        if do_latin:
-            allow.append("case_behavior != 'symbol_or_nonlatin'")
-        if do_ja:
-            allow.append("cjk_count > 100")
-        if allow:
-            conds.append(f"({' OR '.join(allow)})")
 
-    sql = f"SELECT face_uid, primary_path, face_idx, case_behavior, cjk_count, fontrec_emb_latin, fontrec_emb_ja FROM faces WHERE {' AND '.join(conds)}"
-    params: list[Any] = []
-    if args.limit is not None and args.limit > 0:
-        sql += " LIMIT ?"
-        params.append(int(args.limit))
-    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    sql = (
+        "SELECT face_uid, primary_path, face_idx, case_behavior, vi_count, vi_fake_cmap, "
+        "cjk_count, fontrec_emb_latin, fontrec_emb_ja "
+        f"FROM faces WHERE {' AND '.join(conds)}"
+    )
+    rows = [dict(r) for r in conn.execute(sql).fetchall()]
+
+    existing_keys: set[tuple[str, str]] = set()
+    if not args.force:
+        for uid, sk in conn.execute("SELECT face_uid, script_key FROM face_fontrec_keys").fetchall():
+            existing_keys.add((str(uid), str(sk)))
+
+    # Filter faces that actually need at least one script embedded
+    work_items: list[tuple[dict[str, Any], list[str]]] = []
+    for r in rows:
+        uid = str(r["face_uid"])
+        needed: list[str] = []
+        for sk in target_scripts:
+            if not _face_supports_script(r, sk):
+                continue
+            if args.force:
+                needed.append(sk)
+            else:
+                has_in_keys = (uid, sk) in existing_keys
+                has_legacy = (sk == "latin" and bool(r.get("fontrec_emb_latin"))) or (
+                    sk == "ja" and bool(r.get("fontrec_emb_ja"))
+                )
+                if not has_in_keys and not has_legacy:
+                    needed.append(sk)
+        if needed:
+            work_items.append((r, needed))
+            if args.limit is not None and args.limit > 0 and len(work_items) >= int(args.limit):
+                break
 
     t0 = time.perf_counter()
-    done_lat = 0
-    done_ja = 0
-    for r in rows:
+    counts_by_script: dict[str, int] = {sk: 0 for sk in target_scripts}
+    total_written = 0
+    model_tag = f"fontrec:{args.variant}"
+    for r, needed in work_items:
+        uid = str(r["face_uid"])
         lat_b = None
         ja_b = None
-        if do_latin and r.get("case_behavior") != "symbol_or_nonlatin" and (args.force or not r.get("fontrec_emb_latin")):
-            ev = _embed_font_fontrec(r["primary_path"], int(r["face_idx"]), script="latin", variant=args.variant, sess=sess)
-            if ev is not None:
-                lat_b = ev.astype(np.float16).tobytes()
-                done_lat += 1
-        if do_ja and int(r.get("cjk_count") or 0) > 100 and (args.force or not r.get("fontrec_emb_ja")):
-            evj = _embed_font_fontrec(r["primary_path"], int(r["face_idx"]), script="ja", variant=args.variant, sess=sess)
-            if evj is not None:
-                ja_b = evj.astype(np.float16).tobytes()
-                done_ja += 1
+        for sk in needed:
+            ev = _embed_font_fontrec(
+                r["primary_path"],
+                int(r["face_idx"]),
+                script=sk,
+                variant=args.variant,
+                sess=sess,
+            )
+            if ev is None:
+                continue
+            emb_b = ev.astype(np.float16).tobytes()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "INSERT OR REPLACE INTO face_fontrec_keys (face_uid, script_key, emb, model_tag, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (uid, sk, emb_b, model_tag, now_iso),
+            )
+            counts_by_script[sk] = counts_by_script.get(sk, 0) + 1
+            total_written += 1
+            if sk == "latin":
+                lat_b = emb_b
+            elif sk == "ja":
+                ja_b = emb_b
         if lat_b is not None or ja_b is not None:
             conn.execute(
-                "UPDATE faces SET fontrec_emb_latin = COALESCE(?, fontrec_emb_latin), fontrec_emb_ja = COALESCE(?, fontrec_emb_ja) WHERE face_uid = ?",
-                (lat_b, ja_b, r["face_uid"]),
+                "UPDATE faces SET fontrec_emb_latin = COALESCE(?, fontrec_emb_latin), "
+                "fontrec_emb_ja = COALESCE(?, fontrec_emb_ja) WHERE face_uid = ?",
+                (lat_b, ja_b, uid),
             )
-            if (done_lat + done_ja) % 50 == 0:
-                conn.commit()
+        if total_written > 0 and total_written % 50 == 0:
+            conn.commit()
     conn.commit()
     conn.close()
+    if total_written > 0:
+        _invalidate_fontrec_cache(db_path)
     print(json.dumps({
         "db": str(db_path),
         "variant": args.variant,
-        "latin_embedded": done_lat,
-        "ja_embedded": done_ja,
+        "scripts": target_scripts,
+        "keys_embedded": counts_by_script,
+        "latin_embedded": counts_by_script.get("latin", 0),
+        "ja_embedded": counts_by_script.get("ja", 0),
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }, ensure_ascii=False, indent=2))
     return 0
@@ -3050,6 +3554,8 @@ def cmd_import_embeddings(args: argparse.Namespace) -> int:
                 fr_ja_cnt += 1
     conn.commit()
     conn.close()
+    if fr_lat_cnt > 0 or fr_ja_cnt > 0:
+        _invalidate_fontrec_cache(db_path)
     print(json.dumps({
         "db": str(db_path),
         "imported_faces": updated,
@@ -5464,19 +5970,74 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     db_path = resolve_db_path(args.db)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    mu, sd = _load_stats(conn)
     db_cols = _faces_columns(conn)
-    script = getattr(args, "script", "latin") or "latin"
+    script = getattr(args, "script", "auto") or "auto"
+    mode = getattr(args, "mode", "auto") or "auto"
     variant = getattr(args, "variant", "fp16") or "fp16"
     no_fontrec = bool(getattr(args, "no_fontrec", False))
-    fr_col = "fontrec_emb_ja" if script in ("ja", "zh", "ko") else "fontrec_emb_latin"
-    has_fr_col = fr_col in db_cols
+    crop = getattr(args, "crop", None)
+    rotate_deg = float(getattr(args, "rotate", 0.0) or 0.0)
+    color_hex = getattr(args, "color", None)
+    color_range = float(getattr(args, "color_range", 35.0) if getattr(args, "color_range", None) is not None else 35.0)
+    threshold = getattr(args, "threshold", None)
+    invert = bool(getattr(args, "invert", False))
+
     has_craft_col = "vi_craft_score" in db_cols
     has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
 
-    img_feats, src_img = _extract_image_probe_features(Path(args.image), invert=args.invert)
-    img_keys = list(img_feats.keys())
-    key_indices = [FEATURE_NAMES.index(k) for k in img_keys]
+    pure_fontrec = (mode == "fontrec") or (cv2 is None)
+    has_preproc = bool(crop is not None or abs(rotate_deg) > 1e-6 or (color_hex and str(color_hex).strip()) or threshold is not None or invert)
+
+    img_feats: dict[str, float] = {}
+    img_keys: list[str] = []
+    key_indices: list[int] = []
+    mu = sd = None
+
+    try:
+        if not pure_fontrec:
+            try:
+                mu, sd = _load_stats(conn)
+                img_feats, src_img = _extract_image_probe_features(Path(args.image), invert=invert)
+                if has_preproc:
+                    preproc_rgb = _preprocess_fontrec_image(
+                        np.array(src_img, dtype=np.uint8),
+                        crop=crop,
+                        rotate_deg=rotate_deg,
+                        color_hex=color_hex,
+                        color_range=color_range,
+                        threshold=threshold,
+                        invert=invert,
+                    )
+                    src_img = Image.fromarray(preproc_rgb, mode="RGB")
+                img_keys = list(img_feats.keys())
+                key_indices = [FEATURE_NAMES.index(k) for k in img_keys]
+            except ValueError as probe_exc:
+                if mode == "auto":
+                    # Graceful fallback to pure fontrec when raw cv2 probe fails (e.g. noisy frame before --crop/--color)
+                    pure_fontrec = True
+                    img_feats = {}
+                    img_keys = []
+                    key_indices = []
+                    mu = sd = None
+                else:
+                    raise probe_exc
+
+        if pure_fontrec:
+            raw_rgb = np.array(Image.open(str(args.image)).convert("RGB"), dtype=np.uint8)
+            preproc_rgb = _preprocess_fontrec_image(
+                raw_rgb,
+                crop=crop,
+                rotate_deg=rotate_deg,
+                color_hex=color_hex,
+                color_range=color_range,
+                threshold=threshold,
+                invert=invert,
+            )
+            src_img = Image.fromarray(preproc_rgb, mode="RGB")
+    except ValueError as exc:
+        conn.close()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     remote_info: list[dict[str, Any]] = []
     remote_error: str | None = None
@@ -5485,7 +6046,8 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     if getattr(args, "remote", False):
         try:
             client, compact_fn = _load_typesetting_client()
-            res = client.identify_image(args.image, k=8, script=script)
+            remote_script = "latin" if script in ("auto", "all", "vi") else script
+            res = client.identify_image(args.image, k=8, script=remote_script)
             fams = res.get("families") or []
             fids = [int(f["family"]["id"]) for f in fams if (f.get("family") or {}).get("id")]
             cached = {}
@@ -5522,8 +6084,10 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         except Exception as exc:
             remote_error = f"{type(exc).__name__}: {exc}"
 
-    where = ["stroke_ratio IS NOT NULL", "vi_fake_cmap = 0"]
-    if script == "latin":
+    where = ["vi_fake_cmap = 0"]
+    if not pure_fontrec:
+        where.insert(0, "stroke_ratio IS NOT NULL")
+    if script in ("latin", "vi"):
         where.append("case_behavior != 'symbol_or_nonlatin'")
     params: list[Any] = []
     if args.vi_only:
@@ -5553,8 +6117,6 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         where.append("LOWER(COALESCE(license, '')) LIKE ?")
         params.append(f"%{str(args.license).strip().lower()}%")
     opt_cols = []
-    if has_fr_col:
-        opt_cols.append(fr_col)
     if has_craft_col:
         opt_cols.append("vi_craft_score")
     if has_craft_flaws_col:
@@ -5566,66 +6128,92 @@ def cmd_match_image(args: argparse.Namespace) -> int:
     if has_license_col:
         opt_cols.append("license")
     opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
+    cols_sql = (", " + ", ".join(img_keys)) if img_keys else ""
 
-    cols = ", ".join(img_keys)
     rows = [
         dict(r)
         for r in conn.execute(
             f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, typo_family_id16, "
             f"vi_count, nfd_safe, case_behavior, style_primary, style_tags_json, weight_bucket, slant_deg, "
             f"anatomy_json, diacritic_quality, use_case_roles_json, cap_scale, avg_advance_em, punct_flags_json, summary_text, "
-            f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_tags_json, visual_moods_json, visual_description, visual_source, dna_emb_mixed, dna_emb_upper{opt_sql}, {cols} "
+            f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_tags_json, visual_moods_json, visual_description, visual_source, dna_emb_mixed, dna_emb_upper{opt_sql}{cols_sql} "
             f"FROM faces WHERE {' AND '.join(where)}",
             params,
         ).fetchall()
     ]
     cmap = _collision_map(conn)
-    conn.close()
 
     if not rows:
+        conn.close()
         print("ERROR: no candidate fonts matched hard filters", file=sys.stderr)
         return 2
 
-    q_vec = np.array([img_feats[k] for k in img_keys], dtype=np.float32)
-    mu_sub = mu[key_indices]
-    sd_sub = sd[key_indices]
-    w_sub = FEATURE_WEIGHTS[key_indices]
-    q_norm = ((q_vec - mu_sub) / sd_sub) * w_sub
-
-    F = np.array([[r[k] for k in img_keys] for r in rows], dtype=np.float32)
-    Fn = ((F - mu_sub) / sd_sub) * w_sub
-    morph_dist = np.linalg.norm(Fn - q_norm, axis=1) / math.sqrt(float(np.sum(w_sub ** 2)))
-
-    # Primary: fontrec offline embedding when DB & model available
+    # Primary: fontrec offline embedding via contiguous float16 sidecar cache + multi-key max-pooling
     fr_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
+    fr_matched_keys: list[str | None] = [None] * len(rows)
     q_img_fr = None
+    cache_hit = False
+    n_fr_img = 0
     min_pool = max(10, len(rows) // 4)
-    min_pool_fr = 1 if script != "latin" else min_pool
-    if not no_fontrec and has_fr_col:
-        v_fr_idx = [i for i, r in enumerate(rows) if r.get(fr_col)]
-        if len(v_fr_idx) >= min_pool_fr:
-            q_img_fr = _embed_image_fontrec(Path(args.image), variant=variant)
-            if q_img_fr is not None:
-                Ef = np.vstack([np.frombuffer(rows[i][fr_col], dtype=np.float16).astype(np.float32) for i in v_fr_idx])
-                Ef = Ef / np.maximum(1e-6, np.linalg.norm(Ef, axis=1, keepdims=True))
-                fr_sims_img[v_fr_idx] = Ef @ q_img_fr
+    min_pool_fr = 1 if (pure_fontrec or script not in ("latin", "auto", "all") or len(rows) < 10) else min_pool
 
-    use_fontrec = bool(q_img_fr is not None and np.isfinite(fr_sims_img).sum() >= min_pool_fr)
+    if not no_fontrec:
+        mat_fp16, cache_uids, cache_keys, cache_hit = _load_or_build_fontrec_cache(conn, db_path)
+        uid_to_row_idx = {str(r["face_uid"]): i for i, r in enumerate(rows)}
+        if mat_fp16.shape[0] > 0:
+            if script in ("auto", "all"):
+                avail_uids = {u for u in cache_uids if u in uid_to_row_idx}
+            else:
+                avail_uids = {u for u, sk in zip(cache_uids, cache_keys) if sk == script and u in uid_to_row_idx}
+            n_fr_img = len(avail_uids)
+            if n_fr_img >= min_pool_fr:
+                q_img_fr = _embed_image_fontrec(
+                    Path(args.image),
+                    variant=variant,
+                    crop=crop,
+                    rotate_deg=rotate_deg,
+                    color_hex=color_hex,
+                    color_range=color_range,
+                    threshold=threshold,
+                    invert=invert,
+                )
+                if q_img_fr is not None:
+                    q_arr = np.asarray(q_img_fr, dtype=np.float32).ravel()
+                    q_norm_fr = float(np.linalg.norm(q_arr)) if q_arr.size > 0 else 0.0
+                    if not (
+                        q_arr.size > 0
+                        and np.all(np.isfinite(q_arr))
+                        and q_norm_fr > 1e-6
+                        and mat_fp16.shape[1] == q_arr.shape[0]
+                    ):
+                        q_img_fr = None
+                    else:
+                        q_unit = (q_arr / q_norm_fr).astype(np.float32)
+                        if script in ("auto", "all"):
+                            sims_all = (mat_fp16.astype(np.float32) @ q_unit).tolist()
+                            iter_uids, iter_keys, iter_sims = cache_uids, cache_keys, sims_all
+                        else:
+                            sel_mask = np.fromiter((sk == script for sk in cache_keys), dtype=bool, count=len(cache_keys))
+                            if sel_mask.any():
+                                sims_sel = (mat_fp16[sel_mask].astype(np.float32) @ q_unit).tolist()
+                                sel_pos = np.flatnonzero(sel_mask)
+                                iter_uids = [cache_uids[int(j)] for j in sel_pos]
+                                iter_keys = [cache_keys[int(j)] for j in sel_pos]
+                                iter_sims = sims_sel
+                            else:
+                                iter_uids, iter_keys, iter_sims = [], [], []
+                        best_sim = [-2.0] * len(rows)
+                        for uid, sk, s in zip(iter_uids, iter_keys, iter_sims):
+                            ri = uid_to_row_idx.get(uid)
+                            if ri is not None and s > best_sim[ri]:
+                                best_sim[ri] = s
+                                fr_matched_keys[ri] = sk
+                        for ri, s in enumerate(best_sim):
+                            if s > -1.5:
+                                fr_sims_img[ri] = s
+    conn.close()
 
-    q_img_dna = None
-    dna_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
-    if not use_fontrec:
-        q_img_dna = _embed_image_dna(Path(args.image), invert=args.invert)
-        if q_img_dna is not None:
-            for col_d in ("dna_emb_mixed", "dna_emb_upper"):
-                v_idx = [i for i, r in enumerate(rows) if r.get(col_d)]
-                if v_idx:
-                    Ed = np.vstack([np.frombuffer(rows[i][col_d], dtype=np.float16).astype(np.float32) for i in v_idx])
-                    Ed = Ed / np.maximum(1e-6, np.linalg.norm(Ed, axis=1, keepdims=True))
-                    sims_c = Ed @ q_img_dna
-                    for k_i, r_i in enumerate(v_idx):
-                        if not np.isfinite(dna_sims_img[r_i]) or sims_c[k_i] > dna_sims_img[r_i]:
-                            dna_sims_img[r_i] = sims_c[k_i]
+    use_fontrec = bool(q_img_fr is not None and int(np.isfinite(fr_sims_img).sum()) >= min_pool_fr)
 
     craft_bonus = np.zeros(len(rows), dtype=np.float64)
     if has_craft_col:
@@ -5634,18 +6222,65 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             if cv is not None:
                 craft_bonus[i] = 0.02 * ((float(cv) - 70.0) / 100.0)
 
-    morph_bounded = np.minimum(morph_dist, 2.5) / 2.5
-    if use_fontrec:
-        miss_fr_img = max(0.92, float(1.0 - np.nanpercentile(fr_sims_img, 10)))
-        base_dist = np.maximum(0.0, (0.86 * np.where(np.isfinite(fr_sims_img), 1.0 - fr_sims_img, miss_fr_img) + 0.14 * morph_bounded).astype(np.float64) - craft_bonus)
-        scoring_mode = "fontrec_morph"
-    elif q_img_dna is not None and np.isfinite(dna_sims_img).sum() >= min_pool:
-        miss_dna_img = max(0.92, float(1.0 - np.nanpercentile(dna_sims_img, 10)))
-        base_dist = np.maximum(0.0, (0.72 * np.where(np.isfinite(dna_sims_img), 1.0 - dna_sims_img, miss_dna_img) + 0.28 * morph_bounded).astype(np.float64) - craft_bonus)
-        scoring_mode = "neural_dna_morph"
+    q_img_dna = None
+    dna_sims_img = np.full(len(rows), np.nan, dtype=np.float32)
+    morph_dist: np.ndarray | None = None
+
+    if pure_fontrec:
+        if not use_fontrec:
+            print(
+                "ERROR: pure fontrec mode requires fontrec ONNX model and at least one embedded candidate face.",
+                file=sys.stderr,
+            )
+            return 2
+        miss_fr_img = 2.0
+        base_dist = np.maximum(
+            0.0,
+            np.where(np.isfinite(fr_sims_img), 1.0 - fr_sims_img, miss_fr_img).astype(np.float64) - craft_bonus,
+        )
+        scoring_mode = "fontrec_only"
     else:
-        base_dist = np.maximum(0.0, morph_dist.astype(np.float64) - craft_bonus)
-        scoring_mode = "morph_only"
+        q_vec = np.array([img_feats[k] for k in img_keys], dtype=np.float32)
+        mu_sub = mu[key_indices]
+        sd_sub = sd[key_indices]
+        w_sub = FEATURE_WEIGHTS[key_indices]
+        q_norm = ((q_vec - mu_sub) / sd_sub) * w_sub
+
+        F = np.array([[r[k] for k in img_keys] for r in rows], dtype=np.float32)
+        Fn = ((F - mu_sub) / sd_sub) * w_sub
+        morph_dist = np.linalg.norm(Fn - q_norm, axis=1) / math.sqrt(float(np.sum(w_sub ** 2)))
+
+        if not use_fontrec:
+            q_img_dna = _embed_image_dna(Path(args.image), invert=invert)
+            if q_img_dna is not None:
+                for col_d in ("dna_emb_mixed", "dna_emb_upper"):
+                    v_idx = [i for i, r in enumerate(rows) if r.get(col_d)]
+                    if v_idx:
+                        Ed = np.vstack([np.frombuffer(rows[i][col_d], dtype=np.float16).astype(np.float32) for i in v_idx])
+                        Ed = Ed / np.maximum(1e-6, np.linalg.norm(Ed, axis=1, keepdims=True))
+                        sims_c = Ed @ q_img_dna
+                        for k_i, r_i in enumerate(v_idx):
+                            if not np.isfinite(dna_sims_img[r_i]) or sims_c[k_i] > dna_sims_img[r_i]:
+                                dna_sims_img[r_i] = sims_c[k_i]
+
+        morph_bounded = np.minimum(morph_dist, 2.5) / 2.5
+        if use_fontrec:
+            miss_fr_img = max(0.92, float(1.0 - np.nanpercentile(fr_sims_img, 10)))
+            base_dist = np.maximum(
+                0.0,
+                (0.86 * np.where(np.isfinite(fr_sims_img), 1.0 - fr_sims_img, miss_fr_img) + 0.14 * morph_bounded).astype(np.float64) - craft_bonus,
+            )
+            scoring_mode = "fontrec_morph"
+        elif q_img_dna is not None and np.isfinite(dna_sims_img).sum() >= min_pool:
+            miss_dna_img = max(0.92, float(1.0 - np.nanpercentile(dna_sims_img, 10)))
+            base_dist = np.maximum(
+                0.0,
+                (0.72 * np.where(np.isfinite(dna_sims_img), 1.0 - dna_sims_img, miss_dna_img) + 0.28 * morph_bounded).astype(np.float64) - craft_bonus,
+            )
+            scoring_mode = "neural_dna_morph"
+        else:
+            base_dist = np.maximum(0.0, morph_dist.astype(np.float64) - craft_bonus)
+            scoring_mode = "morph_only"
 
     if remote_fid_rank or remote_tokens:
         eff_dist = base_dist.copy()
@@ -5676,7 +6311,7 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         seen: set[tuple[str, Any]] = set()
         for idx in order:
             r = rows[int(idx)]
-            if script != "latin" and use_fontrec and not np.isfinite(fr_sims_img[idx]):
+            if (pure_fontrec or script in ("ja", "ko", "zh", "cyrillic")) and use_fontrec and not np.isfinite(fr_sims_img[idx]):
                 continue
             file_avail = bool(r.get("primary_path") and Path(str(r["primary_path"])).is_file())
             if getattr(args, "available_only", False) and not file_avail:
@@ -5693,8 +6328,9 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             out_res.append({
                 "face_uid": r["face_uid"],
                 "distance": round(float(eff_dist[idx]), 4),
-                "morph_distance": round(float(morph_dist[idx]), 4),
+                "morph_distance": round(float(morph_dist[idx]), 4) if morph_dist is not None else None,
                 "fontrec_sim": round(float(fr_sims_img[idx]), 4) if np.isfinite(fr_sims_img[idx]) else None,
+                "matched_script_key": fr_matched_keys[int(idx)],
                 "dna_sim": round(float(dna_sims_img[idx]), 4) if np.isfinite(dna_sims_img[idx]) else None,
                 "vi_craft_score": r.get("vi_craft_score"),
                 "vi_craft_flaws": _safe_json_list(r.get("vi_craft_flaws_json")) if r.get("vi_craft_flaws_json") else [],
@@ -5754,19 +6390,20 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             header_image=src_img,
         )
 
-    n_fr_img = sum(1 for r in rows if r.get(fr_col)) if has_fr_col else 0
     n_dna_img = sum(1 for r in rows if r.get("dna_emb_mixed") or r.get("dna_emb_upper"))
     cov_warn_img = None
     if len(rows) > 0 and max(n_fr_img, n_dna_img) < int(0.90 * len(rows)):
         cov_warn_img = (
-            f"Partial neural coverage ({n_fr_img}/{len(rows)} {fr_col}, {n_dna_img}/{len(rows)} dna); "
+            f"Partial neural coverage ({n_fr_img}/{len(rows)} fontrec[{script}], {n_dna_img}/{len(rows)} dna); "
             "if target font is in an unembedded vault source, run `font_db.py match-glyphs --glyph <ch>=<png> --strip-diacritics` "
             "to search 100% of silhouette_blob faces."
         )
 
     out_payload: dict[str, Any] = {
         "scoring_mode": scoring_mode,
+        "mode": mode,
         "script": script,
+        "fontrec_cache_hit": cache_hit,
         "embedding_coverage": {
             "total_candidates": len(rows),
             "fontrec_embedded": n_fr_img,
@@ -6548,8 +7185,14 @@ def main(argv=None) -> int:
 
     p_mi = sub.add_parser("match-image", help="Find Vietnamese fonts matching a cropped sign/text image")
     p_mi.add_argument("image", help="Cropped image of source sign/text")
-    p_mi.add_argument("--invert", action="store_true", help="Force light-text-on-dark polarity")
-    p_mi.add_argument("--script", choices=["latin", "ja", "ko", "zh"], default="latin")
+    p_mi.add_argument("--crop", help="Optional crop box 'X,Y,W,H' before fontrec embedding")
+    p_mi.add_argument("--rotate", type=float, default=0.0, help="Rotate image by DEG degrees (expand=True, border-mean fill)")
+    p_mi.add_argument("--color", help="Isolate ink near hex color '#RRGGBB' (or 'RRGGBB') onto white background")
+    p_mi.add_argument("--color-range", type=float, default=35.0, help="Euclidean RGB distance threshold for --color (default: 35.0)")
+    p_mi.add_argument("--threshold", type=int, help="Luminance threshold 0..255 (<T -> black ink, >=T -> white bg)")
+    p_mi.add_argument("--invert", action="store_true", help="Force light-text-on-dark polarity (applied to RGB before fontrec)")
+    p_mi.add_argument("--mode", choices=["auto", "fontrec", "hybrid"], default="auto", help="Scoring mode: auto, pure fontrec (zero-cv2), or hybrid")
+    p_mi.add_argument("--script", choices=["auto", "all", "vi", "latin", "ja", "ko", "zh", "cyrillic"], default="auto")
     p_mi.add_argument("--variant", choices=["fp16", "q8"], default="fp16")
     p_mi.add_argument("--no-fontrec", action="store_true", help="Disable fontrec ONNX and fall back to FontDNA-V2+morph")
     p_mi.add_argument("--vi-only", action="store_true", default=True)
@@ -6656,7 +7299,8 @@ def main(argv=None) -> int:
     p_fr.add_argument("--variant", choices=["fp16", "q8"], default="fp16")
     p_fr.add_argument("--download-model", action="store_true", help="Lazy-download fontrec weights via models/fontrec/manifest.json")
     p_fr.add_argument("--threads", type=int, default=2)
-    p_fr.add_argument("--script", choices=["latin", "ja", "both"], default="both")
+    p_fr.add_argument("--script", choices=["latin", "ja", "both"], default="both", help="Legacy script selector (overridden by --scripts)")
+    p_fr.add_argument("--scripts", help="Comma-separated script keys or 'auto' (valid: auto, vi, latin, ja, ko, zh, cyrillic)")
     p_fr.add_argument("--vi-only", action="store_true")
     p_fr.add_argument("--limit", type=int)
     p_fr.add_argument("--force", action="store_true")
