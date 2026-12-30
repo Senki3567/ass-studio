@@ -8,7 +8,7 @@ Read this when selecting fonts for signs, dialogue, or karaoke, replacing a sour
 
 Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces in `~/.local/share/fonts/` found 58.1% with blank/default `PANOSE`, 575 `all-caps`, 169 `vi_fake_cmap`, and 27 family-name collisions between accented and unaccented variants). Combine both linked tools:
 
-- **`scripts/font_db.py` (Local DB `font_intel.sqlite`)**: Covers **locally installed fonts** (3,420 faces with full 134/134 Vietnamese diacritics, 3,421 faces with 256-D `FontDNA-V2` neural embeddings, 100% indexed with `visual_description`/`visual_tags`/`visual_moods` + FTS5 + `anatomy` + `cap_scale`/`avg_advance_em` + `libass.so.9` rendering). Auto-invokes ONNX from `.venv`, so run directly with `python3 scripts/font_db.py ...`.
+- **`scripts/font_db.py` (Local DB `font_intel.sqlite`)**: Covers **locally installed fonts** (3,420 faces with full 134/134 Vietnamese diacritics, 3,421 faces with 256-D `FontDNA-V2` + optional `seproDev/fontrec` FP16 neural embeddings, 100% indexed with `visual_description`/`visual_tags`/`visual_moods` + FTS5 + `anatomy` + `cap_scale`/`avg_advance_em` + `libass.so.9` rendering). Auto-invokes ONNX from `.venv`, so run directly with `python3 scripts/font_db.py ...`. (`models/fontrec/manifest.json` resolves `models/fontrec/fontrec_fp16.onnx`, overridable via `ASS_STUDIO_FONTREC_MODEL`.)
 - **`scripts/typesetting_fonts.py` (Web `https://fonts.typesetting.cc`)**: Covers hundreds of thousands of online fonts (natural-language `--describe --lang vie` search, frame text detection/identification `detect --identify`, lightweight `/subset` Vietnamese previews without downloading full fonts, `.ass` auditing, and downloads). **Every `search`, `family`, and `identify` result automatically cross-checks `font_intel.sqlite` and tags `installed_locally` + `local_faces` (`\fn`, `Bold`, `cap_scale`, `path`)** so you immediately know what is already on disk.
 
 ### Font Selection & Replacement Workflows by Scenario
@@ -22,10 +22,11 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
 2. **Flow A — Source `.ttf/.otf/.ttc` Lacks Vietnamese Diacritics → Find Closest Replacement**:
    ```bash
    python3 scripts/font_db.py match-font /path/to/orig.ttf \
-     --text "Câu tiếng Việt đích" --remote \
-     --contact-sheet /path/to/compare.png --verify-libass
+     --text "Câu tiếng Việt đích" --canonical-only --min-vi-craft 0.7 \
+     --remote --contact-sheet /path/to/compare.png --verify-libass
    ```
-   - Ranks via `FontDNA-V2` embedding + physical metrics (`width`, `stroke`, `slant`, `roughness`, `tip_roundness`) + strict filtering for missing glyphs in `--text` (catches missing `—` `.notdef` boxes).
+   - Ranks via ensemble `FontDNA-V2` + `fontrec` embeddings + physical metrics (`width`, `stroke`, `slant`, `roughness`, `tip_roundness`) + strict filtering for missing glyphs in `--text` (catches missing `—` `.notdef` boxes).
+   - Use `--canonical-only` to collapse renamed Vietnamese clones (built via `cluster-clones`) and `--min-vi-craft` to filter out low-craft diacritic builds (scored via `audit-vi-craft`).
    - Check **`match_quality`**:
      - `high` (`dna_sim >= 0.85`): strong local match available; pick directly from local DB.
      - `medium` (`0.75–0.85`): verify on the `cap_scale`-normalized contact sheet and cross-check `remote_vi_recommendations`.
@@ -33,22 +34,30 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
 
 3. **Flow B — Search by Intent / Visual Vibe (Local FTS5 + Web Semantic `describe`)**:
    ```bash
-   # Local inventory (instant, ready to use)
-   python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích"
+   # Local inventory (instant, ready to use; supports English & Vietnamese --vibe + --anime-role)
+   python3 scripts/font_db.py search --vibe "chữ tròn dễ thương nét cọ" --anime-role sign_title --canonical-only --min-vi-craft 0.7 --no-allcaps --text "Câu tiếng Việt đích"
    python3 scripts/font_db.py search --mood friendly --cc-tag brush-stroke --crisp-diacritics --no-allcaps
 
    # Web catalog lang=vie (auto-tags installed_locally to prefer installed fonts)
    python3 scripts/typesetting_fonts.py search --describe "hand-painted dry brush strokes energetic" --lang vie --verify-vi
    ```
 
-4. **Flow C — Anime Frame or Sign Crop Only (No Source Font File)**:
+4. **Flow C — Anime Frame / Sign Crop (Offline `fontrec` + `FontDNA-V2`) & Zero-GPU Cross-Script JP→VI (`match-attrs`)**:
    ```bash
    # Full uncropped frame: auto-detect text lines & identify fonts (tags installed_locally)
    python3 scripts/typesetting_fonts.py detect /path/to/frame.png --identify --max-lines 4
 
-   # Cropped text line: match directly against local VI DB (FontDNA-V2) + web identify
-   python3 scripts/font_db.py match-image /path/to/sign_crop.png --remote \
-     --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
+   # Cropped text line: offline fontrec + FontDNA-V2 match (pass --no-fontrec to force FontDNA-only)
+   python3 scripts/font_db.py match-image /path/to/sign_crop.png \
+     --script ja --variant regular --canonical-only --min-vi-craft 0.7 \
+     --remote --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
+
+   # Zero-GPU cross-script JP->VI retrieval from structured attributes or presets
+   python3 scripts/font_db.py match-attrs --preset cute_rounded_jp \
+     --vi-only --no-allcaps --canonical-only --min-vi-craft 0.7 \
+     --text "Câu tiếng Việt đích" --top 12 --contact-sheet /path/to/attrs_match.png --verify-libass
+   python3 scripts/font_db.py match-attrs --attrs '{"class":"brush","weight":"bold","slant":"upright"}' \
+     --vi-only --canonical-only --text "Câu tiếng Việt đích" --verify-libass
    ```
 
 5. **Flow D — Preview, Audit & Download Online Fonts Missing Locally**:
@@ -88,9 +97,23 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
 - **Compensate Height (`\fs`) via `cap_scale` Instead of Distorting `\fscx`**: Factor = `src.cap_scale / cand.cap_scale` (printed as `scale=1.xx` on contact sheets). Keep `\fscx == \fscy` to preserve `O` curves and vertical stems; adjust width subtly with `\fsp` (tracking) if matching legacy sign width.
 - **`Bold`/`Italic` Flags & `collision_warning`**: Always apply `recommended_ass_fn`, `recommended_ass_bold`, and `recommended_ass_italic`. If `collision_warning` fires (shared `nameID 1/16` with an unaccented font), prefer a non-colliding family or attach the exact font file.
 - **Trial Watermarks & Punctuation Traps**: `Trial` fonts (e.g., `LNTH-Arturo Trial`) may embed `"PERSONAL USE ONLY"` watermarks on `!` or punctuation; legacy `UTM`/`SVN` fonts often lack `—` (`U+2014`) or draw a warning box. Always inspect `missing_text_chars` and review the `--verify-libass` contact sheet once before finalizing.
-- **Incremental DB Refresh After Installing New Fonts**:
+- **Local DB Maintenance, Craft Audit & Clone Clustering (After Installing New Fonts)**:
   ```bash
-  python3 scripts/font_db.py index && python3 scripts/font_db.py enrich-cc && python3 scripts/font_db.py embed-dna --vi-only
+  python3 scripts/font_db.py index && python3 scripts/font_db.py enrich-cc
+  python3 scripts/font_db.py embed-dna --vi-only && python3 scripts/font_db.py embed-fontrec --vi-only
+  python3 scripts/font_db.py audit-vi-craft && python3 scripts/font_db.py cluster-clones
+  ```
+- **Colab GPU DB Enrichment Pipeline (Embeddings + VLM Semantic Tags)**:
+  ```bash
+  # 1. Dual neural embeddings (FontDNA-V2 + seproDev/fontrec FP16; add --with-dino for DINOv2)
+  python3 scripts/font_db.py export-specimens --out-dir work/specimens/
+  python3 scripts/colab_bridge.py run embed --mode ephemeral --gpu T4 --dry-run --compact -- --specimens-dir work/specimens/ --out-dir work/embeds/
+  python3 scripts/font_db.py import-embeddings work/embeds/
+
+  # 2. VLM semantic/mood/anime-role enrichment (Qwen3-VL-8B/32B-FP8 or gemini)
+  python3 scripts/font_db.py export-vlm-sheets --out-dir work/vlm_sheets/
+  python3 scripts/colab_bridge.py run font-vlm --mode ephemeral --gpu T4 --dry-run --compact -- --sheets-dir work/vlm_sheets/ --out-jsonl work/vlm_enrichment.jsonl
+  python3 scripts/font_db.py import-vlm-enrichment work/vlm_enrichment.jsonl
   ```
 
 ## From Reference Frame to Candidate Shortlist

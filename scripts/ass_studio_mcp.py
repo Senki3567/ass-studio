@@ -68,12 +68,12 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {
-        "description": "FontDB inspect/search/match-font/match-image and M7.1 Vietnamese font patch/verify/tweak.",
-        "actions": ["inspect", "search", "match_font", "match_image", "vi_patch", "verify", "tweak"],
+        "description": "FontDB inspect/search/match-font/match-image/match-attrs and M7.1 Vietnamese font patch/verify/tweak.",
+        "actions": ["inspect", "search", "match_font", "match_image", "match_attrs", "vi_patch", "verify", "tweak"],
     },
     "ass_colab": {
-        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, cleanplate, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, vector).",
-        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_cleanplate", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_curved_text", "run_param_opt", "run_embed", "run_vector"],
+        "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, cleanplate, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, font_vlm, vector).",
+        "actions": ["status", "start_gpu", "stop", "run_audio", "run_mesh_track", "run_roto", "run_cleanplate", "run_depth_surface", "run_ocr_sr", "run_sign_scan", "run_curved_text", "run_param_opt", "run_embed", "run_font_vlm", "run_vector"],
     },
 }
 
@@ -1154,6 +1154,12 @@ def dispatch_ass_font(
     patched_font: str | None = None,
     remote: bool = False,
     verify_libass: bool = False,
+    attrs_json: str | None = None,
+    preset: str | None = None,
+    canonical_only: bool = False,
+    min_vi_craft: float | None = None,
+    script: str | None = None,
+    anime_role: str | None = None,
     compact: bool = True,
 ) -> str:
     bad = _require_action("ass_font", action)
@@ -1171,6 +1177,12 @@ def dispatch_ass_font(
             argv.extend(["--text", text])
         if style:
             argv.extend(["--style", style])
+        if anime_role:
+            argv.extend(["--anime-role", anime_role])
+        if canonical_only:
+            argv.append("--canonical-only")
+        if min_vi_craft is not None:
+            argv.extend(["--min-vi-craft", str(min_vi_craft)])
         if verify_libass:
             argv.append("--verify-libass")
         return _run_cli("font_db.py", argv, compact=compact, inject_compact_flag=False)
@@ -1180,6 +1192,10 @@ def dispatch_ass_font(
         argv = ["match-font", font_path]
         if text:
             argv.extend(["--text", text])
+        if canonical_only:
+            argv.append("--canonical-only")
+        if min_vi_craft is not None:
+            argv.extend(["--min-vi-craft", str(min_vi_craft)])
         if remote:
             argv.append("--remote")
         if out_sheet:
@@ -1193,8 +1209,33 @@ def dispatch_ass_font(
         argv = ["match-image", image_path]
         if text:
             argv.extend(["--text", text])
+        if script:
+            argv.extend(["--script", script])
+        if canonical_only:
+            argv.append("--canonical-only")
+        if min_vi_craft is not None:
+            argv.extend(["--min-vi-craft", str(min_vi_craft)])
         if remote:
             argv.append("--remote")
+        if out_sheet:
+            argv.extend(["--contact-sheet", out_sheet])
+        if verify_libass:
+            argv.append("--verify-libass")
+        return _run_cli("font_db.py", argv, compact=compact, inject_compact_flag=False)
+    if action == "match_attrs":
+        if not attrs_json and not preset:
+            return _err_json("missing_arg", "attrs_json or preset is required for match_attrs", field_path="$")
+        argv = ["match-attrs"]
+        if attrs_json:
+            argv.extend(["--attrs", attrs_json])
+        if preset:
+            argv.extend(["--preset", preset])
+        if text:
+            argv.extend(["--text", text])
+        if canonical_only:
+            argv.append("--canonical-only")
+        if min_vi_craft is not None:
+            argv.extend(["--min-vi-craft", str(min_vi_craft)])
         if out_sheet:
             argv.extend(["--contact-sheet", out_sheet])
         if verify_libass:
@@ -1282,6 +1323,7 @@ def dispatch_ass_colab(
         "run_curved_text": "curved-text",
         "run_param_opt": "param-opt",
         "run_embed": "embed",
+        "run_font_vlm": "font-vlm",
         "run_vector": "vector",
     }
     worker = worker_map[action]

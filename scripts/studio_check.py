@@ -99,6 +99,52 @@ def _resolve_fontdna_model(skill_root: Path) -> dict:
     }
 
 
+def _resolve_fontrec_model(skill_root: Path) -> dict:
+    manifest_p = skill_root / 'models' / 'fontrec' / 'manifest.json'
+    default_rel = Path('models') / 'fontrec' / 'fontrec_fp16.onnx'
+    rel_path = default_rel
+    if manifest_p.is_file():
+        try:
+            manifest = json.loads(manifest_p.read_text(encoding='utf-8'))
+            raw_rel = manifest.get('cache_relpath')
+            if isinstance(raw_rel, str) and raw_rel.strip():
+                cand_rel = Path(raw_rel.strip())
+                if not cand_rel.is_absolute() and '..' not in cand_rel.parts:
+                    rel_path = cand_rel
+        except (OSError, json.JSONDecodeError):
+            pass
+    env_cache = os.environ.get('ASS_STUDIO_CACHE_DIR', '').strip()
+    if env_cache:
+        cache_dir = Path(env_cache).expanduser()
+    elif os.environ.get('XDG_CACHE_HOME', '').strip():
+        cache_dir = Path(os.environ['XDG_CACHE_HOME'].strip()).expanduser() / 'ass-studio'
+    else:
+        cache_dir = Path.home() / '.cache' / 'ass-studio'
+    cands = []
+    if os.environ.get('ASS_STUDIO_FONTREC_MODEL', '').strip():
+        cands.append(Path(os.environ['ASS_STUDIO_FONTREC_MODEL'].strip()).expanduser())
+    for rel in (rel_path, default_rel):
+        cands.extend([
+            skill_root / rel,
+            cache_dir / rel,
+            Path.home() / '.local' / 'share' / 'ass-studio' / rel,
+        ])
+    for c in cands:
+        if c.is_file():
+            return {
+                'available': True,
+                'path': str(c.resolve()),
+                'manifest_available': manifest_p.is_file(),
+                'manifest_path': str(manifest_p),
+            }
+    return {
+        'available': False,
+        'path': str(cache_dir / rel_path),
+        'manifest_available': manifest_p.is_file(),
+        'manifest_path': str(manifest_p),
+    }
+
+
 def inspect_environment(probe=False):
     skill_root = Path(__file__).resolve().parent.parent
     modules = {}
@@ -132,6 +178,7 @@ def inspect_environment(probe=False):
     ff_info = _check_fontforge_sys(probe=probe)
     font_db_info = _resolve_font_db(skill_root)
     fontdna_info = _resolve_fontdna_model(skill_root)
+    fontrec_info = _resolve_fontrec_model(skill_root)
     onnx_model_ok = bool(fontdna_info['available'])
 
     commands = {name: {'path': shutil.which(name)} for name in
@@ -199,6 +246,7 @@ def inspect_environment(probe=False):
         'font_assets': {
             'font_intel_sqlite': font_db_info,
             'fontdna_onnx': fontdna_info,
+            'fontrec_onnx': fontrec_info,
         },
         'capabilities': {
             'field_edits': True,
