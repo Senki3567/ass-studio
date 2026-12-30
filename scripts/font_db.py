@@ -3104,8 +3104,8 @@ def _fontrec_cache_fingerprint(
                 pass
             try:
                 st_w = os.stat(s + "-wal")
-                wal_mtime_ns = int(st_w.st_mtime_ns)
                 wal_size = int(st_w.st_size)
+                wal_mtime_ns = int(st_w.st_mtime_ns) if wal_size > 0 else 0
             except OSError:
                 pass
 

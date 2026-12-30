@@ -1742,6 +1742,86 @@ class TestFontDbV2(unittest.TestCase):
                 os.chmod(ro_dir, 0o755)
                 conn_ro.close()
 
+    def test_fontrec_fp16_sidecar_cache_wal_empty_mtime_preserved_and_write_invalidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "wal_cache.sqlite"
+            wal_p = Path(str(db_p) + "-wal")
+
+            conn = _make_base_db(db_p)
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+            v1 = np.zeros(512, dtype=np.float32); v1[0] = 1.0
+            v2 = np.zeros(512, dtype=np.float32); v2[1] = 1.0
+            _insert_synthetic_face(
+                conn, "w1:0", family="WalFont", primary_path=str(DEJAVU_SANS),
+                fontrec_emb_latin=v1.astype(np.float16).tobytes(),
+            )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.close()
+
+            # 1. Cold load builds sidecar cache
+            conn1 = sqlite3.connect(str(db_p))
+            mat1, uids1, keys1, hit1 = font_db._load_or_build_fontrec_cache(conn1, db_p)
+            self.assertFalse(hit1)
+            self.assertEqual(mat1.shape, (1, 512))
+            self.assertEqual(uids1, ["w1:0"])
+            self.assertEqual(keys1, ["latin"])
+            conn1.close()
+
+            # 2. Recreate/touch an empty 0-byte -wal file with a future mtime -> must preserve cache hit
+            wal_p.write_bytes(b"")
+            st0 = wal_p.stat()
+            self.assertEqual(st0.st_size, 0)
+            future_ns = st0.st_mtime_ns + 10_000_000_000
+            os.utime(wal_p, ns=(future_ns, future_ns))
+
+            conn2 = sqlite3.connect(str(db_p))
+            fp2 = font_db._fontrec_cache_fingerprint(conn2, db_p)
+            self.assertEqual(fp2[-2:], (0, 0))
+            mat2, _, _, hit2 = font_db._load_or_build_fontrec_cache(conn2, db_p)
+            self.assertTrue(hit2)
+            np.testing.assert_array_equal(mat1, mat2)
+
+            # Also verify cmd_match_image reports fontrec_cache_hit=True on a fresh connection
+            probe = td_p / "probe.png"
+            Image.new("RGB", (120, 40), (255, 255, 255)).save(probe)
+            args = argparse.Namespace(
+                db=str(db_p), image=str(probe), crop=None, rotate=0.0,
+                color=None, color_range=35.0, threshold=None, invert=False,
+                mode="fontrec", script="auto", variant="fp16", no_fontrec=False,
+                vi_only=True, no_allcaps=False, canonical_only=False,
+                min_vi_craft=None, source_root=None, license=None,
+                available_only=False, style=None, remote=False, text=None,
+                top=5, contact_sheet=None, verify_libass=False,
+            )
+            conn2.close()
+            wal_p.write_bytes(b"")
+            os.utime(wal_p, ns=(future_ns + 5_000_000_000, future_ns + 5_000_000_000))
+            with mock.patch.object(font_db, "_embed_image_fontrec", return_value=v1):
+                rc, out = _capture_call(font_db.cmd_match_image, args)
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out)["fontrec_cache_hit"])
+
+            # 3. Real WAL write (wal_size > 0, uncheckpointed UPDATE) must invalidate cache
+            conn3 = sqlite3.connect(str(db_p))
+            conn3.execute("PRAGMA wal_autocheckpoint=0")
+            conn3.execute(
+                "UPDATE faces SET fontrec_emb_latin = ? WHERE face_uid = ?",
+                (v2.astype(np.float16).tobytes(), "w1:0"),
+            )
+            conn3.commit()
+            self.assertTrue(wal_p.is_file())
+            self.assertGreater(wal_p.stat().st_size, 0)
+            fp3 = font_db._fontrec_cache_fingerprint(conn3, db_p)
+            self.assertGreater(fp3[-1], 0)
+            self.assertGreater(fp3[-2], 0)
+            mat3, _, _, hit3 = font_db._load_or_build_fontrec_cache(conn3, db_p)
+            self.assertFalse(hit3)
+            self.assertGreater(float(mat3[0, 1]), 0.99)
+            conn3.close()
+
     def test_match_image_qa_guards_bad_vectors_bad_preproc_and_auto_fallback(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
