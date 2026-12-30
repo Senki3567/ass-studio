@@ -90,6 +90,7 @@ WORKER_REGISTRY: dict[str, dict[str, Any]] = {
         "sibling_deps": ["_common.py", "libass_render.py", "visual_evidence.py", "ass_tools.py", "agent_io.py"],
     },
     "embed": {"rel_path": "colab_embed_worker.py", "default_args": [], "sibling_deps": []},
+    "font-vlm": {"rel_path": "colab_workers/font_vlm_enrich_worker.py", "default_args": [], "sibling_deps": []},
     "vector": {"rel_path": "colab_vector_worker.py", "default_args": [], "sibling_deps": ["_common.py", "craft_bridge.py", "libass_render.py"]},
     "cleanplate": {"rel_path": "colab_workers/cleanplate_mask_worker.py", "default_args": [], "sibling_deps": ["_common.py", "agent_io.py"]},
 }
@@ -118,6 +119,10 @@ BRIDGE_SCHEMAS: dict[str, dict[str, Any]] = {
         "workers": sorted(WORKER_REGISTRY.keys()),
         "optional_flags": ["--mode", "--gpu", "--session", "--drive-cache", "--upload", "--download", "--dry-run", "--compact"],
         "minimal_example": "python3 scripts/colab_bridge.py run mesh-track --mode ephemeral --gpu T4 --dry-run -- --frames-dir frames/ --roi 10,10,100,50 --out-dir mesh_out/",
+        "examples": {
+            "embed": "python3 scripts/colab_bridge.py run embed --mode ephemeral --gpu T4 --dry-run -- specimens.zip embeddings.npz",
+            "font-vlm": "python3 scripts/colab_bridge.py run font-vlm --mode ephemeral --gpu L4 --dry-run -- vlm_sheets.zip vlm_enrichment.jsonl --backend transformers --model Qwen/Qwen3-VL-8B-Instruct --resume",
+        },
     },
 }
 
