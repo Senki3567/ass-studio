@@ -40,9 +40,13 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
 
 4. **Flow C — Anime Frame / Sign Crop (Offline `fontrec` + `FontDNA-V2`) & Zero-GPU Cross-Script JP→VI (`match-attrs`)**:
    ```bash
-   # Cropped text line: offline fontrec + FontDNA-V2 match (pass --no-fontrec to force FontDNA-only)
+   # Clean image-identify workflow: crop + deskew + RGB color-key isolation + pure fontrec (zero cv2)
+   # Preprocessing: --crop X,Y,W,H | --rotate DEG | --color #RRGGBB --color-range 35 | --threshold T | --invert
+   # Modes: --mode auto (hybrid w/ cv2, auto-fallback to fontrec if cv2 absent) | fontrec (pure cosine, scoring_mode="fontrec_only") | hybrid
+   # Multi-key scripts: --script auto|all|vi|latin|ja|ko|zh|cyrillic (max-pools face_fontrec_keys -> matched_script_key; <10ms via .fontrec.fp16.npy cache)
    python3 scripts/font_db.py match-image /path/to/sign_crop.png \
-     --script ja --variant fp16 --canonical-only --min-vi-craft 0.7 \
+     --crop 10,20,300,80 --rotate -3.5 --color "#FFFFFF" --color-range 35 \
+     --mode fontrec --script auto --canonical-only --min-vi-craft 0.7 \
      --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
 
    # 100% full-DB partial-slot silhouette search (zero-GPU, zero-cv2, works even if external drive is unmounted;
@@ -58,6 +62,8 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
    python3 scripts/font_db.py match-attrs --attrs '{"class":"brush","weight":"bold","slant":"upright"}' \
      --vi-only --canonical-only --text "Câu tiếng Việt đích" --verify-libass
    ```
+   - **Same-Script vs. Cross-Script Caveat**: `match-image` (`fontrec` multi-key max-pooling over `face_fontrec_keys`, using `x_height`-normalized pangrams per script) is built for **same-script** identification (e.g., Latin/VI sign crop → VI fonts, or JP sign crop → JP fonts via `--script ja`). For **cross-script JP→VI** replacement (matching a Japanese anime sign's weight/vibe/anatomy to a Vietnamese font), use `match-attrs` (`--preset` / `--attrs`) instead of comparing JP glyph vectors directly against Latin/VI vectors.
+   - **Sidecar Cache**: `match-image` auto-builds `<db_stem>.fontrec.fp16.npy` + `<db_stem>.fontrec.meta.json` (invalidated automatically via DB fingerprint; graceful SQLite fallback for `:memory:` or read-only directories) and reports `fontrec_cache_hit` + `matched_script_key` in JSON output.
 
 5. **Flow E — Must Keep Original Font Missing Vietnamese (2-Tier: Automated Draft → Interactive Refinement)**:
    - **Tier E1 — Automated Draft Patching (`font_vi_patch.py` M7.1 inside `ass-studio`)**:
@@ -84,7 +90,7 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
 - **Local DB Maintenance, Craft Audit & Clone Clustering (After Installing New Fonts)**:
   ```bash
   python3 scripts/font_db.py index && python3 scripts/font_db.py enrich-cc
-  python3 scripts/font_db.py embed-dna --vi-only && python3 scripts/font_db.py embed-fontrec --vi-only
+  python3 scripts/font_db.py embed-dna --vi-only && python3 scripts/font_db.py embed-fontrec --scripts auto --vi-only
   python3 scripts/font_db.py audit-vi-craft && python3 scripts/font_db.py cluster-clones
   ```
 - **Colab GPU DB Enrichment Pipeline (Embeddings + VLM Semantic Tags)**:

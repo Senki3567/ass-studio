@@ -257,12 +257,13 @@ python3 scripts/object_clip.py qa --masks /path/to/masks.json --out-dir /path/to
 ### C.4 Font Intelligence, 2-Tier Vietnamese Localization (M7.1) & Cel-Ink
 
 ```bash
-# Local DB + FontDNA-V2 / fontrec (manifest lazy-download; all support --schema --compact)
+# Local DB + FontDNA-V2 / fontrec (manifest lazy-download; auto float16 sidecar cache `<db_stem>.fontrec.fp16.npy` + `.fontrec.meta.json` for <10ms search; all support --schema --compact)
 python3 scripts/font_db.py inspect /path/to/font_or_family --compact
 python3 scripts/font_db.py embed-dna --vi-only --download-model --compact
+python3 scripts/font_db.py embed-fontrec --scripts auto --vi-only --compact
 python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --contact-sheet /path/to/compare.png --verify-libass --compact
 python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích" --compact
-python3 scripts/font_db.py match-image /path/to/sign_crop.png --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact
+python3 scripts/font_db.py match-image /path/to/sign_crop.png --crop 10,20,300,80 --rotate -3.5 --color "#FFFFFF" --color-range 35 --threshold 128 --invert --mode fontrec --script auto --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact
 python3 scripts/font_db.py match-glyphs --glyph G=/path/to/g_G.png --glyph ế=/path/to/g_e.png --strip-diacritics --canonical-only --compact
 
 # Tier 1 (batch VI patching) & Tier 2 (interactive refinement) + Cel-Ink + Subset/ASS2TTF
