@@ -263,6 +263,7 @@ python3 scripts/font_db.py embed-dna --vi-only --download-model --compact
 python3 scripts/font_db.py match-font /path/to/orig.ttf --text "Câu tiếng Việt đích" --contact-sheet /path/to/compare.png --verify-libass --compact
 python3 scripts/font_db.py search --vibe "playful bubbly rounded cartoon" --no-allcaps --text "Câu tiếng Việt đích" --compact
 python3 scripts/font_db.py match-image /path/to/sign_crop.png --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass --compact
+python3 scripts/font_db.py match-glyphs --glyph G=/path/to/g_G.png --glyph ế=/path/to/g_e.png --strip-diacritics --canonical-only --compact
 
 # Tier 1 (batch VI patching) & Tier 2 (interactive refinement) + Cel-Ink + Subset/ASS2TTF
 python3 scripts/font_vi_patch.py --list-profiles --compact

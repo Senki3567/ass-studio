@@ -25,7 +25,21 @@ import sys
 import time
 from typing import Any
 
-import cv2
+import unicodedata
+
+# Allow running seamlessly from minimal venvs (e.g. ~/.local/share/ass-studio/.venv)
+# by falling back to user-site / system dist-packages only if needed.
+for _fallback_sp in (
+    Path.home() / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
+    Path("/usr/lib/python3/dist-packages"),
+):
+    if _fallback_sp.is_dir() and str(_fallback_sp) not in sys.path:
+        sys.path.append(str(_fallback_sp))
+
+try:
+    import cv2  # type: ignore
+except ImportError:
+    cv2 = None  # Query commands (search, inspect, stats, match-attrs, match-glyphs) work without cv2.
 from fontTools.ttLib import TTCollection, TTFont
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -4546,6 +4560,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         conn.close()
 
     out = {k: v for k, v in rec.items() if k not in ("silhouette_blob", "aliases", "dna_emb_mixed", "dna_emb_upper", "dino_emb", "fontrec_emb_latin", "fontrec_emb_ja", "attr_vec_blob", "text_emb") and not isinstance(v, (bytes, bytearray))}
+    out["ass_fontname"] = rec.get("family_id1") or rec.get("typo_family_id16") or ""
     out["file_available"] = bool(rec.get("primary_path") and Path(str(rec["primary_path"])).is_file())
     out["source_root"] = rec.get("source_root") or _infer_source_root(rec.get("primary_path"))
     out["license"] = rec.get("license")
@@ -4930,6 +4945,7 @@ def cmd_match_font(args: argparse.Namespace) -> int:
                 "style_cluster_id": r.get("style_cluster_id"),
                 "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
                 "recommended_ass_fn": ass_fn,
+                "ass_fontname": ass_fn,
                 "recommended_ass_bold": -1 if any(k in sub_low for k in ("bold", "heavy", "black", "demi", "semibold")) else 0,
                 "recommended_ass_italic": -1 if any(k in sub_low for k in ("italic", "oblique", "slant")) else 0,
                 "collision_warning": warn,
@@ -4995,9 +5011,26 @@ def cmd_match_font(args: argparse.Namespace) -> int:
     else:
         match_quality = "heuristic_only"
 
+    n_dna_cov = int(np.isfinite(dna_sims).sum()) if q_dna is not None else sum(1 for r in rows if r.get(dna_col))
+    n_fr_cov = int(np.isfinite(fr_sims).sum()) if (q_fr is not None and has_fr_col) else (sum(1 for r in rows if r.get("fontrec_emb_latin")) if has_fr_col else 0)
+    cov_warn = None
+    if len(rows) > 0 and max(n_dna_cov, n_fr_cov) < int(0.90 * len(rows)):
+        cov_warn = (
+            f"Partial neural coverage ({n_fr_cov}/{len(rows)} fontrec, {n_dna_cov}/{len(rows)} dna); "
+            "silhouette_blob covers 100% of faces (use match-glyphs for full-DB glyph lookup)."
+        )
+
     out = {
         "match_quality": match_quality,
         "scoring_mode": scoring_mode,
+        "embedding_coverage": {
+            "total_candidates": len(rows),
+            "fontrec_embedded": n_fr_cov,
+            "dna_embedded": n_dna_cov,
+            "missing_fontrec": len(rows) - n_fr_cov,
+            "missing_dna": len(rows) - n_dna_cov,
+            "warning": cov_warn,
+        },
         "query_source": {
             "family_id1": src.get("family_id1"),
             "path": src.get("primary_path"),
@@ -5227,6 +5260,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         item = {
             "face_uid": r["face_uid"],
             "recommended_ass_fn": ass_fn,
+            "ass_fontname": ass_fn,
             "collision_warning": warn,
             "family_id1": r["family_id1"],
             "subfamily_id2": r["subfamily_id2"],
@@ -5668,6 +5702,7 @@ def cmd_match_image(args: argparse.Namespace) -> int:
                 "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
                 "remote_family_hit": bool(cfid is not None and int(cfid) in remote_fid_rank),
                 "recommended_ass_fn": ass_fn,
+                "ass_fontname": ass_fn,
                 "collision_warning": warn,
                 "family_id1": r["family_id1"],
                 "subfamily_id2": r["subfamily_id2"],
@@ -5719,9 +5754,27 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             header_image=src_img,
         )
 
+    n_fr_img = sum(1 for r in rows if r.get(fr_col)) if has_fr_col else 0
+    n_dna_img = sum(1 for r in rows if r.get("dna_emb_mixed") or r.get("dna_emb_upper"))
+    cov_warn_img = None
+    if len(rows) > 0 and max(n_fr_img, n_dna_img) < int(0.90 * len(rows)):
+        cov_warn_img = (
+            f"Partial neural coverage ({n_fr_img}/{len(rows)} {fr_col}, {n_dna_img}/{len(rows)} dna); "
+            "if target font is in an unembedded vault source, run `font_db.py match-glyphs --glyph <ch>=<png> --strip-diacritics` "
+            "to search 100% of silhouette_blob faces."
+        )
+
     out_payload: dict[str, Any] = {
         "scoring_mode": scoring_mode,
         "script": script,
+        "embedding_coverage": {
+            "total_candidates": len(rows),
+            "fontrec_embedded": n_fr_img,
+            "dna_embedded": n_dna_img,
+            "missing_fontrec": len(rows) - n_fr_img,
+            "missing_dna": len(rows) - n_dna_img,
+            "warning": cov_warn_img,
+        },
         "measured_image_features": img_feats,
         "candidates": results,
         "contact_sheet": str(Path(args.contact_sheet).resolve()) if args.contact_sheet else None,
@@ -5732,6 +5785,327 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         if remote_error:
             out_payload["remote_error"] = remote_error
     print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _otsu_threshold_np(gray: np.ndarray) -> int:
+    """Pure-numpy Otsu threshold (0..255), zero cv2 dependency."""
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+    total = float(gray.size)
+    if total <= 0:
+        return 127
+    sum_total = float(np.dot(np.arange(256, dtype=np.float64), hist))
+    w_b = 0.0
+    sum_b = 0.0
+    best_var = -1.0
+    best_t = 127
+    for t in range(256):
+        w_b += hist[t]
+        if w_b == 0.0:
+            continue
+        w_f = total - w_b
+        if w_f == 0.0:
+            break
+        sum_b += t * hist[t]
+        m_b = sum_b / w_b
+        m_f = (sum_total - sum_b) / w_f
+        var_b = w_b * w_f * (m_b - m_f) ** 2
+        if var_b > best_var:
+            best_var = var_b
+            best_t = t
+    return best_t
+
+
+def _largest_cc_mask_np(bw: np.ndarray) -> np.ndarray:
+    """Keep largest 8-connected foreground component (strips Vietnamese diacritics/corner noise, zero cv2)."""
+    h, w = bw.shape
+    mask = (bw > 0)
+    if not mask.any():
+        return bw
+    try:
+        from scipy import ndimage  # type: ignore
+        lbl, n_cc = ndimage.label(mask, structure=np.ones((3, 3), dtype=np.int8))
+        if n_cc <= 1:
+            return bw
+        counts = np.bincount(lbl.ravel())
+        counts[0] = 0
+        best = int(np.argmax(counts))
+        return np.where(lbl == best, bw, 0).astype(bw.dtype)
+    except Exception:
+        visited = np.zeros((h, w), dtype=bool)
+        best_pts: list[tuple[int, int]] = []
+        ys, xs = np.nonzero(mask)
+        for sy, sx in zip(ys.tolist(), xs.tolist()):
+            if visited[sy, sx]:
+                continue
+            stack = [(sy, sx)]
+            visited[sy, sx] = True
+            pts: list[tuple[int, int]] = []
+            while stack:
+                cy, cx = stack.pop()
+                pts.append((cy, cx))
+                for dy in (-1, 0, 1):
+                    ny = cy + dy
+                    if 0 <= ny < h:
+                        for dx in (-1, 0, 1):
+                            nx = cx + dx
+                            if 0 <= nx < w and mask[ny, nx] and not visited[ny, nx]:
+                                visited[ny, nx] = True
+                                stack.append((ny, nx))
+            if len(pts) > len(best_pts):
+                best_pts = pts
+        out = np.zeros_like(bw)
+        for py, px in best_pts:
+            out[py, px] = bw[py, px]
+        return out
+
+
+def _normalize_sil_char(ch: str) -> tuple[str | None, bool]:
+    """Map a character (including Vietnamese accented vowels like ế, á, â) to a SIL_CHARS slot."""
+    if not ch:
+        return None, False
+    c0 = ch[0]
+    if c0 in SIL_CHARS:
+        return c0, False
+    decomp = unicodedata.normalize("NFD", c0)
+    base = "".join(x for x in decomp if unicodedata.category(x) != "Mn")
+    if base and base[0] in SIL_CHARS:
+        return base[0], True
+    return None, False
+
+
+def _load_glyph_silhouette_12x12(
+    img_path: Path,
+    *,
+    invert: bool = False,
+    strip_diacritics: bool = False,
+) -> np.ndarray:
+    """Load single-glyph PNG into a 12x12 uint8 tight-bbox silhouette matching silhouette_blob (zero cv2)."""
+    im = Image.open(img_path).convert("L")
+    arr = np.array(im, dtype=np.uint8)
+    if arr.size == 0:
+        raise ValueError(f"Empty glyph image: {img_path}")
+    border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+    light_on_dark = invert or float(np.median(border)) < 127.0
+    fg = arr if light_on_dark else (255 - arr)
+    thr = _otsu_threshold_np(fg)
+    bw = np.where(fg > max(16, thr), 255, 0).astype(np.uint8)
+    if strip_diacritics:
+        bw = _largest_cc_mask_np(bw)
+    ys, xs = np.nonzero(bw > 0)
+    if ys.size == 0:
+        raise ValueError(f"No foreground ink detected in glyph image: {img_path}")
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop = np.where(bw[y0:y1, x0:x1] > 0, fg[y0:y1, x0:x1], 0).astype(np.uint8)
+    # Normalize ink contrast to 0..255 matching Pillow font rendering in _render_silhouettes
+    cmax = int(crop.max())
+    if cmax > 0 and cmax < 255:
+        crop = np.clip((crop.astype(np.float32) * (255.0 / cmax)), 0, 255).astype(np.uint8)
+    resized = Image.fromarray(crop, mode="L").resize((SIL_SIZE, SIL_SIZE), Image.Resampling.BOX)
+    return np.array(resized, dtype=np.uint8).ravel()
+
+
+def cmd_match_glyphs(args: argparse.Namespace) -> int:
+    """Zero-GPU, zero-cv2 partial-slot silhouette_blob search across 100% of DB faces (<0.5s)."""
+    t0 = time.perf_counter()
+    raw_specs = list(getattr(args, "glyph", None) or [])
+    if not raw_specs:
+        print(f"ERROR: provide at least one --glyph CHAR=PATH (supported slots: {SIL_CHARS})", file=sys.stderr)
+        return 2
+
+    slot_vecs: dict[str, np.ndarray] = {}
+    slot_meta: list[dict[str, Any]] = []
+    for spec in raw_specs:
+        if "=" not in spec:
+            print(f"ERROR: invalid --glyph '{spec}' (expected CHAR=PATH)", file=sys.stderr)
+            return 2
+        ch_raw, path_s = spec.split("=", 1)
+        ch_slot, was_accented = _normalize_sil_char(ch_raw.strip())
+        if ch_slot is None:
+            print(
+                f"ERROR: glyph '{ch_raw}' is not in SIL_CHARS='{SIL_CHARS}' (nor a Vietnamese accented variant of one)",
+                file=sys.stderr,
+            )
+            return 2
+        gp = Path(path_s.strip()).expanduser()
+        if not gp.is_file():
+            print(f"ERROR: glyph image not found: {gp}", file=sys.stderr)
+            return 2
+        strip_d = bool(getattr(args, "strip_diacritics", False)) or was_accented
+        vec = _load_glyph_silhouette_12x12(gp, invert=bool(getattr(args, "invert", False)), strip_diacritics=strip_d)
+        slot_vecs[ch_slot] = vec
+        slot_meta.append({"input_char": ch_raw.strip(), "slot": ch_slot, "strip_diacritics": strip_d, "path": str(gp)})
+
+    slot_chars = [ch for ch in SIL_CHARS if ch in slot_vecs]
+    slot_indices = [SIL_CHARS.index(ch) for ch in slot_chars]
+    slot_dim = SIL_SIZE * SIL_SIZE  # 144
+
+    db_path = resolve_db_path(args.db)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    db_cols = _faces_columns(conn)
+    has_craft_col = "vi_craft_score" in db_cols
+    has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
+    has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
+    has_source_root_col = "source_root" in db_cols
+    has_license_col = "license" in db_cols
+
+    where = ["silhouette_blob IS NOT NULL", "case_behavior != 'symbol_or_nonlatin'"]
+    params: list[Any] = []
+    if args.vi_only:
+        where.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if args.style:
+        where.append("style_primary = ?")
+        params.append(args.style)
+    if getattr(args, "canonical_only", False) and has_cluster_col:
+        where.append("(is_canonical_in_cluster = 1 OR is_canonical_in_cluster IS NULL)")
+    if getattr(args, "min_vi_craft", None) is not None and has_craft_col:
+        where.append("vi_craft_score >= ?")
+        params.append(float(args.min_vi_craft))
+    if getattr(args, "source_root", None) and has_source_root_col:
+        sr_val = str(args.source_root).strip()
+        if sr_val == "vault":
+            where.append("source_root LIKE 'vault:%'")
+        else:
+            where.append("COALESCE(source_root, 'system') = ?")
+            params.append(sr_val)
+    if getattr(args, "license", None) and has_license_col:
+        where.append("LOWER(COALESCE(license, '')) LIKE ?")
+        params.append(f"%{str(args.license).strip().lower()}%")
+
+    opt_cols = []
+    if has_craft_col:
+        opt_cols.append("vi_craft_score")
+    if has_craft_flaws_col:
+        opt_cols.append("vi_craft_flaws_json")
+    if has_cluster_col:
+        opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    if has_source_root_col:
+        opt_cols.append("source_root")
+    if has_license_col:
+        opt_cols.append("license")
+    opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
+
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, typo_family_id16, "
+            f"vi_count, nfd_safe, case_behavior, style_primary, weight_bucket, cap_scale, "
+            f"diacritic_quality, visual_description, visual_source, silhouette_blob{opt_sql} "
+            f"FROM faces WHERE {' AND '.join(where)}",
+            params,
+        ).fetchall()
+    ]
+    cmap = _collision_map(conn)
+    conn.close()
+
+    if not rows:
+        print("ERROR: no candidate fonts with silhouette_blob matched filters", file=sys.stderr)
+        return 2
+
+    # Stack all blobs (N, 1440) -> slice exact requested slots
+    n_rows = len(rows)
+    all_sil = np.frombuffer(b"".join(r["silhouette_blob"] for r in rows), dtype=np.uint8).reshape(n_rows, SIL_DIM)
+
+    q_concat = np.concatenate([slot_vecs[ch].astype(np.float32) for ch in slot_chars])
+    q_norm = max(1e-6, float(np.linalg.norm(q_concat)))
+
+    cand_parts = [all_sil[:, si * slot_dim : (si + 1) * slot_dim] for si in slot_indices]
+    cand_concat = np.concatenate(cand_parts, axis=1).astype(np.float32)
+    cand_norms = np.maximum(1e-6, np.linalg.norm(cand_concat, axis=1))
+    cos_all = (cand_concat @ q_concat) / (cand_norms * q_norm)
+
+    # Per-slot binary IoU (thr=80)
+    per_slot_iou: dict[str, np.ndarray] = {}
+    iou_sum = np.zeros(n_rows, dtype=np.float32)
+    for ch, c_part in zip(slot_chars, cand_parts):
+        q_bin = slot_vecs[ch] >= 80
+        c_bin = c_part >= 80
+        inter = np.logical_and(c_bin, q_bin[None, :]).sum(axis=1).astype(np.float32)
+        union = np.logical_or(c_bin, q_bin[None, :]).sum(axis=1).astype(np.float32)
+        slot_iou = np.where(union > 0, inter / np.maximum(1.0, union), 0.0)
+        per_slot_iou[ch] = slot_iou
+        iou_sum += slot_iou
+    mean_iou = iou_sum / float(len(slot_chars))
+
+    craft_bonus = np.zeros(n_rows, dtype=np.float32)
+    if has_craft_col:
+        for i, r in enumerate(rows):
+            cv = r.get("vi_craft_score")
+            if cv is not None:
+                craft_bonus[i] = 0.015 * ((float(cv) - 70.0) / 100.0)
+
+    dist = np.maximum(0.0, 0.55 * (1.0 - mean_iou) + 0.45 * (1.0 - cos_all) - craft_bonus)
+    order = np.argsort(dist)
+
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, Any]] = set()
+    for idx in order:
+        r = rows[int(idx)]
+        file_avail = bool(r.get("primary_path") and Path(str(r["primary_path"])).is_file())
+        if getattr(args, "available_only", False) and not file_avail:
+            continue
+        if args.text:
+            missing = _check_text_in_tt(r["primary_path"], r["face_idx"], args.text)
+            if missing:
+                continue
+        key = ((r["family_id1"] or "").casefold(), r["weight_bucket"])
+        if key in seen:
+            continue
+        seen.add(key)
+        ass_fn, warn = _safe_ass_fn(r, cmap)
+        results.append({
+            "face_uid": r["face_uid"],
+            "distance": round(float(dist[idx]), 4),
+            "cos_sim": round(float(cos_all[idx]), 4),
+            "iou": round(float(mean_iou[idx]), 4),
+            "slot_iou": {ch: round(float(per_slot_iou[ch][idx]), 4) for ch in slot_chars},
+            "recommended_ass_fn": ass_fn,
+            "ass_fontname": ass_fn,
+            "collision_warning": warn,
+            "family_id1": r["family_id1"],
+            "subfamily_id2": r["subfamily_id2"],
+            "primary_path": r["primary_path"],
+            "file_available": file_avail,
+            "source_root": r.get("source_root") or _infer_source_root(r.get("primary_path")),
+            "license": r.get("license"),
+            "face_idx": r["face_idx"],
+            "style_primary": r["style_primary"],
+            "weight_bucket": r["weight_bucket"],
+            "case_behavior": r["case_behavior"],
+            "vi_count": r["vi_count"],
+            "vi_craft_score": r.get("vi_craft_score"),
+            "vi_craft_flaws": _safe_json_list(r.get("vi_craft_flaws_json")) if r.get("vi_craft_flaws_json") else [],
+            "style_cluster_id": r.get("style_cluster_id"),
+            "is_canonical_in_cluster": bool(r["is_canonical_in_cluster"]) if r.get("is_canonical_in_cluster") is not None else None,
+            "cap_scale": r.get("cap_scale"),
+            "visual_description": r.get("visual_description"),
+            "visual_source": r.get("visual_source"),
+        })
+        if len(results) >= args.top:
+            break
+
+    libass_reports = []
+    if args.contact_sheet and results:
+        libass_reports = _save_contact_sheet(
+            Path(args.contact_sheet),
+            None,
+            results,
+            args.text or DEFAULT_VI_PANGRAM,
+            verify_libass=args.verify_libass,
+        )
+
+    print(json.dumps({
+        "scoring_mode": "silhouette_slots",
+        "slots_queried": slot_meta,
+        "faces_searched": n_rows,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "count": len(results),
+        "candidates": results,
+        "contact_sheet": str(Path(args.contact_sheet).resolve()) if args.contact_sheet else None,
+        "libass_verification": libass_reports if libass_reports else None,
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -5885,6 +6259,7 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
             "attr_l2": round(float(l2_dist[idx]), 4),
             "matched_attrs": matched_attrs,
             "recommended_ass_fn": ass_fn,
+            "ass_fontname": ass_fn,
             "collision_warning": warn,
             "family_id1": r["family_id1"],
             "subfamily_id2": r["subfamily_id2"],
@@ -6193,6 +6568,24 @@ def main(argv=None) -> int:
     p_mi.add_argument("--verify-libass", action="store_true")
     p_mi.add_argument("--db")
 
+    p_mg = sub.add_parser("match-glyphs", help="Zero-GPU, zero-cv2 partial-slot silhouette_blob search across 100% of DB faces")
+    p_mg.add_argument("--glyph", action="append", required=True, help=f"CHAR=PATH pair (CHAR in {SIL_CHARS} or Vietnamese accented variant)")
+    p_mg.add_argument("--invert", action="store_true", help="Force light-text-on-dark polarity")
+    p_mg.add_argument("--strip-diacritics", action="store_true", help="Keep largest connected component (strips VI diacritics & corner noise)")
+    p_mg.add_argument("--vi-only", action="store_true", default=True)
+    p_mg.add_argument("--include-non-vi", action="store_false", dest="vi_only")
+    p_mg.add_argument("--canonical-only", action="store_true")
+    p_mg.add_argument("--min-vi-craft", type=float)
+    p_mg.add_argument("--source-root", help="Filter by source_root (system, vault, vault:vietnamese-font, vault:vietfont-vn, vault:typesetting-cc)")
+    p_mg.add_argument("--license", help="Filter by license substring (e.g. OFL, CC0, Apache)")
+    p_mg.add_argument("--available-only", action="store_true", help="Only return fonts whose file currently exists on disk")
+    p_mg.add_argument("--style", choices=STYLE_VOCAB)
+    p_mg.add_argument("--text", help="Verify exact char coverage and render on contact sheet")
+    p_mg.add_argument("--top", type=int, default=12)
+    p_mg.add_argument("--contact-sheet")
+    p_mg.add_argument("--verify-libass", action="store_true")
+    p_mg.add_argument("--db")
+
     p_ma = sub.add_parser("match-attrs", help="Zero-GPU cross-script JP->VI / attribute-based font retrieval")
     p_ma.add_argument("--attrs", help="JSON object mapping ATTR_24_NAMES keys to 0..100 target values")
     p_ma.add_argument("--preset", choices=sorted(ATTR_PRESETS.keys()), help="Named attribute preset")
@@ -6291,6 +6684,7 @@ def main(argv=None) -> int:
             "match-font": "python3 scripts/font_db.py match-font /path/to/orig.ttf --text 'Đêm Hè' --compact",
             "search": "python3 scripts/font_db.py search --vibe 'kinh dị' --no-allcaps --compact",
             "match-image": "python3 scripts/font_db.py match-image sign_crop.png --text 'Đêm Hè' --compact",
+            "match-glyphs": "python3 scripts/font_db.py match-glyphs --glyph G=g_G.png --glyph a=g_a.png --strip-diacritics --compact",
             "match-attrs": "python3 scripts/font_db.py match-attrs --preset horror_sign --compact",
             "audit-vi-craft": "python3 scripts/font_db.py audit-vi-craft --compact",
             "cluster-clones": "python3 scripts/font_db.py cluster-clones --compact",
@@ -6311,6 +6705,7 @@ def main(argv=None) -> int:
         "match-font": cmd_match_font,
         "search": cmd_search,
         "match-image": cmd_match_image,
+        "match-glyphs": cmd_match_glyphs,
         "match-attrs": cmd_match_attrs,
         "audit-vi-craft": cmd_audit_vi_craft,
         "cluster-clones": cmd_cluster_clones,

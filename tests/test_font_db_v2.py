@@ -1329,6 +1329,58 @@ class TestFontDbV2(unittest.TestCase):
             self.assertEqual(res["scoring_mode"], "fontrec_morph")
             self.assertEqual(res["candidates"][0]["family_id1"], "RealVaultMatch")
             self.assertIsNotNone(res["candidates"][0]["fontrec_sim"])
+            self.assertEqual(res["candidates"][0]["ass_fontname"], "RealVaultMatch")
+            self.assertIn("embedding_coverage", res)
+            self.assertEqual(res["embedding_coverage"]["missing_fontrec"], 12)
+            self.assertIsNotNone(res["embedding_coverage"]["warning"])
+
+    def test_match_glyphs_accented_strip_and_zero_cv2(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "glyphs.sqlite"
+            conn = _make_base_db(db_p)
+
+            # Build real 12x12 silhouette for DEJAVU_SANS and a distinct one for DEJAVU_SERIF
+            f_sans = font_db._extract_from_external_font(DEJAVU_SANS, 0)
+            f_serif = font_db._extract_from_external_font(DEJAVU_SERIF, 0)
+            _insert_synthetic_face(
+                conn, "sans_g:0", family="DejaSansTarget", primary_path=str(DEJAVU_SANS),
+                silhouette_blob=f_sans["silhouette_blob"], vi_craft_score=90.0,
+            )
+            _insert_synthetic_face(
+                conn, "serif_g:0", family="DejaSerifOther", primary_path=str(DEJAVU_SERIF),
+                silhouette_blob=f_serif["silhouette_blob"], vi_craft_score=90.0,
+            )
+            conn.commit()
+            conn.close()
+
+            # Render Vietnamese accented 'ế' from DEJAVU_SANS (auto-maps to slot 'e' + largest-CC strips diacritics)
+            ft = ImageFont.truetype(str(DEJAVU_SANS), 96)
+            g_e = td_p / "glyph_e_hat.png"
+            im_e = Image.new("L", (160, 180), 255)
+            ImageDraw.Draw(im_e).text((30, 30), "ế", fill=0, font=ft)
+            im_e.save(g_e)
+
+            g_g = td_p / "glyph_G.png"
+            im_g = Image.new("L", (160, 180), 255)
+            ImageDraw.Draw(im_g).text((30, 30), "G", fill=0, font=ft)
+            im_g.save(g_g)
+
+            args = argparse.Namespace(
+                db=str(db_p), glyph=[f"ế={g_e}", f"G={g_g}"], invert=False, strip_diacritics=True,
+                vi_only=True, canonical_only=False, min_vi_craft=None, source_root=None,
+                license=None, available_only=False, style=None, text=None, top=5,
+                contact_sheet=None, verify_libass=False,
+            )
+            with mock.patch.object(font_db, "cv2", None):
+                rc, out = _capture_call(font_db.cmd_match_glyphs, args)
+            self.assertEqual(rc, 0)
+            res = json.loads(out)
+            self.assertEqual(res["scoring_mode"], "silhouette_slots")
+            self.assertEqual(res["faces_searched"], 2)
+            self.assertEqual(res["candidates"][0]["family_id1"], "DejaSansTarget")
+            self.assertEqual(res["candidates"][0]["ass_fontname"], "DejaSansTarget")
+            self.assertGreater(res["candidates"][0]["iou"], 0.70)
 
 
 if __name__ == "__main__":

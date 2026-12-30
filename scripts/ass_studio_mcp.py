@@ -67,8 +67,8 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "actions": ["probe", "fit_curve", "compile", "quad3d", "track", "shape_ops", "envelope_warp", "tps_warp", "per_char_warp", "fold_shading", "surface_warp", "object_clip", "craft_bridge", "craft_recipe", "sdf_matcap"],
     },
     "ass_font": {
-        "description": "FontDB inspect/search/match-font/match-image/match-attrs and M7.1 Vietnamese font patch/verify/tweak.",
-        "actions": ["inspect", "search", "match_font", "match_image", "match_attrs", "vi_patch", "verify", "tweak"],
+        "description": "FontDB inspect/search/match-font/match-image/match-glyphs/match-attrs and M7.1 Vietnamese font patch/verify/tweak.",
+        "actions": ["inspect", "search", "match_font", "match_image", "match_glyphs", "match_attrs", "vi_patch", "verify", "tweak"],
     },
     "ass_colab": {
         "description": "Quota-aware Google Colab GPU/CPU offload (status, start_gpu, stop, audio, mesh_track, roto, cleanplate, depth_surface, ocr_sr, sign_scan, curved_text, param_opt, embed, font_vlm, vector).",
@@ -1199,6 +1199,22 @@ def dispatch_ass_font(
             argv.extend(["--min-vi-craft", str(min_vi_craft)])
         if remote:
             argv.append("--remote")
+        if out_sheet:
+            argv.extend(["--contact-sheet", out_sheet])
+        if verify_libass:
+            argv.append("--verify-libass")
+        return _run_cli("font_db.py", argv, compact=compact, inject_compact_flag=False)
+    if action == "match_glyphs":
+        glyph_args = list(extra_args or [])
+        if not glyph_args:
+            return _err_json("missing_arg", "extra_args with --glyph CHAR=PATH is required for match_glyphs", field_path="$.extra_args")
+        argv = ["match-glyphs", *glyph_args]
+        if text:
+            argv.extend(["--text", text])
+        if canonical_only:
+            argv.append("--canonical-only")
+        if min_vi_craft is not None:
+            argv.extend(["--min-vi-craft", str(min_vi_craft)])
         if out_sheet:
             argv.extend(["--contact-sheet", out_sheet])
         if verify_libass:

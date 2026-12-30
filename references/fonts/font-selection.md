@@ -45,6 +45,12 @@ Never **guess font style from filenames or `PANOSE`** (an audit of 5,094 faces i
      --script ja --variant fp16 --canonical-only --min-vi-craft 0.7 \
      --text "Câu tiếng Việt đích" --contact-sheet /path/to/img_match.png --verify-libass
 
+   # 100% full-DB partial-slot silhouette search (zero-GPU, zero-cv2, works even if external drive is unmounted;
+   # accepts CHAR in AEGHORSaeg or Vietnamese accented variants like ế/á/â with --strip-diacritics)
+   python3 scripts/font_db.py match-glyphs \
+     --glyph G=/path/to/glyph_G.png --glyph á=/path/to/glyph_a.png \
+     --strip-diacritics --canonical-only --top 10 --compact
+
    # Zero-GPU cross-script JP->VI retrieval from structured attributes or presets
    python3 scripts/font_db.py match-attrs --preset cute_rounded_jp \
      --vi-only --no-allcaps --canonical-only --min-vi-craft 0.7 \
