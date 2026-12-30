@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1060,6 +1061,219 @@ class TestFontDbV2(unittest.TestCase):
             self.assertEqual(rc3, 0)
             out_ma = json.loads(buf3.getvalue())
             self.assertTrue(all("vi_craft_flaws" in c for c in out_ma["candidates"]))
+
+    def test_multi_root_vault_offline_safety_and_hybrid_semantic(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sys_dir = td_p / "sys_fonts"
+            vault_dir = td_p / "FontVault"
+            vf_dir = vault_dir / "vietfont-vn" / "demo-sans"
+            sys_dir.mkdir(parents=True)
+            vf_dir.mkdir(parents=True)
+            shutil.copy2(DEJAVU_SANS, sys_dir / "SysDeja.ttf")
+            shutil.copy2(DEJAVU_SERIF, vf_dir / "VaultSerif.ttf")
+            db_p = td_p / "vault.sqlite"
+
+            # 1. Index system dir first
+            rc1, _ = _capture_call(
+                font_db.cmd_index,
+                argparse.Namespace(
+                    font_dir=[str(sys_dir)], include_system=False, append=False,
+                    source_root="system", db=str(db_p), workers=1, rebuild=False,
+                ),
+            )
+            self.assertEqual(rc1, 0)
+
+            # 2. Index vault dir with --append -> preserves system faces, tags vault source_root
+            rc2, _ = _capture_call(
+                font_db.cmd_index,
+                argparse.Namespace(
+                    font_dir=[str(vault_dir)], include_system=False, append=True,
+                    source_root=None, db=str(db_p), workers=1, rebuild=False,
+                ),
+            )
+            self.assertEqual(rc2, 0)
+
+            # 3. Re-index ONLY sys_dir WITHOUT --append -> scoped pruning MUST NOT wipe vault faces!
+            rc3, _ = _capture_call(
+                font_db.cmd_index,
+                argparse.Namespace(
+                    font_dir=[str(sys_dir)], include_system=False, append=False,
+                    source_root="system", db=str(db_p), workers=1, rebuild=False,
+                ),
+            )
+            self.assertEqual(rc3, 0)
+
+            conn = sqlite3.connect(str(db_p))
+            roots = dict(conn.execute("SELECT source_root, COUNT(*) FROM faces GROUP BY source_root").fetchall())
+            self.assertEqual(roots.get("system"), 1)
+            self.assertEqual(roots.get("vault:vietfont-vn"), 1)
+
+            # 4. Simulate license metadata populated on vault face (external tool / enrichment)
+            conn.execute(
+                "UPDATE faces SET license = ? WHERE source_root = 'vault:vietfont-vn'",
+                ("OFL-1.1",),
+            )
+            conn.commit()
+            conn.close()
+
+            # 5. Test --source-root, --license, and offline-drive safety (--available-only)
+            rc_s1, out_s1 = _capture_call(
+                font_db.cmd_search,
+                argparse.Namespace(
+                    db=str(db_p), style=None, tag=None, a_story=None, g_story=None,
+                    role=None, anime_role=None, require_em_dash=False, crisp_diacritics=False,
+                    weight=None, slant="any", vi_only=False, no_allcaps=False, nfd_safe=False,
+                    canonical_only=False, min_vi_craft=None, min_roughness=None, max_roughness=None,
+                    vibe=None, mood=None, cc_tag=None, subclass=None, query=None, text=None,
+                    source_root="vault:vietfont-vn", license="OFL", available_only=True,
+                    no_semantic=True, download_text_model=False, top=10, contact_sheet=None, verify_libass=False,
+                ),
+            )
+            self.assertEqual(rc_s1, 0)
+            res_s1 = json.loads(out_s1)
+            self.assertEqual(res_s1["count"], 1)
+            self.assertEqual(res_s1["results"][0]["source_root"], "vault:vietfont-vn")
+            self.assertEqual(res_s1["results"][0]["license"], "OFL-1.1")
+            self.assertTrue(res_s1["results"][0]["file_available"])
+
+            # 6. Simulate unplugged External drive -> file_available=False, no crash on --text, filtered by --available-only
+            shutil.rmtree(vault_dir)
+            rc_off, out_off = _capture_call(
+                font_db.cmd_search,
+                argparse.Namespace(
+                    db=str(db_p), style=None, tag=None, a_story=None, g_story=None,
+                    role=None, anime_role=None, require_em_dash=False, crisp_diacritics=False,
+                    weight=None, slant="any", vi_only=False, no_allcaps=False, nfd_safe=False,
+                    canonical_only=False, min_vi_craft=None, min_roughness=None, max_roughness=None,
+                    vibe=None, mood=None, cc_tag=None, subclass=None, query=None, text="ABC",
+                    source_root="vault", license=None, available_only=False,
+                    no_semantic=True, download_text_model=False, top=10, contact_sheet=None, verify_libass=False,
+                ),
+            )
+            self.assertEqual(rc_off, 0)
+            self.assertFalse(json.loads(out_off)["results"][0]["file_available"])
+
+            rc_av, out_av = _capture_call(
+                font_db.cmd_search,
+                argparse.Namespace(
+                    db=str(db_p), style=None, tag=None, a_story=None, g_story=None,
+                    role=None, anime_role=None, require_em_dash=False, crisp_diacritics=False,
+                    weight=None, slant="any", vi_only=False, no_allcaps=False, nfd_safe=False,
+                    canonical_only=False, min_vi_craft=None, min_roughness=None, max_roughness=None,
+                    vibe=None, mood=None, cc_tag=None, subclass=None, query=None, text=None,
+                    source_root="vault", license=None, available_only=True,
+                    no_semantic=True, download_text_model=False, top=10, contact_sheet=None, verify_libass=False,
+                ),
+            )
+            self.assertEqual(rc_av, 0)
+            self.assertEqual(json.loads(out_av)["count"], 0)
+
+            # 8. Hybrid Granite semantic vibe search (mocked 384-D vector)
+            conn = sqlite3.connect(str(db_p))
+            uids = [r[0] for r in conn.execute("SELECT face_uid FROM faces ORDER BY source_root").fetchall()]
+            v_a = _make_unit_vec(384, 51)
+            v_b = _make_unit_vec(384, 99)
+            conn.execute("UPDATE faces SET text_emb=? WHERE face_uid=?", (v_a.astype(np.float16).tobytes(), uids[0]))
+            conn.execute("UPDATE faces SET text_emb=? WHERE face_uid=?", (v_b.astype(np.float16).tobytes(), uids[1]))
+            conn.commit()
+            conn.close()
+
+            with mock.patch.object(font_db, "_embed_text_granite", return_value=v_b):
+                rc_sem, out_sem = _capture_call(
+                    font_db.cmd_search,
+                    argparse.Namespace(
+                        db=str(db_p), style=None, tag=None, a_story=None, g_story=None,
+                        role=None, anime_role=None, require_em_dash=False, crisp_diacritics=False,
+                        weight=None, slant="any", vi_only=False, no_allcaps=False, nfd_safe=False,
+                        canonical_only=False, min_vi_craft=None, min_roughness=None, max_roughness=None,
+                        vibe="unseen semantic query xyz", mood=None, cc_tag=None, subclass=None, query=None, text=None,
+                        source_root=None, license=None, available_only=False,
+                        no_semantic=False, download_text_model=False, top=5, contact_sheet=None, verify_libass=False,
+                    ),
+                )
+            self.assertEqual(rc_sem, 0)
+            res_sem = json.loads(out_sem)
+            self.assertEqual(res_sem["vibe_mode"], "granite_semantic")
+            self.assertEqual(res_sem["results"][0]["face_uid"], uids[1])
+            self.assertGreater(res_sem["results"][0]["text_sim"], 0.99)
+
+    def test_enrich_cc_preserves_vlm_descriptions(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "vlm_guard.sqlite"
+            conn = _make_base_db(db_p)
+            _insert_synthetic_face(
+                conn,
+                "vlm_keep:0",
+                family="VlmProtectedFont",
+                visual_source="vlm:gemini-agent-native",
+                visual_description="Hand-audited VLM description that must survive enrich-cc.",
+                vi_craft_source="vlm",
+            )
+            _insert_synthetic_face(
+                conn,
+                "non_vlm:0",
+                family="PlainSynthFont",
+                visual_source="local_synth",
+                visual_description="Old synth description.",
+                vi_craft_source="heuristic",
+            )
+            conn.commit()
+            conn.close()
+
+            class _FakeCCClient:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def lookup_hashes(self, shas, paths_limit=1):
+                    return [
+                        {
+                            "hash": "vlm_keep",
+                            "files": [{"faces": [{"family": {"id": 42, "name": "CC Override"}}]}],
+                        }
+                    ]
+
+                def get_families_batch(self, fids, workers=4):
+                    return {
+                        42: {
+                            "id": 42,
+                            "name": "CC Override",
+                            "tags": {
+                                "classification": "serif",
+                                "subclass": "old-style",
+                                "use": "text",
+                                "tags": ["cc-tag"],
+                                "moods": ["formal"],
+                                "defining": ["serif"],
+                                "description": "Should NEVER overwrite VLM.",
+                            },
+                        }
+                    }
+
+            personal_dir = Path(os.environ.get("ASS_STUDIO_PERSONAL_DIR", str(Path.home() / ".local" / "share" / "ass-studio" / "personal")))
+            fake_mod = type(sys)("typesetting_fonts")
+            fake_mod.TypesettingFontsClient = _FakeCCClient
+
+            args = argparse.Namespace(
+                db=str(db_p), password=None, workers=1, skip_name_lookup=True, max_name_queries=0
+            )
+            with mock.patch.dict(sys.modules, {"typesetting_fonts": fake_mod}):
+                rc, out = _capture_call(font_db.cmd_enrich_cc, args)
+            self.assertEqual(rc, 0)
+            rep = json.loads(out)
+            self.assertEqual(rep["enrichment_sources"].get("vlm_preserved"), 1)
+
+            conn = sqlite3.connect(str(db_p))
+            conn.row_factory = sqlite3.Row
+            rows = {r["face_uid"]: dict(r) for r in conn.execute("SELECT * FROM faces").fetchall()}
+            conn.close()
+
+            self.assertEqual(rows["vlm_keep:0"]["visual_source"], "vlm:gemini-agent-native")
+            self.assertEqual(
+                rows["vlm_keep:0"]["visual_description"],
+                "Hand-audited VLM description that must survive enrich-cc.",
+            )
+            self.assertEqual(rows["non_vlm:0"]["visual_source"], "local_synth")
 
 
 if __name__ == "__main__":

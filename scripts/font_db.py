@@ -1746,13 +1746,33 @@ def init_db(conn: sqlite3.Connection) -> None:
         ("vi_craft_source", "TEXT"),
         ("style_cluster_id", "TEXT"),
         ("is_canonical_in_cluster", "INTEGER"),
+        ("source_root", "TEXT"),
+        ("license", "TEXT"),
+        ("text_emb", "BLOB"),
     ]
     for col, ctype in extra_cols:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE faces ADD COLUMN {col} {ctype}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(style_cluster_id, is_canonical_in_cluster)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_vi_craft ON faces(vi_craft_score)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_source_root ON faces(source_root)")
     conn.commit()
+
+
+def _infer_source_root(path_str: str | None) -> str:
+    s = str(path_str or "").replace("\\", "/")
+    low = s.lower()
+    if "/fontvault/vietnamese-font/" in low or low.endswith("/fontvault/vietnamese-font"):
+        return "vault:vietnamese-font"
+    if "/fontvault/vietfont-vn/" in low or low.endswith("/fontvault/vietfont-vn"):
+        return "vault:vietfont-vn"
+    if "/fontvault/typesetting-cc/" in low or low.endswith("/fontvault/typesetting-cc"):
+        return "vault:typesetting-cc"
+    if "/fontvault/ass-fetched/" in low or low.endswith("/fontvault/ass-fetched"):
+        return "vault:fetched"
+    if "/fontvault/" in low:
+        return "vault:other"
+    return "system"
 
 
 def _upsert_face(conn: sqlite3.Connection, f: dict[str, Any]) -> None:
@@ -2183,6 +2203,8 @@ def resolve_fontdna_model(
 FONTDNA_MODEL_CANDIDATES = _fontdna_candidate_paths()
 DEFAULT_FONTDNA_MODEL = next((p for p in FONTDNA_MODEL_CANDIDATES if p.is_file()), FONTDNA_MODEL_CANDIDATES[0])
 FONTREC_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "models" / "fontrec" / "manifest.json"
+GRANITE_MANIFEST_PATH = Path(os.environ.get("ASS_STUDIO_PERSONAL_DIR", str(Path.home() / ".local" / "share" / "ass-studio" / "personal"))) / "granite-embed" / "manifest.json"
+_GRANITE_SESS_CACHE: dict[str, Any] = {}
 FONTREC_H = 128
 FONTREC_W = 512
 FONTREC_SIZES = (48, 96)
@@ -2506,6 +2528,153 @@ def _get_fontrec_session(
         sess = ort.InferenceSession(str(mp), sess_options=opts, providers=["CPUExecutionProvider"])
         _FONTREC_SESS_CACHE[key] = sess
         return sess
+    except Exception:
+        return None
+
+
+def load_granite_manifest(manifest_path: Path | str | None = None) -> dict[str, Any]:
+    mp = Path(manifest_path).expanduser() if manifest_path else GRANITE_MANIFEST_PATH
+    if not mp.is_file():
+        return {"schema": "ass-studio.model-manifest.v1", "model": "granite-embedding-97m-multilingual-r2", "files": {}}
+    return json.loads(mp.read_text(encoding="utf-8"))
+
+
+def resolve_granite_model(
+    *,
+    auto_download: bool = False,
+    allow_network: bool = True,
+    manifest_path: Path | str | None = None,
+    timeout: int = 120,
+) -> tuple[Path, Path] | None:
+    """Resolve (model_quantized.onnx, tokenizer.json) for multilingual 384-D semantic vibe search."""
+    man = load_granite_manifest(manifest_path)
+    files_cfg = man.get("files") or {}
+    if "model" not in files_cfg or "tokenizer" not in files_cfg:
+        return None
+    verify_sha = bool(man.get("verify_sha256", True))
+    env_dir = os.environ.get(str(man.get("env_override") or "ASS_STUDIO_GRANITE_DIR"), "").strip()
+
+    def _resolve_one(key: str) -> Path | None:
+        cfg = files_cfg[key]
+        rel = str(cfg.get("cache_relpath") or f"models/granite-embed/{cfg.get('filename')}")
+        fn = str(cfg.get("filename") or Path(rel).name)
+        expected_sha = str(cfg.get("sha256") or "").strip().lower()
+        cands: list[Path] = []
+        if env_dir:
+            cands.append(Path(env_dir).expanduser() / fn)
+        cands.extend([
+            Path(__file__).resolve().parent.parent / rel,
+            get_ass_studio_cache_dir() / rel,
+            Path.home() / ".local" / "share" / "ass-studio" / rel,
+        ])
+        for c in cands:
+            if c.is_file():
+                if verify_sha and len(expected_sha) == 64 and _sha256_file(c) != expected_sha:
+                    raise ValueError(f"Cached granite {key} SHA-256 mismatch: {c}")
+                return c
+        env_auto = os.environ.get("ASS_STUDIO_AUTO_DOWNLOAD_MODELS", "").strip().lower() in ("1", "true", "yes", "on")
+        if not (auto_download or env_auto) or not allow_network:
+            return None
+        urls = [str(u).strip() for u in (cfg.get("urls") or []) if str(u).strip()]
+        if not urls:
+            return None
+        target = get_ass_studio_cache_dir() / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + f".part.{os.getpid()}")
+        import urllib.request
+        last_err: Exception | None = None
+        for url in urls:
+            try:
+                h = hashlib.sha256()
+                req = urllib.request.Request(url, headers={"User-Agent": "ass-studio/granite-fetcher"})
+                with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out_f:
+                    while True:
+                        blk = resp.read(256 * 1024)
+                        if not blk:
+                            break
+                        h.update(blk)
+                        out_f.write(blk)
+                got = h.hexdigest().lower()
+                if verify_sha and len(expected_sha) == 64 and got != expected_sha:
+                    tmp_path.unlink(missing_ok=True)
+                    raise ValueError(f"Downloaded granite {key} SHA-256 mismatch: expected {expected_sha}, got {got}")
+                os.replace(tmp_path, target)
+                return target
+            except ValueError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Failed to download granite {key}: {last_err}")
+
+    mp = _resolve_one("model")
+    tp = _resolve_one("tokenizer")
+    if mp is None or tp is None:
+        return None
+    return mp, tp
+
+
+def _get_granite_encoder(threads: int = 2, *, auto_download: bool = False):
+    try:
+        pair = resolve_granite_model(auto_download=auto_download)
+    except Exception:
+        return None
+    if pair is None:
+        return None
+    mp, tp = pair
+    key = f"{mp}:{threads}"
+    if key in _GRANITE_SESS_CACHE:
+        return _GRANITE_SESS_CACHE[key]
+    for sp in LOCAL_VENV_SITE_CANDIDATES:
+        if sp.is_dir() and str(sp) not in sys.path:
+            sys.path.append(str(sp))
+    try:
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+    except Exception:
+        return None
+    try:
+        tok = Tokenizer.from_file(str(tp))
+        if hasattr(tok, "enable_truncation"):
+            tok.enable_truncation(max_length=512)
+        if hasattr(tok, "compile") and not hasattr(tok, "encode"):
+            tok = tok.compile()
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, int(threads))
+        opts.inter_op_num_threads = 1
+        sess = ort.InferenceSession(str(mp), sess_options=opts, providers=["CPUExecutionProvider"])
+        _GRANITE_SESS_CACHE[key] = (sess, tok)
+        return sess, tok
+    except Exception:
+        return None
+
+
+def _embed_text_granite(text: str, *, threads: int = 2, auto_download: bool = False) -> np.ndarray | None:
+    """Encode multilingual vibe text into L2-normalized 384-D vector (mean pooling, matching vietfonts.github.io)."""
+    q = (text or "").strip()
+    if not q:
+        return None
+    enc = _get_granite_encoder(threads=threads, auto_download=auto_download)
+    if enc is None:
+        return None
+    sess, tok = enc
+    try:
+        out_tok = tok.encode(q)
+        ids_list = list(out_tok.ids)[:512]
+        mask_list = list(out_tok.attention_mask)[:512]
+        ids = np.array([ids_list], dtype=np.int64)
+        mask = np.array([mask_list], dtype=np.int64)
+        in_names = {inp.name for inp in sess.get_inputs()}
+        feed: dict[str, Any] = {"input_ids": ids, "attention_mask": mask}
+        if "token_type_ids" in in_names:
+            feed["token_type_ids"] = np.zeros_like(ids, dtype=np.int64)
+        hidden = sess.run(None, feed)[0][0].astype(np.float32)  # (seq_len, 384)
+        m = mask[0].astype(np.float32)[:, None]
+        pooled = (hidden * m).sum(axis=0) / max(1e-8, float(m.sum()))
+        nrm = float(np.linalg.norm(pooled))
+        if not np.isfinite(pooled).all() or nrm < 1e-6:
+            return None
+        return (pooled / nrm).astype(np.float32)
     except Exception:
         return None
 
@@ -3300,8 +3469,18 @@ def _render_vlm_3panel_sheet(row: dict[str, Any]) -> Image.Image | None:
     """Render 3-panel RGB specimen sheet for VLM font visual + Vietnamese craftsmanship audit."""
     ppath = row.get("primary_path") or ""
     fidx = int(row.get("face_idx") or 0)
-    if not ppath or not Path(ppath).is_file():
+    if not ppath:
         return None
+    try:
+        if not Path(ppath).is_file():
+            return None
+    except OSError:
+        time.sleep(0.05)
+        try:
+            if not Path(ppath).is_file():
+                return None
+        except OSError:
+            return None
     try:
         ft_lat = ImageFont.truetype(ppath, 46, index=fidx)
         ft_vi = ImageFont.truetype(ppath, 48, index=fidx)
@@ -3370,10 +3549,14 @@ def cmd_export_vlm_sheets(args: argparse.Namespace) -> int:
         where.append("(visual_source IS NULL OR visual_source = 'local_synth' OR visual_source LIKE 'visual_twin:%')")
     elif args.scope == "vi-full":
         where.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if getattr(args, "vi_only", False):
+        where.append("vi_count = 134 AND vi_fake_cmap = 0")
+    if getattr(args, "canonical_only", False):
+        where.append("COALESCE(is_canonical_in_cluster, 1) = 1")
     if not args.force:
         where.append("(vi_craft_source IS NULL OR vi_craft_source != 'vlm')")
 
-    order = "ORDER BY (CASE WHEN vi_count = 134 AND vi_fake_cmap = 0 THEN 0 ELSE 1 END), family_id1 ASC"
+    order = "ORDER BY (CASE WHEN vi_count = 134 AND vi_fake_cmap = 0 THEN 0 ELSE 1 END), (CASE WHEN visual_source = 'local_synth' THEN 0 ELSE 1 END), family_id1 ASC"
     sql = (
         f"SELECT face_uid, primary_path, face_idx, family_id1, subfamily_id2, vi_count, "
         f"case_behavior, style_primary, visual_source FROM faces WHERE {' AND '.join(where)} {order}"
@@ -3612,13 +3795,16 @@ def cmd_embed_dna(args: argparse.Namespace) -> int:
 
 
 def cmd_enrich_cc(args: argparse.Namespace) -> int:
-    """Enrich local font_intel.sqlite with visual tags and descriptions from fonts.typesetting.cc."""
+    """Enrich local font_intel.sqlite with visual tags and descriptions from fonts.typesetting.cc (optional external client)."""
     try:
         from typesetting_fonts import TypesettingFontsClient
     except ImportError:
-        skill_scripts = Path(__file__).resolve().parent
-        if str(skill_scripts) not in sys.path:
-            sys.path.insert(0, str(skill_scripts))
+        for extra_dir in (
+            Path(__file__).resolve().parent,
+            Path(os.environ.get("ASS_STUDIO_PERSONAL_DIR", str(Path.home() / ".local" / "share" / "ass-studio" / "personal"))),
+        ):
+            if extra_dir.is_dir() and str(extra_dir) not in sys.path:
+                sys.path.insert(0, str(extra_dir))
         from typesetting_fonts import TypesettingFontsClient
 
     db_path = resolve_db_path(args.db)
@@ -3661,13 +3847,19 @@ def cmd_enrich_cc(args: argparse.Namespace) -> int:
             )
         conn.commit()
 
-    # Clear previous non-hash enrichment so fixed name-match guards & twins re-apply cleanly
+    def _is_vlm_protected(row: dict[str, Any]) -> bool:
+        vsrc = str(row.get("visual_source") or "")
+        csrc = str(row.get("vi_craft_source") or "")
+        return vsrc.startswith("vlm:") or csrc == "vlm"
+
+    # Clear previous non-hash, non-VLM enrichment so fixed name-match guards & twins re-apply cleanly
     conn.execute(
         """
         UPDATE faces SET cc_family_id=NULL, cc_family_name=NULL, visual_class=NULL, visual_subclass=NULL,
             visual_use=NULL, visual_tags_json=NULL, visual_moods_json=NULL, visual_defining_json=NULL,
             visual_description=NULL, visual_source=NULL
-        WHERE visual_source IS NULL OR visual_source != 'fonts.typesetting.cc:hash'
+        WHERE (visual_source IS NULL OR (visual_source != 'fonts.typesetting.cc:hash' AND visual_source NOT LIKE 'vlm:%'))
+          AND (vi_craft_source IS NULL OR vi_craft_source != 'vlm')
         """
     )
     conn.commit()
@@ -3689,7 +3881,7 @@ def cmd_enrich_cc(args: argparse.Namespace) -> int:
         unmatched_queries: list[str] = []
         seen_uq: set[str] = set()
         for r in rows:
-            if r["sha256"] in sha_to_fam:
+            if _is_vlm_protected(r) or r["sha256"] in sha_to_fam:
                 continue
             raw_nm = (r["family_id1"] or "").strip()
             cln_nm = _clean_family_name_for_cc(raw_nm)
@@ -3762,6 +3954,9 @@ def cmd_enrich_cc(args: argparse.Namespace) -> int:
 
     for r in rows:
         uid = r["face_uid"]
+        if _is_vlm_protected(r):
+            counts["vlm_preserved"] += 1
+            continue
         is_latin_text = (r["ascii_upper"] or 0) >= 20 and r["case_behavior"] != "symbol_or_nonlatin"
         hit = sha_to_fam.get(r["sha256"])
         if hit and hit[0] in cached_fams:
@@ -3790,7 +3985,9 @@ def cmd_enrich_cc(args: argparse.Namespace) -> int:
         f"FROM faces WHERE visual_description IS NOT NULL AND stroke_ratio IS NOT NULL AND silhouette_blob IS NOT NULL"
     ).fetchall()]
     missing_rows = [dict(r) for r in conn.execute(
-        f"SELECT * FROM faces WHERE visual_description IS NULL"
+        "SELECT * FROM faces WHERE visual_description IS NULL "
+        "AND (visual_source IS NULL OR visual_source NOT LIKE 'vlm:%') "
+        "AND (vi_craft_source IS NULL OR vi_craft_source != 'vlm')"
     ).fetchall()]
 
     if enriched_rows and missing_rows:
@@ -3884,12 +4081,21 @@ def cmd_index(args: argparse.Namespace) -> int:
 
     # Discover all candidate font files
     all_paths: list[Path] = []
+    max_file_bytes = int(float(getattr(args, "max_file_mb", 0) or 0) * 1024 * 1024)
+    skipped_oversize = 0
     for sdir in scan_dirs:
         if not sdir.is_dir():
             print(f"WARN: font dir missing: {sdir}", file=sys.stderr)
             continue
         for p in sorted(sdir.rglob("*")):
             if p.is_file() and p.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                if max_file_bytes > 0:
+                    try:
+                        if p.stat().st_size > max_file_bytes:
+                            skipped_oversize += 1
+                            continue
+                    except OSError:
+                        continue
                 all_paths.append(p)
 
     existing_files = {
@@ -3901,7 +4107,16 @@ def cmd_index(args: argparse.Namespace) -> int:
     }
 
     current_path_set = {str(p) for p in all_paths}
-    removed_paths = [p for p in existing_files if p not in current_path_set]
+    active_scan_prefixes = [str(d).rstrip(os.sep) + os.sep for d in scan_dirs if d.is_dir()]
+    if getattr(args, "append", False):
+        removed_paths = []
+    else:
+        # Scoped pruning: ONLY remove missing files belonging to currently-mounted scan_dirs
+        # so multi-root vaults / unmounted external drives are NEVER wiped.
+        removed_paths = [
+            p for p in existing_files
+            if p not in current_path_set and any(p.startswith(pref) for pref in active_scan_prefixes)
+        ]
     for rp in removed_paths:
         conn.execute("DELETE FROM font_files WHERE path = ?", (rp,))
 
@@ -3935,20 +4150,30 @@ def cmd_index(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
 
+    explicit_source_root = getattr(args, "source_root", None)
     processed_faces = 0
     if to_process:
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
-            for idx, res in enumerate(ex.map(_process_font_file, to_process, chunksize=25), 1):
+            for idx, res in enumerate(ex.map(_process_font_file, to_process, chunksize=4), 1):
                 conn.execute(
                     "INSERT OR REPLACE INTO font_files (path, sha256, size, mtime_ns, container_type, face_count, parse_error) VALUES (?,?,?,?,?,?,?)",
                     res["file"],
                 )
                 for f in res["faces"]:
                     _upsert_face(conn, f)
+                    sroot = explicit_source_root or _infer_source_root(f["primary_path"])
+                    conn.execute(
+                        "UPDATE faces SET source_root = ? WHERE face_uid = ?",
+                        (sroot, f["face_uid"]),
+                    )
                     processed_faces += 1
                 if idx % 250 == 0:
                     conn.commit()
-                    print(f"  indexed {idx}/{len(to_process)} files ({processed_faces} faces)...", file=sys.stderr)
+                    print(f"  indexed {idx}/{len(to_process)} files ({processed_faces} faces)...", file=sys.stderr, flush=True)
+
+    # Backfill NULL source_root on existing rows safely
+    for fuid, ppath in conn.execute("SELECT face_uid, primary_path FROM faces WHERE source_root IS NULL").fetchall():
+        conn.execute("UPDATE faces SET source_root = ? WHERE face_uid = ?", (_infer_source_root(ppath), fuid))
 
     # Prune orphan faces if all paths pointing to their sha256 were removed
     if removed_paths:
@@ -3963,8 +4188,30 @@ def cmd_index(args: argparse.Namespace) -> int:
         WHERE face_uid IN (SELECT face_uid FROM face_overrides)
     """)
 
+    # Synthesize baseline local visual description for any newly indexed face missing one so FTS5 stays 100% populated
+    conn.row_factory = sqlite3.Row
+    new_undesc = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT face_uid, style_primary, weight_bucket, slant_deg, edge_roughness, speckle_holes, "
+            "width_ratio, baseline_jitter, anatomy_json, case_behavior "
+            "FROM faces WHERE visual_description IS NULL OR visual_description = ''"
+        ).fetchall()
+    ]
+    for r in new_undesc:
+        vcls, vsub, vtags, vmoods, vdesc = _synth_visual_description(r)
+        conn.execute(
+            "UPDATE faces SET visual_class=?, visual_subclass=?, visual_tags_json=?, visual_moods_json=?, visual_description=?, visual_source=? WHERE face_uid=?",
+            (vcls, vsub, json.dumps(vtags, ensure_ascii=False), json.dumps(vmoods, ensure_ascii=False), vdesc, "local_synth", r["face_uid"]),
+        )
+    conn.row_factory = None
+
     _refresh_feature_stats(conn)
-    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", ("source_dirs", json.dumps([str(d) for d in scan_dirs])))
+    _rebuild_fts(conn)
+    prev_dirs_row = conn.execute("SELECT value FROM meta WHERE key = 'source_dirs'").fetchone()
+    prev_dirs = json.loads(prev_dirs_row[0]) if prev_dirs_row else []
+    merged_dirs = list(dict.fromkeys([*prev_dirs, *[str(d) for d in scan_dirs]]))
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", ("source_dirs", json.dumps(merged_dirs)))
     conn.commit()
     dt = time.perf_counter() - t0
     total_faces = conn.execute("SELECT COUNT(*) FROM faces").fetchone()[0]
@@ -3988,22 +4235,32 @@ def _load_stats(conn: sqlite3.Connection) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _check_text_in_tt(path_str: str, face_idx: int, text: str) -> list[str]:
-    """Return sorted list of characters from text missing in font's Unicode cmap."""
+    """Return sorted list of characters from text missing in font's Unicode cmap.
+    Returns [] safely if font file is on an unmounted external drive (callers expose file_available)."""
     needed = {ch for ch in text if not ch.isspace()}
     if not needed:
         return []
-    data = Path(path_str).read_bytes()
+    p = Path(path_str)
+    if not p.is_file():
+        return []
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return []
     ctype = detect_container(data)
-    if ctype == "ttc":
-        ttc = TTCollection(path_str)
-        tt = ttc.fonts[face_idx]
-        cmap = _safe_cmap(tt)
-        for f in ttc.fonts:
-            f.close()
-    else:
-        tt = TTFont(path_str, lazy=True)
-        cmap = _safe_cmap(tt)
-        tt.close()
+    try:
+        if ctype == "ttc":
+            ttc = TTCollection(path_str)
+            tt = ttc.fonts[face_idx]
+            cmap = _safe_cmap(tt)
+            for f in ttc.fonts:
+                f.close()
+        else:
+            tt = TTFont(path_str, lazy=True)
+            cmap = _safe_cmap(tt)
+            tt.close()
+    except Exception:
+        return []
     cp_set = set(cmap.keys())
     return sorted(ch for ch in needed if ord(ch) not in cp_set)
 
@@ -4288,11 +4545,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 collisions.append({"family": nm, "faces": peers})
         conn.close()
 
-    out = {k: v for k, v in rec.items() if k not in ("silhouette_blob", "aliases", "dna_emb_mixed", "dna_emb_upper", "dino_emb", "fontrec_emb_latin", "fontrec_emb_ja", "attr_vec_blob") and not isinstance(v, (bytes, bytearray))}
+    out = {k: v for k, v in rec.items() if k not in ("silhouette_blob", "aliases", "dna_emb_mixed", "dna_emb_upper", "dino_emb", "fontrec_emb_latin", "fontrec_emb_ja", "attr_vec_blob", "text_emb") and not isinstance(v, (bytes, bytearray))}
+    out["file_available"] = bool(rec.get("primary_path") and Path(str(rec["primary_path"])).is_file())
+    out["source_root"] = rec.get("source_root") or _infer_source_root(rec.get("primary_path"))
+    out["license"] = rec.get("license")
     out["has_dna_embedding"] = bool(rec.get("dna_emb_mixed"))
     out["has_dino_embedding"] = bool(rec.get("dino_emb"))
     out["has_fontrec_latin_embedding"] = bool(rec.get("fontrec_emb_latin"))
     out["has_fontrec_ja_embedding"] = bool(rec.get("fontrec_emb_ja"))
+    out["has_text_embedding"] = bool(rec.get("text_emb"))
     if rec.get("attr_vec_blob") and not rec.get("attr_vec_json"):
         out["attr_vec"] = _attr_blob_to_dict(rec.get("attr_vec_blob"))
     for jkey, out_key in (
@@ -4382,6 +4643,18 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         params.append(float(args.min_vi_craft))
 
     has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
+    has_source_root_col = "source_root" in db_cols
+    has_license_col = "license" in db_cols
+    if getattr(args, "source_root", None) and has_source_root_col:
+        sr_val = str(args.source_root).strip()
+        if sr_val == "vault":
+            where_clauses.append("source_root LIKE 'vault:%'")
+        else:
+            where_clauses.append("COALESCE(source_root, 'system') = ?")
+            params.append(sr_val)
+    if getattr(args, "license", None) and has_license_col:
+        where_clauses.append("LOWER(COALESCE(license, '')) LIKE ?")
+        params.append(f"%{str(args.license).strip().lower()}%")
     opt_select = []
     if has_fr_col:
         opt_select.append("fontrec_emb_latin")
@@ -4391,6 +4664,10 @@ def cmd_match_font(args: argparse.Namespace) -> int:
         opt_select.append("vi_craft_flaws_json")
     if has_cluster_col:
         opt_select.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    if has_source_root_col:
+        opt_select.append("source_root")
+    if has_license_col:
+        opt_select.append("license")
     opt_sql = (", " + ", ".join(opt_select)) if opt_select else ""
 
     cols = ", ".join(FEATURE_NAMES)
@@ -4586,6 +4863,9 @@ def cmd_match_font(args: argparse.Namespace) -> int:
             r = rows[int(idx)]
             if r["face_uid"] == src.get("face_uid") and args.exclude_self:
                 continue
+            file_avail = bool(r.get("primary_path") and Path(str(r["primary_path"])).is_file())
+            if getattr(args, "available_only", False) and not file_avail:
+                continue
             if r["face_uid"] in overrides:
                 ov = overrides[r["face_uid"]]
                 if ov["style_primary"]:
@@ -4637,6 +4917,9 @@ def cmd_match_font(args: argparse.Namespace) -> int:
                 "family_id1": r["family_id1"],
                 "subfamily_id2": r["subfamily_id2"],
                 "primary_path": r["primary_path"],
+                "file_available": file_avail,
+                "source_root": r.get("source_root") or _infer_source_root(r.get("primary_path")),
+                "license": r.get("license"),
                 "face_idx": r["face_idx"],
                 "style_primary": r["style_primary"],
                 "style_tags": json.loads(r["style_tags_json"]),
@@ -4731,6 +5014,9 @@ def cmd_search(args: argparse.Namespace) -> int:
     has_roles_col = "anime_roles_json" in db_cols
     has_craft_col = "vi_craft_score" in db_cols
     has_cluster_col = "style_cluster_id" in db_cols and "is_canonical_in_cluster" in db_cols
+    has_source_root_col = "source_root" in db_cols
+    has_license_col = "license" in db_cols
+    has_text_emb_col = "text_emb" in db_cols
 
     where = ["case_behavior != 'symbol_or_nonlatin'"]
     params: list[Any] = []
@@ -4793,12 +5079,24 @@ def cmd_search(args: argparse.Namespace) -> int:
     if args.subclass:
         where.append("visual_subclass = ?")
         params.append(args.subclass)
+    if getattr(args, "source_root", None) and has_source_root_col:
+        sr_val = str(args.source_root).strip()
+        if sr_val == "vault":
+            where.append("source_root LIKE 'vault:%'")
+        else:
+            where.append("COALESCE(source_root, 'system') = ?")
+            params.append(sr_val)
+    if getattr(args, "license", None) and has_license_col:
+        where.append("LOWER(COALESCE(license, '')) LIKE ?")
+        params.append(f"%{str(args.license).strip().lower()}%")
     if args.query:
         q = f"%{args.query.lower()}%"
         where.append("(LOWER(family_id1) LIKE ? OR LOWER(primary_path) LIKE ? OR LOWER(style_tags_json) LIKE ? OR LOWER(COALESCE(visual_description, '')) LIKE ? OR LOWER(summary_text) LIKE ?)")
         params.extend([q, q, q, q, q])
 
     fts_scores: dict[str, float] = {}
+    text_sims: dict[str, float] = {}
+    vibe_mode: str | None = None
     expanded_vibe_tokens: list[str] = []
     if args.vibe:
         expanded_vibe_tokens = _expand_vi_vibe_query(args.vibe)
@@ -4810,12 +5108,48 @@ def cmd_search(args: argparse.Namespace) -> int:
                     (fts_q,),
                 ).fetchall():
                     fts_scores[fuid] = float(bm)
-            if fts_scores:
-                placeholders = ",".join("?" for _ in fts_scores)
-                where.append(f"face_uid IN ({placeholders})")
-                params.extend(list(fts_scores.keys()))
+
+        # Optional multilingual Granite 384-D semantic search (opt-in via --semantic, or fallback when FTS5 returns < 5 hits)
+        q_txt = None
+        use_semantic = bool(getattr(args, "semantic", False)) or (
+            has_text_emb_col and not getattr(args, "no_semantic", False) and len(fts_scores) < 5
+        )
+        if has_text_emb_col and use_semantic and not getattr(args, "no_semantic", False):
+            q_txt = _embed_text_granite(args.vibe, auto_download=bool(getattr(args, "download_text_model", False)))
+        if q_txt is not None:
+            if fts_scores and not getattr(args, "semantic_expand", False):
+                # Re-rank within FTS5 candidate pool only so noisy cosine similarities cannot drown exact matches
+                ph_te = ",".join("?" for _ in fts_scores)
+                te_rows = conn.execute(
+                    f"SELECT face_uid, text_emb FROM faces WHERE {' AND '.join(where)} AND face_uid IN ({ph_te}) AND text_emb IS NOT NULL",
+                    [*params, *fts_scores.keys()],
+                ).fetchall()
             else:
-                where.append("1=0")
+                te_rows = conn.execute(
+                    f"SELECT face_uid, text_emb FROM faces WHERE {' AND '.join(where)} AND text_emb IS NOT NULL",
+                    params,
+                ).fetchall()
+            if te_rows:
+                te_uids = [r[0] for r in te_rows]
+                M_te = np.vstack([np.frombuffer(r[1], dtype=np.float16).astype(np.float32) for r in te_rows])
+                M_te = M_te / np.maximum(1e-6, np.linalg.norm(M_te, axis=1, keepdims=True))
+                sims_te = M_te @ q_txt
+                top_k_sem = min(400, len(te_uids))
+                top_idx = np.argpartition(-sims_te, top_k_sem - 1)[:top_k_sem]
+                for ti in top_idx:
+                    text_sims[te_uids[int(ti)]] = float(sims_te[int(ti)])
+                vibe_mode = "hybrid_fts_granite" if fts_scores else "granite_semantic"
+
+        union_uids = list(dict.fromkeys([*fts_scores.keys(), *text_sims.keys()]))
+        if union_uids:
+            if vibe_mode is None:
+                vibe_mode = "fts5_only"
+            placeholders = ",".join("?" for _ in union_uids)
+            where.append(f"face_uid IN ({placeholders})")
+            params.extend(union_uids)
+        else:
+            vibe_mode = "fts5_only"
+            where.append("1=0")
 
     opt_cols = []
     if has_roles_col:
@@ -4824,6 +5158,10 @@ def cmd_search(args: argparse.Namespace) -> int:
         opt_cols.extend(["vi_craft_score", "vi_craft_flaws_json", "vi_craft_source"])
     if has_cluster_col:
         opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    if has_source_root_col:
+        opt_cols.append("source_root")
+    if has_license_col:
+        opt_cols.append("license")
     opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
 
     sql = (
@@ -4834,16 +5172,30 @@ def cmd_search(args: argparse.Namespace) -> int:
         f"cc_family_id, cc_family_name, visual_class, visual_subclass, visual_use, visual_tags_json, visual_moods_json, visual_description, visual_source{opt_sql} "
         f"FROM faces WHERE {' AND '.join(where)} ORDER BY vi_count DESC, nfd_safe DESC, family_id1 ASC LIMIT ?"
     )
-    params.append(args.top * 4 if not fts_scores else 400)
+    params.append(args.top * 4 if not (fts_scores or text_sims) else 800)
     rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-    if fts_scores:
-        rows.sort(key=lambda r: fts_scores.get(r["face_uid"], 0.0))
+    if fts_scores or text_sims:
+        if text_sims and fts_scores:
+            fts_rank = {u: rk for rk, (u, _) in enumerate(sorted(fts_scores.items(), key=lambda kv: kv[1]), 1)}
+            sem_rank = {u: rk for rk, (u, _) in enumerate(sorted(text_sims.items(), key=lambda kv: -kv[1]), 1)}
+            def _hybrid_key(row_d: dict[str, Any]) -> float:
+                u = row_d["face_uid"]
+                rrf = (1.0 / (40.0 + fts_rank[u]) if u in fts_rank else 0.0) + (1.25 / (40.0 + sem_rank[u]) if u in sem_rank else 0.0)
+                return -rrf
+            rows.sort(key=_hybrid_key)
+        elif text_sims:
+            rows.sort(key=lambda r: -text_sims.get(r["face_uid"], -1.0))
+        else:
+            rows.sort(key=lambda r: fts_scores.get(r["face_uid"], 0.0))
     cmap = _collision_map(conn)
     conn.close()
 
     results = []
     seen = set()
     for r in rows:
+        file_avail = bool(r.get("primary_path") and Path(str(r["primary_path"])).is_file())
+        if getattr(args, "available_only", False) and not file_avail:
+            continue
         if args.text:
             missing = _check_text_in_tt(r["primary_path"], r["face_idx"], args.text)
             if missing:
@@ -4860,6 +5212,9 @@ def cmd_search(args: argparse.Namespace) -> int:
             "family_id1": r["family_id1"],
             "subfamily_id2": r["subfamily_id2"],
             "primary_path": r["primary_path"],
+            "file_available": file_avail,
+            "source_root": r.get("source_root") or _infer_source_root(r.get("primary_path")),
+            "license": r.get("license"),
             "face_idx": r["face_idx"],
             "style_primary": r["style_primary"],
             "style_tags": json.loads(r["style_tags_json"]),
@@ -4896,6 +5251,8 @@ def cmd_search(args: argparse.Namespace) -> int:
             item["style_cluster_id"] = r["style_cluster_id"]
         if r.get("is_canonical_in_cluster") is not None:
             item["is_canonical_in_cluster"] = bool(r["is_canonical_in_cluster"])
+        if r["face_uid"] in text_sims:
+            item["text_sim"] = round(float(text_sims[r["face_uid"]]), 4)
         results.append(item)
         if len(results) >= args.top:
             break
@@ -4918,6 +5275,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     }
     if expanded_vibe_tokens:
         out_sr["expanded_vibe_tokens"] = expanded_vibe_tokens
+    if vibe_mode:
+        out_sr["vibe_mode"] = vibe_mode
     print(json.dumps(out_sr, ensure_ascii=False, indent=2))
     return 0
 
@@ -5038,9 +5397,12 @@ def _load_typesetting_client(password: str | None = None):
     try:
         from typesetting_fonts import TypesettingFontsClient, _compact_family_summary
     except ImportError:
-        skill_scripts = Path(__file__).resolve().parent
-        if str(skill_scripts) not in sys.path:
-            sys.path.insert(0, str(skill_scripts))
+        for extra_dir in (
+            Path(__file__).resolve().parent,
+            Path(os.environ.get("ASS_STUDIO_PERSONAL_DIR", str(Path.home() / ".local" / "share" / "ass-studio" / "personal"))),
+        ):
+            if extra_dir.is_dir() and str(extra_dir) not in sys.path:
+                sys.path.insert(0, str(extra_dir))
         from typesetting_fonts import TypesettingFontsClient, _compact_family_summary
     return TypesettingFontsClient(password=password), _compact_family_summary
 
@@ -5125,6 +5487,18 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         params.append(float(args.min_vi_craft))
 
     has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
+    has_source_root_col = "source_root" in db_cols
+    has_license_col = "license" in db_cols
+    if getattr(args, "source_root", None) and has_source_root_col:
+        sr_val = str(args.source_root).strip()
+        if sr_val == "vault":
+            where.append("source_root LIKE 'vault:%'")
+        else:
+            where.append("COALESCE(source_root, 'system') = ?")
+            params.append(sr_val)
+    if getattr(args, "license", None) and has_license_col:
+        where.append("LOWER(COALESCE(license, '')) LIKE ?")
+        params.append(f"%{str(args.license).strip().lower()}%")
     opt_cols = []
     if has_fr_col:
         opt_cols.append(fr_col)
@@ -5134,6 +5508,10 @@ def cmd_match_image(args: argparse.Namespace) -> int:
         opt_cols.append("vi_craft_flaws_json")
     if has_cluster_col:
         opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    if has_source_root_col:
+        opt_cols.append("source_root")
+    if has_license_col:
+        opt_cols.append("license")
     opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
 
     cols = ", ".join(img_keys)
@@ -5244,6 +5622,9 @@ def cmd_match_image(args: argparse.Namespace) -> int:
             r = rows[int(idx)]
             if script != "latin" and use_fontrec and not np.isfinite(fr_sims_img[idx]):
                 continue
+            file_avail = bool(r.get("primary_path") and Path(str(r["primary_path"])).is_file())
+            if getattr(args, "available_only", False) and not file_avail:
+                continue
             missing_txt = _check_text_in_tt(r["primary_path"], r["face_idx"], args.text) if args.text else []
             if args.text and missing_txt and not allow_partial:
                 continue
@@ -5269,6 +5650,9 @@ def cmd_match_image(args: argparse.Namespace) -> int:
                 "family_id1": r["family_id1"],
                 "subfamily_id2": r["subfamily_id2"],
                 "primary_path": r["primary_path"],
+                "file_available": file_avail,
+                "source_root": r.get("source_root") or _infer_source_root(r.get("primary_path")),
+                "license": r.get("license"),
                 "face_idx": r["face_idx"],
                 "style_primary": r["style_primary"],
                 "weight_bucket": r["weight_bucket"],
@@ -5386,6 +5770,18 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
         params.append(float(args.min_vi_craft))
 
     has_craft_flaws_col = "vi_craft_flaws_json" in db_cols
+    has_source_root_col = "source_root" in db_cols
+    has_license_col = "license" in db_cols
+    if getattr(args, "source_root", None) and has_source_root_col:
+        sr_val = str(args.source_root).strip()
+        if sr_val == "vault":
+            where.append("source_root LIKE 'vault:%'")
+        else:
+            where.append("COALESCE(source_root, 'system') = ?")
+            params.append(sr_val)
+    if getattr(args, "license", None) and has_license_col:
+        where.append("LOWER(COALESCE(license, '')) LIKE ?")
+        params.append(f"%{str(args.license).strip().lower()}%")
     opt_cols = []
     if has_attr_col:
         opt_cols.append("attr_vec_blob")
@@ -5397,6 +5793,10 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
         opt_cols.append("vi_craft_flaws_json")
     if has_cluster_col:
         opt_cols.extend(["style_cluster_id", "is_canonical_in_cluster"])
+    if has_source_root_col:
+        opt_cols.append("source_root")
+    if has_license_col:
+        opt_cols.append("license")
     opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
 
     feat_sql = ", ".join(FEATURE_NAMES)
@@ -5443,6 +5843,9 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
     seen = set()
     for idx in order:
         r = rows[int(idx)]
+        file_avail = bool(r.get("primary_path") and Path(str(r["primary_path"])).is_file())
+        if getattr(args, "available_only", False) and not file_avail:
+            continue
         if args.text:
             missing = _check_text_in_tt(r["primary_path"], r["face_idx"], args.text)
             if missing:
@@ -5464,6 +5867,9 @@ def cmd_match_attrs(args: argparse.Namespace) -> int:
             "family_id1": r["family_id1"],
             "subfamily_id2": r["subfamily_id2"],
             "primary_path": r["primary_path"],
+            "file_available": file_avail,
+            "source_root": r.get("source_root") or _infer_source_root(r.get("primary_path")),
+            "license": r.get("license"),
             "face_idx": r["face_idx"],
             "style_primary": r["style_primary"],
             "weight_bucket": r["weight_bucket"],
@@ -5562,6 +5968,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
         canon_vi_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE is_canonical_in_cluster = 1 AND vi_count = 134 AND vi_fake_cmap = 0").fetchone()[0]
     except sqlite3.OperationalError:
         cluster_cnt, canon_vi_cnt = 0, 0
+    try:
+        source_roots = dict(
+            conn.execute("SELECT COALESCE(source_root, 'system'), COUNT(*) FROM faces GROUP BY COALESCE(source_root, 'system') ORDER BY COUNT(*) DESC").fetchall()
+        )
+        text_emb_cnt = conn.execute("SELECT COUNT(*) FROM faces WHERE text_emb IS NOT NULL").fetchone()[0]
+    except sqlite3.OperationalError:
+        source_roots, text_emb_cnt = {}, 0
     conn.close()
     print(json.dumps({
         "db": str(db_path),
@@ -5584,11 +5997,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
         "dino_embedded_faces": dino_cnt,
         "fontrec_latin_embedded_faces": fr_lat_cnt,
         "fontrec_ja_embedded_faces": fr_ja_cnt,
+        "text_embedded_faces": text_emb_cnt,
         "attr_vec_faces": attr_cnt,
         "vi_craft_audited_faces": craft_cnt,
         "vlm_enriched_faces": vlm_cnt,
         "style_clusters": cluster_cnt,
         "canonical_vi_faces": canon_vi_cnt,
+        "source_roots": source_roots,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -5663,6 +6078,9 @@ def main(argv=None) -> int:
     p_idx = sub.add_parser("index", help="Index or incrementally update font database")
     p_idx.add_argument("--font-dir", action="append", help="Font directory (default: ~/.local/share/fonts)")
     p_idx.add_argument("--include-system", action="store_true", help="Also scan /usr/share/fonts")
+    p_idx.add_argument("--append", action="store_true", help="Never prune removed files (safe additive indexing)")
+    p_idx.add_argument("--source-root", help="Optional explicit source_root tag (e.g. vault:vietfont-vn)")
+    p_idx.add_argument("--max-file-mb", type=float, default=0, help="Skip font files larger than N MB (0 = unlimited)")
     p_idx.add_argument("--db", help="SQLite DB output path")
     p_idx.add_argument("--workers", type=int, default=4)
     p_idx.add_argument("--rebuild", action="store_true", help="Rebuild DB from scratch (preserves manual overrides)")
@@ -5685,6 +6103,9 @@ def main(argv=None) -> int:
     p_mf.add_argument("--nfd-safe", action="store_true")
     p_mf.add_argument("--canonical-only", action="store_true", help="Only return canonical representative per clone cluster")
     p_mf.add_argument("--min-vi-craft", type=float, help="Minimum vi_craft_score (0..100)")
+    p_mf.add_argument("--source-root", help="Filter by source_root (system, vault, vault:vietnamese-font, vault:vietfont-vn, vault:typesetting-cc)")
+    p_mf.add_argument("--license", help="Filter by license substring (e.g. OFL, CC0, Apache)")
+    p_mf.add_argument("--available-only", action="store_true", help="Only return fonts whose file currently exists on disk")
     p_mf.add_argument("--remote", action="store_true", help="Also query fonts.typesetting.cc for lang=vie semantic/visual recommendations")
     p_mf.add_argument("--top", type=int, default=12)
     p_mf.add_argument("--contact-sheet", help="Output PNG path for side-by-side visual comparison")
@@ -5708,9 +6129,16 @@ def main(argv=None) -> int:
     p_sr.add_argument("--nfd-safe", action="store_true")
     p_sr.add_argument("--canonical-only", action="store_true", help="Only return canonical representative per clone cluster")
     p_sr.add_argument("--min-vi-craft", type=float, help="Minimum vi_craft_score (0..100)")
+    p_sr.add_argument("--source-root", help="Filter by source_root (system, vault, vault:vietnamese-font, vault:vietfont-vn, vault:typesetting-cc)")
+    p_sr.add_argument("--license", help="Filter by license substring (e.g. OFL, CC0, Apache)")
+    p_sr.add_argument("--available-only", action="store_true", help="Only return fonts whose file currently exists on disk")
     p_sr.add_argument("--min-roughness", type=float)
     p_sr.add_argument("--max-roughness", type=float)
-    p_sr.add_argument("--vibe", help="Free-text FTS5 visual vibe/description query (Vietnamese or English)")
+    p_sr.add_argument("--vibe", help="Free-text FTS5 visual vibe query (Vietnamese or English; falls back to Granite 384-D if <5 hits)")
+    p_sr.add_argument("--semantic", action="store_true", help="Force Granite 384-D semantic reranking/search on --vibe")
+    p_sr.add_argument("--semantic-expand", action="store_true", help="Allow Granite 384-D to add candidates outside FTS5 matches")
+    p_sr.add_argument("--no-semantic", action="store_true", help="Disable Granite 384-D semantic fallback/rerank in --vibe (pure FTS5)")
+    p_sr.add_argument("--download-text-model", action="store_true", help="Lazy-download Granite 97M multilingual ONNX model for --vibe")
     p_sr.add_argument("--mood", help="Filter by visual mood (e.g. friendly, bold, playful, warm)")
     p_sr.add_argument("--cc-tag", dest="cc_tag", help="Filter by visual tag (e.g. brush, rounded, monoline, geometric)")
     p_sr.add_argument("--subclass", help="Filter by typographic subclass (e.g. grotesk, geometric, humanist)")
@@ -5732,6 +6160,9 @@ def main(argv=None) -> int:
     p_mi.add_argument("--no-allcaps", action="store_true")
     p_mi.add_argument("--canonical-only", action="store_true", help="Only return canonical representative per clone cluster")
     p_mi.add_argument("--min-vi-craft", type=float, help="Minimum vi_craft_score (0..100)")
+    p_mi.add_argument("--source-root", help="Filter by source_root (system, vault, vault:vietnamese-font, vault:vietfont-vn, vault:typesetting-cc)")
+    p_mi.add_argument("--license", help="Filter by license substring (e.g. OFL, CC0, Apache)")
+    p_mi.add_argument("--available-only", action="store_true", help="Only return fonts whose file currently exists on disk")
     p_mi.add_argument("--style", choices=STYLE_VOCAB)
     p_mi.add_argument("--remote", action="store_true", help="Also query fonts.typesetting.cc visual identifier")
     p_mi.add_argument("--text", help="Target Vietnamese text for specimen rendering")
@@ -5748,6 +6179,9 @@ def main(argv=None) -> int:
     p_ma.add_argument("--no-allcaps", action="store_true")
     p_ma.add_argument("--canonical-only", action="store_true")
     p_ma.add_argument("--min-vi-craft", type=float)
+    p_ma.add_argument("--source-root", help="Filter by source_root (system, vault, vault:vietnamese-font, vault:vietfont-vn, vault:typesetting-cc)")
+    p_ma.add_argument("--license", help="Filter by license substring (e.g. OFL, CC0, Apache)")
+    p_ma.add_argument("--available-only", action="store_true", help="Only return fonts whose file currently exists on disk")
     p_ma.add_argument("--text", help="Verify exact char coverage and render on contact sheet")
     p_ma.add_argument("--top", type=int, default=12)
     p_ma.add_argument("--contact-sheet")
@@ -5785,6 +6219,8 @@ def main(argv=None) -> int:
     p_evlm = sub.add_parser("export-vlm-sheets", help="Export 3-panel RGB specimen sheets zip for VLM enrichment")
     p_evlm.add_argument("--out", required=True, help="Output zip path")
     p_evlm.add_argument("--scope", choices=["weak", "vi-full", "all"], default="weak")
+    p_evlm.add_argument("--vi-only", action="store_true", help="Restrict export to full-VI non-fake-cmap faces")
+    p_evlm.add_argument("--canonical-only", action="store_true", help="Restrict export to canonical faces in each style cluster")
     p_evlm.add_argument("--limit", type=int)
     p_evlm.add_argument("--force", action="store_true")
     p_evlm.add_argument("--db")
