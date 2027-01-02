@@ -45,7 +45,7 @@ Produce `.ass` subtitles accurate in meaning, timing, and visual geometry while 
 - `\an5`/`\fr*` with `(xmin,ymin)!=(0,0)` · open `\p1` contours auto-close · FBF `\t`/`\fad` restart per event → [geometry-animation.md](references/typeset-motion/geometry-animation.md).
 - 8-bit `\t(\c)` muddy midpoints · **never color-match with `ffmpeg -vf ass`** (~10 RGB 601/709 matrix shift vs. real players → probe via `hikarisub.visual.sample_frame_color` or `mpv --no-config --vo=image`) → [color-palette-validation.md](references/qc-delivery/color-palette-validation.md).
 - VFR / SAR / rotation / HDR PQ-HLG (`--tonemap auto`) · `\fay` on Vietnamese diacritics shifts in `libass < 0.17.5` · temporary renders missing `LayoutResX/Y` or `ScaledBorderAndShadow` distort 3D tags (copy `[Script Info]` verbatim) → [visual-reasoning.md](references/typeset-motion/visual-reasoning.md).
-- `libass` rasterizes each run into **1 rectangular bitmap** + `\blur S` expands margins `~7×S` px · ban `\be` · tile wide overlays (`320×320`) · **never strip/round micro-value tags** (`\ko0\shad0.0001`, `\bord0.0001`, `\k0`) → [render-performance.md](references/qc-delivery/render-performance.md).
+- `libass` rasterizes each run into **1 rectangular bitmap** + `\blur S` expands margins `~7×S` px · ban `\be` · tile wide overlays (`320×320`) · **never strip/round micro-value tags** (`\ko0\shad0.0001`, `\bord0.0001`, `\k0`) · verify embedded `[Fonts]` with `libass_render.py --extract-fonts --no-system-fonts --fail-on-font-fallback` and subset with `hdmx/LTSH/VDMX` stripped, `'O0 '`, `hinting=True`, `name_languages=['*']` → [render-performance.md](references/qc-delivery/render-performance.md).
 
 ## 5. Delivery
 

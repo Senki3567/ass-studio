@@ -146,8 +146,8 @@ def _sanitize_filename_prefix(prefix):
     return cleaned
 
 
-def subset_fonts_for_ass(ass_path, font_dirs, out_dir, rename_prefix=None, encoding=None):
-    """Subset fonts referenced by an ASS file while preserving OpenType layout/mark features."""
+def subset_fonts_for_ass(ass_path, font_dirs, out_dir, rename_prefix=None, encoding=None, compact=False):
+    """Subset fonts referenced by an ASS file while preserving OpenType layout/mark features and libass invariants."""
     try:
         from fontTools import subset as ft_subset
         from fontTools.ttLib import TTFont
@@ -169,7 +169,8 @@ def subset_fonts_for_ass(ass_path, font_dirs, out_dir, rename_prefix=None, encod
         if not candidates:
             missing.append({'family': family, 'unique_chars': len(chars)})
             continue
-        codepoints = sorted({ord(c) for c in chars} | {0x20})
+        # Keep ASCII metric-reference glyphs ('O0 ') so libass/FreeType computes exact cap-height & baseline.
+        codepoints = sorted({ord(c) for c in chars} | {0x20, 0x30, 0x4F})
         for src_font in candidates:
             base_name = f'{safe_prefix}_{src_font.name}' if safe_prefix else src_font.name
             out_name = base_name
@@ -185,12 +186,25 @@ def subset_fonts_for_ass(ass_path, font_dirs, out_dir, rename_prefix=None, encod
                 raise ValueError(f'Refusing to write subset font outside output directory: {out_path}')
             orig_bytes = src_font.stat().st_size
             options = ft_subset.Options()
-            options.layout_features = ['*']
-            options.glyph_names = True
-            options.name_IDs = ['*']
+            if compact:
+                options.layout_features = ['kern', 'mark', 'mkmk', 'liga', 'calt', 'ccmp', 'locl']
+                options.glyph_names = False
+                options.name_IDs = [1, 2, 4, 6, 16, 17]
+                options.name_legacy = True
+            else:
+                options.layout_features = ['*']
+                options.glyph_names = True
+                options.name_IDs = ['*']
+            # name_languages=['*'] prevents libass "Error getting metadata for embedded font" on [Fonts] extraction.
+            options.name_languages = ['*']
+            # hinting=True is mandatory for bit-exact libass rasterization on hinted TTF fonts.
             options.hinting = True
             options.desubroutinize = False
             with TTFont(str(src_font)) as tt:
+                # Strip legacy bitmap-metric tables that trigger fontTools.subset IndexError on some VI fonts.
+                for bad_tbl in ('hdmx', 'LTSH', 'VDMX'):
+                    if bad_tbl in tt:
+                        del tt[bad_tbl]
                 subsetter = ft_subset.Subsetter(options=options)
                 subsetter.populate(unicodes=codepoints)
                 subsetter.subset(tt)
@@ -292,11 +306,28 @@ def _drawing_bounds(contours):
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def compile_ass_shapes_to_ttf(shapes_input, out_ttf, family_name, upem=1000, curve_steps=10):
-    """Compile a dict or list of ASS \\p1 vector shapes into a TrueType font (.ttf)."""
+def compile_ass_shapes_to_ttf(
+    shapes_input,
+    out_ttf,
+    family_name,
+    upem=4096,
+    curve_steps=10,
+    full_ascent=True,
+    compact_post=True,
+    shape_counts=None,
+    embed_size_factor=0.0,
+):
+    """Compile a dict or list of ASS \\p1 vector shapes into a TrueType font (.ttf).
+
+    full_ascent=True sets ascent=upem, descent=0 (maximizing grid precision and making
+    fs=max(w, h) exact on 16:9/4:3 shapes). compact_post=True writes post format 3.0.
+    When shape_counts and embed_size_factor > 0 are provided, runs a 2-pass net-positive
+    filter dropping shapes whose TTF+uuencode cost exceeds inline ASS byte savings.
+    """
     try:
         from fontTools.fontBuilder import FontBuilder
         from fontTools.pens.ttGlyphPen import TTGlyphPen
+        from fontTools.ttLib import TTFont
     except ImportError as exc:
         raise ValueError('ass2ttf requires fontTools in this Python interpreter') from exc
 
@@ -310,80 +341,101 @@ def compile_ass_shapes_to_ttf(shapes_input, out_ttf, family_name, upem=1000, cur
         raise ValueError('At least one ASS shape is required for ass2ttf')
 
     upem = int(upem)
-    ascent = int(round(upem * 0.85))
+    ascent = upem if full_ascent else int(round(upem * 0.85))
     descent = -(upem - ascent)
 
-    glyph_order = ['.notdef', 'space']
-    cmap = {0x20: 'space'}
-    glyf_map = {}
-    metrics = {'.notdef': (upem // 2, 0), 'space': (upem // 4, 0)}
+    def _build(build_items):
+        glyph_order = ['.notdef', 'space']
+        cmap = {0x20: 'space'}
+        glyf_map = {'.notdef': TTGlyphPen(None).glyph(), 'space': TTGlyphPen(None).glyph()}
+        metrics = {'.notdef': (upem // 2, 0), 'space': (upem // 4, 0)}
+        compiled_meta = []
+        for idx, entry in enumerate(build_items):
+            ch = entry['char']
+            if len(ch) != 1:
+                raise ValueError(f'Each shape key must be a single character, got {ch!r}')
+            contours = parse_ass_drawing_contours(entry['drawing'])
+            if not contours:
+                raise ValueError(f'Shape for {ch!r} contains no valid ASS drawing contours')
+            min_x, min_y, max_x, max_y = _drawing_bounds(contours)
+            w = max(1.0, max_x - min_x)
+            h = max(1.0, max_y - min_y)
+            scale = float(ascent) / max(w, h)
 
-    # Build empty .notdef and space glyphs
-    empty_pen = TTGlyphPen(None)
-    glyf_map['.notdef'] = empty_pen.glyph()
-    glyf_map['space'] = TTGlyphPen(None).glyph()
+            def _tx(pt):
+                x = int(round((pt[0] - min_x) * scale))
+                y = int(round((max_y - pt[1]) * scale))
+                return (x, y)
 
-    compiled_meta = []
-    for idx, entry in enumerate(items):
-        ch = entry['char']
-        if len(ch) != 1:
-            raise ValueError(f'Each shape key must be a single character, got {ch!r}')
-        contours = parse_ass_drawing_contours(entry['drawing'])
-        if not contours:
-            raise ValueError(f'Shape for {ch!r} contains no valid ASS drawing contours')
-        min_x, min_y, max_x, max_y = _drawing_bounds(contours)
-        w = max(1.0, max_x - min_x)
-        h = max(1.0, max_y - min_y)
-        scale = float(ascent) / max(w, h)
+            pen = TTGlyphPen(None)
+            for c in contours:
+                cur = c['start']
+                pen.moveTo(_tx(cur))
+                for op in c['ops']:
+                    if op[0] == 'L':
+                        pen.lineTo(_tx(op[1]))
+                        cur = op[1]
+                    elif op[0] == 'C':
+                        for pt in _cubic_to_polyline(cur, op[1], op[2], op[3], steps=curve_steps):
+                            pen.lineTo(_tx(pt))
+                        cur = op[3]
+                pen.closePath()
 
-        def _tx(pt):
-            # Flip Y from ASS screen-down to TrueType Y-up, normalized to [0, ascent]
-            x = int(round((pt[0] - min_x) * scale))
-            y = int(round((max_y - pt[1]) * scale))
-            return (x, y)
+            gname = f'g{idx:x}' if compact_post else f'shape_{idx:03d}_{ord(ch):04X}'
+            glyph_order.append(gname)
+            cmap[ord(ch)] = gname
+            glyf_map[gname] = pen.glyph()
+            adv = max(1, int(round(w * scale)))
+            metrics[gname] = (adv, 0)
+            compiled_meta.append({
+                'char': ch,
+                'codepoint': f'U+{ord(ch):04X}',
+                'glyph_name': gname,
+                'contours': len(contours),
+                'advance_width': adv,
+                'source_bbox': [min_x, min_y, max_x, max_y],
+            })
 
-        pen = TTGlyphPen(None)
-        for c in contours:
-            cur = c['start']
-            pen.moveTo(_tx(cur))
-            for op in c['ops']:
-                if op[0] == 'L':
-                    pen.lineTo(_tx(op[1]))
-                    cur = op[1]
-                elif op[0] == 'C':
-                    for pt in _cubic_to_polyline(cur, op[1], op[2], op[3], steps=curve_steps):
-                        pen.lineTo(_tx(pt))
-                    cur = op[3]
-            pen.closePath()
+        fb = FontBuilder(upem, isTTF=True)
+        fb.setupGlyphOrder(glyph_order)
+        fb.setupCharacterMap(cmap)
+        fb.setupGlyf(glyf_map)
+        fb.setupHorizontalMetrics(metrics)
+        fb.setupHorizontalHeader(ascent=ascent, descent=descent)
+        fb.setupNameTable({'familyName': family_name, 'styleName': 'Regular'})
+        fb.setupOS2(sTypoAscender=ascent, sTypoDescender=descent, usWinAscent=ascent, usWinDescent=abs(descent))
+        fb.setupPost()
 
-        gname = f'shape_{idx:03d}_{ord(ch):04X}'
-        glyph_order.append(gname)
-        cmap[ord(ch)] = gname
-        glyf_map[gname] = pen.glyph()
-        adv = max(1, int(round(w * scale)))
-        metrics[gname] = (adv, 0)
-        compiled_meta.append({
-            'char': ch,
-            'codepoint': f'U+{ord(ch):04X}',
-            'glyph_name': gname,
-            'contours': len(contours),
-            'advance_width': adv,
-            'source_bbox': [min_x, min_y, max_x, max_y],
-        })
+        dest = Path(out_ttf).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fb.save(str(dest))
+        if compact_post:
+            with TTFont(str(dest)) as tt:
+                tt['post'].formatType = 3.0
+                tt.save(str(dest))
+        return dest, compiled_meta
 
-    fb = FontBuilder(upem, isTTF=True)
-    fb.setupGlyphOrder(glyph_order)
-    fb.setupCharacterMap(cmap)
-    fb.setupGlyf(glyf_map)
-    fb.setupHorizontalMetrics(metrics)
-    fb.setupHorizontalHeader(ascent=ascent, descent=descent)
-    fb.setupNameTable({'familyName': family_name, 'styleName': 'Regular'})
-    fb.setupOS2(sTypoAscender=ascent, sTypoDescender=descent, usWinAscent=ascent, usWinDescent=abs(descent))
-    fb.setupPost()
-
-    dest = Path(out_ttf).resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fb.save(str(dest))
+    dest, compiled_meta = _build(items)
+    dropped_unprofitable = 0
+    if shape_counts and embed_size_factor > 0.0:
+        kept_items = []
+        with TTFont(str(dest)) as tt:
+            glyf_tbl = tt['glyf']
+            cmap_tbl = tt.getBestCmap() or {}
+            by_cp = {ord(it['char']): it for it in items}
+            for cp, gn in cmap_tbl.items():
+                if cp == 0x20 or cp not in by_cp:
+                    continue
+                it = by_cp[cp]
+                drawing = it['drawing']
+                cnt = int(shape_counts.get(drawing, 1))
+                gbytes = len(glyf_tbl[gn].compile(glyf_tbl)) + 14
+                if cnt * max(0, len(drawing) - 4) > float(embed_size_factor) * gbytes:
+                    kept_items.append(it)
+                else:
+                    dropped_unprofitable += 1
+        if dropped_unprofitable > 0 and kept_items:
+            dest, compiled_meta = _build(kept_items)
 
     return {
         'schema': 'ass-studio.ass2ttf.v1',
@@ -391,9 +443,108 @@ def compile_ass_shapes_to_ttf(shapes_input, out_ttf, family_name, upem=1000, cur
         'output': str(dest),
         'bytes': dest.stat().st_size,
         'upem': upem,
+        'ascent': ascent,
+        'descent': descent,
+        'dropped_unprofitable': dropped_unprofitable,
         'glyph_count': len(compiled_meta),
         'glyphs': compiled_meta,
     }
+
+
+_VALID_ASS_SECTIONS = {
+    '[script info]', '[v4+ styles]', '[v4 styles]', '[events]',
+    '[fonts]', '[graphics]', '[aegisub project garbage]', '[aegisub extradata]',
+}
+
+
+def ass_uuencode(data: bytes, wrap: int = 80) -> list[str]:
+    """Standard ASS/libass [Fonts] uuencode (offset +33, 3B->4ch, 80 chars/line spec wrap)."""
+    out = bytearray()
+    n = len(data)
+    i = 0
+    while i + 3 <= n:
+        b0, b1, b2 = data[i], data[i + 1], data[i + 2]
+        out.append((b0 >> 2) + 33)
+        out.append((((b0 & 0x03) << 4) | (b1 >> 4)) + 33)
+        out.append((((b1 & 0x0F) << 2) | (b2 >> 6)) + 33)
+        out.append((b2 & 0x3F) + 33)
+        i += 3
+    rem = n - i
+    if rem == 1:
+        b0 = data[i]
+        out.append((b0 >> 2) + 33)
+        out.append(((b0 & 0x03) << 4) + 33)
+    elif rem == 2:
+        b0, b1 = data[i], data[i + 1]
+        out.append((b0 >> 2) + 33)
+        out.append((((b0 & 0x03) << 4) | (b1 >> 4)) + 33)
+        out.append(((b1 & 0x0F) << 2) + 33)
+    s = out.decode('ascii')
+    step = max(4, int(wrap))
+    return [s[j:j + step] for j in range(0, len(s), step)]
+
+
+def ass_uudecode(lines: list[str]) -> bytes:
+    """Decode standard ASS/libass [Fonts] uuencode payload back to exact raw bytes."""
+    s = ''.join(ln.strip() for ln in lines)
+    raw = [ord(ch) - 33 for ch in s]
+    out = bytearray()
+    n = len(raw)
+    i = 0
+    while i + 4 <= n:
+        c0, c1, c2, c3 = raw[i], raw[i + 1], raw[i + 2], raw[i + 3]
+        out.append(((c0 << 2) | (c1 >> 4)) & 0xFF)
+        out.append((((c1 & 0x0F) << 4) | (c2 >> 2)) & 0xFF)
+        out.append((((c2 & 0x03) << 6) | c3) & 0xFF)
+        i += 4
+    rem = n - i
+    if rem == 2:
+        c0, c1 = raw[i], raw[i + 1]
+        out.append(((c0 << 2) | (c1 >> 4)) & 0xFF)
+    elif rem == 3:
+        c0, c1, c2 = raw[i], raw[i + 1], raw[i + 2]
+        out.append(((c0 << 2) | (c1 >> 4)) & 0xFF)
+        out.append((((c1 & 0x0F) << 4) | (c2 >> 2)) & 0xFF)
+    return bytes(out)
+
+
+def verify_embedded_fonts_roundtrip(ass_path, expected_hashes):
+    """Parse [Fonts] back out of an ASS file in section context and verify SHA-256 of every decoded font."""
+    import hashlib as _hashlib
+    lines = Path(ass_path).read_text(encoding='utf-8-sig').splitlines()
+    in_fonts = False
+    cur_name = None
+    cur_buf = []
+    decoded = {}
+
+    def _flush():
+        nonlocal cur_name, cur_buf
+        if cur_name is not None:
+            decoded[cur_name] = _hashlib.sha256(ass_uudecode(cur_buf)).hexdigest()
+            cur_name = None
+            cur_buf = []
+
+    for ln in lines:
+        low = ln.strip().lower()
+        if low in _VALID_ASS_SECTIONS:
+            _flush()
+            in_fonts = (low == '[fonts]')
+            continue
+        if not in_fonts:
+            continue
+        if low.startswith('fontname:'):
+            _flush()
+            cur_name = ln.split(':', 1)[1].strip()
+        elif cur_name is not None and ln.strip():
+            cur_buf.append(ln)
+    _flush()
+
+    if set(decoded.keys()) != set(expected_hashes.keys()):
+        raise ValueError(f'Embedded font set mismatch: decoded={sorted(decoded)} expected={sorted(expected_hashes)}')
+    for fname, exp_sha in expected_hashes.items():
+        if decoded[fname] != exp_sha:
+            raise ValueError(f'Embedded font SHA-256 mismatch for {fname}: {decoded[fname]} != {exp_sha}')
+    return {'verified_count': len(decoded), 'hashes': decoded}
 
 
 def mux_preflight_ass(

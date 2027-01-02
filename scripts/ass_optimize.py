@@ -24,7 +24,7 @@ from ass_tools import Document, timestamp_ms
 
 _NUM = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
 BLOCK_RE = re.compile(r'\{([^}]*)\}')
-FORBIDDEN_TAG_RE = re.compile(r'\\(?:t|move|fad|fade)\s*\(|\\(?:k[fo]?|K|kt)\s*-?\d')
+FORBIDDEN_TAG_RE = re.compile(r'\\(?:t|move|fad|fade)\s*\(|\\(?:kf?|K|kt)\s*-?\d|\\ko(?!0(?![0-9]))\s*-?\d')
 POS_RE = re.compile(rf'\\pos\(\s*({_NUM})\s*,\s*({_NUM})\s*\)')
 CLIP_RE = re.compile(r'\\(i?clip)\(([^)]*)\)')
 ORG_RE = re.compile(rf'\\org\(\s*({_NUM})\s*,\s*({_NUM})\s*\)')
@@ -1354,8 +1354,73 @@ _FACTOR_TAG_SPECS = [
 ]
 
 
+_ALPHA_GLOBAL_RE = re.compile(r'\\alpha&H[0-9A-Fa-f]{1,2}&', re.IGNORECASE)
+_KAR_REAL_RE = re.compile(r'\\(?:kf?|K|kt)\s*-?\d|\\ko(?!0(?![0-9]))\s*-?\d')
+
+
+def _split_aabgr(col_str, fallback_bgr='000000'):
+    """Always parse full 8-hex AABGR before any color shortening (prevents alpha corruption)."""
+    s = str(col_str or '').strip().upper().lstrip('&H').rstrip('&')
+    if len(s) <= 6:
+        s = '00' + s.zfill(6)
+    else:
+        s = s.zfill(8)[-8:]
+    return s[:2], (s[2:] or fallback_bgr)
+
+
+def _extract_outside_t_segments(body):
+    """Split override block body into segments outside \\t(...) and concatenated inside-\\t text."""
+    t_spans = []
+    i = 0
+    while i < len(body):
+        ti = body.find('\\t(', i)
+        if ti == -1:
+            break
+        depth = 0
+        j = ti + 2
+        while j < len(body):
+            if body[j] == '(':
+                depth += 1
+            elif body[j] == ')':
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth == 0:
+            t_spans.append((ti, j + 1))
+            i = j + 1
+        else:
+            break
+    out_segs = []
+    in_parts = []
+    cur = 0
+    for a, b in t_spans:
+        if a > cur:
+            out_segs.append((cur, a, body[cur:a]))
+        in_parts.append(body[a:b])
+        cur = b
+    if cur < len(body):
+        out_segs.append((cur, len(body), body[cur:]))
+    return out_segs, ''.join(in_parts)
+
+
+def _match_static_outside_t(pat, tag_key, inside_t, out_segs):
+    if inside_t:
+        if f'\\{tag_key}' in inside_t:
+            return []
+        if tag_key in ('frz', 'frx', 'fry') and '\\fr' in inside_t:
+            return []
+        if tag_key == 'c' and ('\\1c' in inside_t or '\\c' in inside_t):
+            return []
+    hits = []
+    for sa, _sb, seg in out_segs:
+        for m in pat.finditer(seg):
+            hits.append((sa + m.start(), sa + m.end(), m.group(1)))
+    return hits
+
+
 def factor_styles(doc, min_group_size=10, min_bytes_saved=128):
-    """100% lossless Style factoring: hoist repeated static FBF override tags into [V4+ Styles]."""
+    """100% lossless Style factoring: hoist repeated static FBF override tags (incl. \\ko0 & static outside \\t) into [V4+ Styles]."""
     style_format = None
     last_style_idx = None
     existing_styles = set(doc.styles.keys())
@@ -1389,20 +1454,45 @@ def factor_styles(doc, min_group_size=10, min_bytes_saved=128):
         if end_b == -1:
             continue
         body = text[1:end_b]
-        if FORBIDDEN_TAG_RE.search(body) or _RESET_TAG_RE.search(text):
+        if _KAR_REAL_RE.search(body) or _RESET_TAG_RE.search(text):
             continue
-        # Extract static style-representable tags appearing once in the first override block.
+        out_segs, inside_t = _extract_outside_t_segments(body)
+        # Extract static style-representable tags appearing once outside \t(...) in the first override block.
         found = {}
         spans = []
         for tag_key, style_col, pat in _FACTOR_TAG_SPECS:
             if style_col not in style_format:
                 continue
-            ms = list(pat.finditer(body))
+            ms = _match_static_outside_t(pat, tag_key, inside_t, out_segs)
             if len(ms) == 1:
-                val = ms[0].group(1).strip()
-                if val:
+                val = ms[0][2].strip()
+                if val and ',' not in val:
                     found[style_col] = val
-                    spans.append((ms[0].start(), ms[0].end()))
+                    spans.append((ms[0][0], ms[0][1]))
+        if not _ALPHA_GLOBAL_RE.search(body):
+            bdef = doc.styles[base_style]
+            for cpat, apat, ctk, atk, col, fbgr in (
+                (r'\\1?c&H([0-9A-Fa-f]{1,8})&', r'\\1a&H([0-9A-Fa-f]{1,2})&', 'c', '1a', 'PrimaryColour', 'FFFFFF'),
+                (r'\\2c&H([0-9A-Fa-f]{1,8})&', r'\\2a&H([0-9A-Fa-f]{1,2})&', '2c', '2a', 'SecondaryColour', '0019FF'),
+                (r'\\3c&H([0-9A-Fa-f]{1,8})&', r'\\3a&H([0-9A-Fa-f]{1,2})&', '3c', '3a', 'OutlineColour', '000000'),
+                (r'\\4c&H([0-9A-Fa-f]{1,8})&', r'\\4a&H([0-9A-Fa-f]{1,2})&', '4c', '4a', 'BackColour', '000000'),
+            ):
+                if col not in style_format:
+                    continue
+                baa, bbgr = _split_aabgr(bdef.get(col, f'&H00{fbgr}'), fbgr)
+                cm = _match_static_outside_t(re.compile(cpat), ctk, inside_t, out_segs)
+                am = _match_static_outside_t(re.compile(apat), atk, inside_t, out_segs)
+                if len(cm) == 1 and len(am) <= 1:
+                    bgr = cm[0][2].upper().zfill(6)[-6:]
+                    aa = am[0][2].upper().zfill(2) if am else baa
+                    found[col] = f'&H{aa}{bgr}'
+                    spans.append((cm[0][0], cm[0][1]))
+                    if am:
+                        spans.append((am[0][0], am[0][1]))
+                elif len(cm) == 0 and len(am) == 1:
+                    aa = am[0][2].upper().zfill(2)
+                    found[col] = f'&H{aa}{bbgr}'
+                    spans.append((am[0][0], am[0][1]))
         if len(found) < 2:
             continue
         key = (base_style, tuple(sorted(found.items())))
@@ -1417,20 +1507,21 @@ def factor_styles(doc, min_group_size=10, min_bytes_saved=128):
     for (base_style, tag_items), members in sorted(groups.items(), key=lambda kv: -len(kv[1])):
         if len(members) < min_group_size:
             continue
-        saved_per_ev = sum(e - s for s, e in members[0][3])
-        if saved_per_ev * len(members) < min_bytes_saved:
-            continue
         idx_n = 1
         new_name = f'{base_style}_opt{idx_n}'
         while new_name in existing_styles:
             idx_n += 1
             new_name = f'{base_style}_opt{idx_n}'
-        existing_styles.add(new_name)
         base_def = dict(doc.styles[base_style])
         base_def['Name'] = new_name
         for col, val in tag_items:
             base_def[col] = val
         style_row = 'Style: ' + ','.join(str(base_def.get(col, '')) for col in style_format) + nl
+        saved_per_ev = sum(e - s for s, e in members[0][3]) - (len(new_name) - len(base_style))
+        net_saved = saved_per_ev * len(members) - len(style_row.encode('utf-8'))
+        if saved_per_ev * len(members) < min_bytes_saved or net_saved <= 0:
+            continue
+        existing_styles.add(new_name)
         new_style_lines.append(style_row)
         styles_created += 1
         for line_no, ev, end_b, spans in members:

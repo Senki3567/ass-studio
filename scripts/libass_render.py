@@ -88,13 +88,16 @@ def _find_libass_library():
 
 
 class Renderer:
-    def __init__(self, size, storage, font_dirs, cache_mb=None, pixel_aspect=0, capture_messages=True):
+    def __init__(self, size, storage, font_dirs, cache_mb=None, pixel_aspect=0, capture_messages=True,
+                 extract_fonts=False, no_system_fonts=False):
         library = _find_libass_library()
         if not library:
             raise ValueError('libass is unavailable; preserve the ASS and use the target renderer instead')
         self.a = C.CDLL(library)
         self.size, self.storage, self.cache_mb = size, storage, cache_mb
         self.pixel_aspect = pixel_aspect
+        self.extract_fonts = bool(extract_fonts)
+        self.no_system_fonts = bool(no_system_fonts)
         self.messages = []
         self._msg_cb_ref = None
         signatures = [
@@ -120,11 +123,18 @@ class Renderer:
             fn = getattr(self.a, 'ass_set_message_cb')
             fn.argtypes = [C.c_void_p, _MSG_CALLBACK_TYPE, C.c_void_p]
             fn.restype = None
+        has_extract = hasattr(self.a, 'ass_set_extract_fonts')
+        if has_extract:
+            fn = getattr(self.a, 'ass_set_extract_fonts')
+            fn.argtypes = [C.c_void_p, C.c_int]
+            fn.restype = None
         self.lib = self.a.ass_library_init()
         if not self.lib:
             raise ValueError('Cannot initialize libass library')
         if capture_messages and has_msg_cb:
             self._install_message_callback()
+        if self.extract_fonts and has_extract:
+            self.a.ass_set_extract_fonts(self.lib, 1)
         self.renderer, self.track = None, None
         self.fonts = []
         try:
@@ -204,7 +214,8 @@ class Renderer:
         self.a.ass_set_frame_size(self.renderer, *self.size)
         self.a.ass_set_storage_size(self.renderer, *self.storage)
         self.a.ass_set_pixel_aspect(self.renderer, self.pixel_aspect)
-        self.a.ass_set_fonts(self.renderer, None, b'Arial', 1, None, 1)
+        font_provider = 0 if self.no_system_fonts else 1  # 0=ASS_FONTPROVIDER_NONE, 1=AUTODETECT
+        self.a.ass_set_fonts(self.renderer, None, b'Arial', font_provider, None, 1)
         if self.cache_mb is not None:
             self.a.ass_set_cache_limits(self.renderer, 0, self.cache_mb)
 
@@ -822,6 +833,8 @@ def main():
     p.add_argument('--summary-stats', action='store_true', help='Append aggregate summary_stats to JSON report')
     p.add_argument('--hotspot-by', choices=('layer', 'actor', 'style'), help='Isolate and rank active groups at the peak frame by layer, actor, or style')
     p.add_argument('--fail-on-font-fallback', action='store_true', help='Exit non-zero if libass logs any font fallback or missing glyph')
+    p.add_argument('--extract-fonts', action='store_true', help='Enable libass ass_set_extract_fonts(1) to load fonts embedded in [Fonts]')
+    p.add_argument('--no-system-fonts', action='store_true', help='Use ASS_FONTPROVIDER_NONE (0) so system/fontconfig fonts cannot mask missing attachments')
     agent_io.add_compact_arg(p)
     if hasattr(agent_io, 'add_schema_arg'):
         agent_io.add_schema_arg(p)
@@ -833,7 +846,7 @@ def main():
         'command': 'libass_render.py',
         'description': 'Portable libass RGBA overlay rendering, CPU profiling, and in-memory --fit-box sizing.',
         'required_args': ['ass', '--size', '--times-ms'],
-        'optional_flags': ['--storage-size', '--pixel-aspect', '--font-dir', '--png-dir', '--report', '--cache-mb', '--fresh', '--summary-stats', '--hotspot-by', '--fail-on-font-fallback', '--fit-box', '--fit-text', '--fit-font', '--fit-style', '--fit-an', '--fit-fsp', '--play-res', '--force', '--compact'],
+        'optional_flags': ['--storage-size', '--pixel-aspect', '--font-dir', '--png-dir', '--report', '--cache-mb', '--fresh', '--summary-stats', '--hotspot-by', '--fail-on-font-fallback', '--extract-fonts', '--no-system-fonts', '--fit-box', '--fit-text', '--fit-font', '--fit-style', '--fit-an', '--fit-fsp', '--play-res', '--force', '--compact'],
         'fit_box_required_args': ['--fit-box', '--fit-text'],
         'fit_box_example': 'python3 scripts/libass_render.py --fit-box 100,80,420,90 --fit-text "Đêm Hè" --fit-font "DejaVu Sans" --fit-an 5 --play-res 1920x1080 --compact',
         'minimal_example': 'python3 scripts/libass_render.py ep.ass --size 1920x1080 --times-ms 1000 2000 --summary-stats --hotspot-by layer --compact',
@@ -882,7 +895,10 @@ def main():
             raise ValueError('Generated output exists; use another path or --force intentionally')
         doc = Document.read(args.ass)
         content = ''.join(doc.lines).encode('utf-8')
-        renderer = Renderer(args.size, args.storage_size or args.size, args.font_dir, args.cache_mb, args.pixel_aspect)
+        renderer = Renderer(
+            args.size, args.storage_size or args.size, args.font_dir, args.cache_mb, args.pixel_aspect,
+            extract_fonts=args.extract_fonts, no_system_fonts=args.no_system_fonts,
+        )
         begin = time.perf_counter(); renderer.load(content); load_ms = (time.perf_counter()-begin)*1000
         samples = []
         if pngs:
@@ -905,6 +921,7 @@ def main():
                   'size': list(args.size), 'storage_size': list(args.storage_size or args.size),
                   'pixel_aspect_requested': args.pixel_aspect,
                   'fonts': renderer.fonts, 'cache_limit_mib': args.cache_mb,
+                  'extract_fonts': args.extract_fonts, 'no_system_fonts': args.no_system_fonts,
                   'sample_count': len(samples), 'timestamps_in_given_order': args.times_ms,
                   'track_load_ms': round(load_ms,3),
                   'sequential': stats([r['libass_cpu_ms'] for r in samples]),

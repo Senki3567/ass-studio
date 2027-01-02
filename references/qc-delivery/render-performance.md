@@ -127,7 +127,26 @@ For matrix/palette rules see [color-palette-validation.md](color-palette-validat
 | Silent font fallback | Mandatory `0` fallbacks before delivery | Mandatory `0` fallbacks + embed/subset full glyph set | `libass_render.py --fail-on-font-fallback` (`ass_set_message_cb` hook) |
 | Tag / security compatibility | Forbid `BorderStyle=4`, `Encoding=-1`, `\fay` on VI diacritics (`libass < 0.17.5`), NUL/Automation headers (`CVE-2026-92705`) | Same rules + keep font attachments `<= 5 MB` | `ass_tools.py lint-tags --strict`, `ass_tools.py font-subset` |
 
-- **Font subsetting & EULA gate (`ass_tools.py font-subset`):** before subsetting or renaming fonts attached to MKV or Web, check font licenses (OFL/Apache/MIT permit subsetting; commercial fonts may forbid modification or redistribution). Always keep `layout_features=['*']` so Vietnamese GPOS mark-anchoring stays intact, and always re-render with `libass_render.py --fail-on-font-fallback` after subsetting.
+- **Font subsetting & EULA gate (`ass_tools.py font-subset`):** before subsetting or renaming fonts attached to MKV or Web, check font licenses (OFL/Apache/MIT permit subsetting; commercial fonts may forbid modification or redistribution). Always keep `layout_features=['*']` (or compact `['kern','mark','mkmk','liga','calt','ccmp','locl']`) so Vietnamese GPOS mark-anchoring stays intact, and always re-render with `libass_render.py --fail-on-font-fallback` after subsetting.
+
+## Standalone Byte-Cap Packing (`< 5 MB`: `ass2ttf` + Embedded `[Fonts]`)
+
+When a user requires a single self-contained `.ass` under a strict raw-byte cap (e.g., `< 5 MB`) with all required fonts embedded in `[Fonts]`:
+
+1. **Measure byte breakdown first (and note the MKV `zlib` alternative):** separate `Grain` FBF lines, `\clip` payload (unshareable in ASS), inline `\p` drawings, `tags+text`, `Styles`, and `[Fonts]`. If the target is MKV rather than raw `.ass`, container `zlib` compression typically shrinks a 20+ MB FBF ASS to `~2 MB` **100% bit-exact without dropping grain**.
+2. **Full-ascent `ass2ttf` with 2-pass net-positive pruning (`font_pack.py`):**
+   - Compile shapes with **`ascent = upem, descent = 0`** (`upem = 4096`) and `post.formatType = 3.0` (`~90 KB` saved with 0 visual diff). Using `ascent = 0.85 * upem` wastes 15% of coordinate precision and truncates full-frame `1920×1080` shapes by `0.34 px` (`MaxDiff ~82`); full-ascent `upem = 4096` makes `1080/1920 × 4096 = 2304.0` exact and simplifies `fs = max(w, h)`.
+   - Run 2-pass net-positive pruning (`embed_size_factor = 1.35` when uuencoded in `[Fonts]`): drop shapes where `count * (len(body) - 4) <= 1.35 * (glyf_bytes + 14)`, preventing single-use shapes from bloating the embedded TTF.
+3. **Aggressive lossless Style factoring (including `\ko0` and static tags outside `\t(...)`):**
+   - Never skip `\ko0` shadow-trick lines in `minify`/`factor-styles`—keep `\ko0` inline while hoisting static `\fn`/`\fs`/`\bord`/`\shad`/`\1a`–`\4a`/`\c`–`\4c` into `[V4+ Styles]`. Always split full 8-hex `AABGR` before shortening colors (never slice `&HFFFFFF` as `[2:4]`, which corrupts alpha to `FF`).
+   - Keep standard ASS syntax whenever headroom allows: **`0.77`** (not `.77`) on `\p` coordinates (`0` `lint-tags` errors), standard **`Dialogue: L,...,0,0,0,,`**, and standard **80-char** `[Fonts]` uuencode wrapping.
+4. **4 mandatory `fontTools.subset` invariants for embedded `libass` fonts:**
+   - Strip legacy `('hdmx', 'LTSH', 'VDMX')` tables before subsetting (prevents `IndexError` in `_h_d_m_x.py` on Vietnamese TTFs).
+   - Always keep metric-reference ASCII glyphs **`'O0 '`** (`{0x20, 0x30, 0x4F}`) so FreeType/`libass` preserves exact cap-height and baseline.
+   - Always set **`options.name_languages = ['*']`** (prevents `libass` `Error getting metadata for embedded font`) and **`options.hinting = True`** (mandatory for `0.0000` MAE on hinted fonts).
+5. **Isolated standalone verification gate (zero system-font leakage):**
+   - Verify `[Fonts]` round-trip SHA-256 (`font_pack.verify_embedded_fonts_roundtrip`) + `ass_tools.py lint-tags` (`0` errors) + `ffmpeg -vf ass=...:fontsdir=<empty>` (`0` warnings).
+   - Render key timestamps covering **every embedded font** with `python3 scripts/libass_render.py cand.ass --extract-fonts --no-system-fonts --fail-on-font-fallback --size 1920x1080 --times-ms ...` and diff premultiplied RGBA against the pre-optimization baseline.
 
 ## Playback Investigation, Dropped Frames & Dead-Zone-Proof FBF Sync Theorem
 
